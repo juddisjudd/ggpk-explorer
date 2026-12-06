@@ -26,6 +26,7 @@ pub struct HomeActions {
     pub export_data: bool,
     pub export_pob: bool,
     pub export_tree: bool,
+    pub export_atlas: bool,
     pub export_tables: bool,
     pub open_diff: bool,
     /// A kind of file the user clicked, to filter the tree to.
@@ -106,6 +107,7 @@ pub fn show(ui: &mut egui::Ui, view: &HomeView) -> HomeActions {
                     actions.export_data = action(ui, "Game data…", "mods, skills, base items and stat translations as JSON");
                     actions.export_pob = action(ui, "PoB data…", "Path of Building's data files");
                     actions.export_tree = action(ui, "PoB tree…", "Path of Building's passive tree folders");
+                    actions.export_atlas = action(ui, "Atlas tree…", "official GGG atlastree-export JSON and sprite sheets");
                     actions.export_tables = action(ui, "DAT tables…", "every table whole, as JSON or CSV");
                 });
 
@@ -134,7 +136,7 @@ mod tests {
         let text = painted_text(|ui| {
             show(ui, &view);
         });
-        for expected in ["PoE 2", "patch 0.5.5.4", "912,345 files · schema 2026-09-15", "37 tables read differently", "823 tables checked", "Patch report", "Search files", "Game data…", "PoB data…", "DAT tables…", "Diff patches"] {
+        for expected in ["PoE 2", "patch 0.5.5.4", "912,345 files · schema 2026-09-15", "37 tables read differently", "823 tables checked", "Patch report", "Search files", "Game data…", "PoB data…", "Atlas tree…", "DAT tables…", "Diff patches"] {
             assert!(text.contains(expected), "missing {:?} in:\n{}", expected, text);
         }
     }

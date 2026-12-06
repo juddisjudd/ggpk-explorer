@@ -8,8 +8,62 @@ pub const PLUS_FRAME_ACTIVE: &str = "Art/2DArt/UIImages/InGame/PassiveSkillScree
 pub const MAIN_CIRCLE: &str = "Art/2DArt/UIImages/InGame/PassiveTree/PassiveTreeMainCircle";
 pub const MAIN_CIRCLE_ACTIVE: &str = "Art/2DArt/UIImages/InGame/PassiveTree/PassiveTreeMainCircleActive";
 pub const ATLAS_START: &str = "Art/2DArt/UIImages/InGame/AtlasScreen/AtlasPassiveSkillScreenStart";
+pub const POE2_ATLAS_BG_TILE: &str = "Art/2DArt/UIImages/InGame/AtlasScreen/PrecursorTheme/AtlasBGTile";
+pub const POE2_ATLAS_GENERAL_START: &str = "Art/2DArt/UIImages/InGame/AtlasScreen/StartingPointGeneralActive";
+pub const POE2_ATLAS_MAIN_BG_WORLD_SCALE: f32 = 3.0;
+pub const POE2_ATLAS_MAIN_BG_ROOT_Y_OFFSET_FRAC: f32 = 0.403;
+pub const POE2_ATLAS_SUBTREE_BG_DEFAULT_SCALE: f32 = 4.5;
 pub const BREACH_BACKDROP: &str = "Art/2DArt/UIImages/InGame/BreachLeague/BreachTreePassiveBackground";
 pub const BREACH_START: &str = "Art/2DArt/UIImages/InGame/BreachLeague/BreachTreePassiveSkillScreenStartingPoint";
+pub const BACKGROUND_TILE: &str = "Art/2DArt/UIImages/Common/Background2";
+pub const POE1_ATLAS_SCREEN: &str = "Art/2DArt/UIImages/InGame/AtlasScreen/";
+pub const POE1_ATLAS_BACKDROP_LAYERS: [&str; 3] = [
+    "NewAtlasPassiveBackground",
+    "NewAtlasPassiveBackgroundOuterRing1",
+    "NewAtlasPassiveBackgroundOuterRing2",
+];
+pub const POE1_ATLAS_LEGACY_BG: &str = "Art/2DArt/UIImages/InGame/AtlasScreen/AtlasPassiveBackground";
+pub const POE1_ATLAS_LEGACY_BG_WORLD_SCALE: f32 = 3.25;
+pub const POE1_ATLAS_LEGACY_BG_ROOT_Y_OFFSET_FRAC: f32 = 0.415;
+pub const POE1_ATLAS_WORMHOLE_ACTIVE_ICON: &str = "Art/2DArt/SkillIcons/passives/AtlasTrees/AtlasPassiveWormholeActiveIcon";
+pub const POE1_ATLAS_WORMHOLE_DEFAULT_ICON: &str = "Art/2DArt/SkillIcons/passives/AtlasTrees/AtlasPassiveWormholeDefaultIcon";
+pub const POE1_ATLAS_WORMHOLE_FRAME_NORMAL: &str = "Art/2DArt/UIImages/InGame/AtlasScreen/AtlasWormholeFrameNormal";
+pub const POE1_ATLAS_WORMHOLE_FRAME_HIGHLIGHT: &str = "Art/2DArt/UIImages/InGame/AtlasScreen/AtlasWormholeFrameHighlight";
+pub const POE1_ATLAS_WORMHOLE_FRAME_CAN_ALLOCATE: &str = "Art/2DArt/UIImages/InGame/AtlasScreen/AtlasWormholeFrameCanAllocate";
+pub const POE1_ATLAS_WORMHOLE_FRAME_ACTIVE: &str = "Art/2DArt/UIImages/InGame/AtlasScreen/AtlasWormholeFrameActive";
+// GGG nudges these league backdrops off their group centre; no DAT table holds the offsets.
+pub const POE1_ATLAS_BACKDROP_OFFSETS: [(&str, i64, i64); 2] = [("CleansingFire", 3, -14), ("Tangle", -7, -71)];
+pub const POE1_ATLAS_START_HEIGHT_HALF: f32 = 229.0;
+// GGG scales the 5184 px radial atlas backdrop by 2.83 world units per zoom-0.5 pixel (14,671 world units across).
+pub const POE1_ATLAS_BG_WORLD_SCALE: f32 = 2.83;
+pub const POE1_START_INACTIVE: &str = "Art/2DArt/UIImages/InGame/PassiveSkillScreenStartNodeBackgroundInactive";
+pub const POE1_JEWEL_NORMAL: &str = "Art/2DArt/UIImages/InGame/PassiveSkillScreenJewelSocketNormal";
+pub const POE1_JEWEL_CAN_ALLOCATE: &str = "Art/2DArt/UIImages/InGame/PassiveSkillScreenJewelSocketCanAllocate";
+pub const POE1_JEWEL_ACTIVE: &str = "Art/2DArt/UIImages/InGame/PassiveSkillScreenJewelSocketActive";
+pub const POE1_BLIGHTED_NORMAL: &str = "Art/2DArt/UIImages/InGame/PassiveSkillScreenBlightedNotableFrameNormal";
+pub const POE1_BLIGHTED_CAN_ALLOCATE: &str = "Art/2DArt/UIImages/InGame/PassiveSkillScreenBlightedNotableFrameCanAllocate";
+pub const POE1_BLIGHTED_ACTIVE: &str = "Art/2DArt/UIImages/InGame/PassiveSkillScreenBlightedNotableFrameActive";
+// Top-left world coordinates from GGG's skilltree-export `extraImages` (1 original DDS pixel = 1 world unit).
+pub const POE1_BASE_CLASS_ILLUSTRATIONS: [(f32, f32, &str); 6] = [
+    (-4560.69, 292.425, "Art/2DArt/BaseClassIllustrations/Str.dds"),
+    (1994.17, 387.525, "Art/2DArt/BaseClassIllustrations/Dex.dds"),
+    (-1535.86, -3848.79, "Art/2DArt/BaseClassIllustrations/Int.dds"),
+    (-1956.43, 1756.39, "Art/2DArt/BaseClassIllustrations/StrDex.dds"),
+    (-3755.23, -3210.21, "Art/2DArt/BaseClassIllustrations/StrInt.dds"),
+    (1704.07, -3799.71, "Art/2DArt/BaseClassIllustrations/DexInt.dds"),
+];
+
+pub fn poe1_atlas_backdrop_layer_path(layer: &str) -> String {
+    format!("{}{}", POE1_ATLAS_SCREEN, layer)
+}
+
+pub fn poe1_atlas_league_backdrop(league: &str) -> String {
+    format!("{}AtlasPassiveSkillScreenGroupBackgroundLarge{}", POE1_ATLAS_SCREEN, league)
+}
+
+pub fn poe1_atlas_league_offset(league: &str) -> Option<(i64, i64)> {
+    POE1_ATLAS_BACKDROP_OFFSETS.iter().find(|(id, _, _)| *id == league).map(|(_, x, y)| (*x, *y))
+}
 
 /// `Art/2DArt/PassiveTree/*CurvesTogether.dds`: nine quarter-arcs (one per
 /// orbit radius, centred on the sheet's bottom-right corner) plus a straight
@@ -248,12 +302,57 @@ const POE1_CONNECTION_ART: [(&str, &str); 2] = [
     ("Atlas", "Art/2DArt/UIImages/InGame/AtlasRegions/AtlasTrees/AtlasAscendancyCurves"),
 ];
 
+/// PoE 1's `PassiveSkillTreeConnectionArt` rows keyed by `Id`; its schema swaps `Active` and `Mask`.
+pub fn parse_connection_art_by_id_poe1(bytes: Vec<u8>, schema: &Schema) -> Result<HashMap<String, ConnectionArt>, String> {
+    let table = find_table(schema, "PassiveSkillTreeConnectionArt", false)?;
+    let reader = crate::dat::analysis::open_checked(bytes, "passiveskilltreeconnectionart.datc64", table)?;
+    let id_col = col_index(table, "Id");
+    let normal_col = col_index(table, "Normal");
+    let intermediate_col = col_index(table, "Intermediate");
+    let intermediate2_col = col_index(table, "Intermediate2");
+    let active_col = col_index(table, "Active");
+    let mask_col = col_index(table, "Mask");
+    let ornament1_col = col_index(table, "Ornament1");
+    let ornament2_col = col_index(table, "Ornament2");
+
+    let mut out = HashMap::new();
+    for i in 0..reader.row_count {
+        let row = reader.read_row(i, table).map_err(|e| e.to_string())?;
+        let get = |c: Option<usize>| c.and_then(|c| row.get(c)).map(as_string).unwrap_or_default();
+        let id = get(id_col);
+        if id.is_empty() {
+            continue;
+        }
+        let raw_active = get(active_col);
+        let raw_mask = get(mask_col);
+        let active = [raw_active.as_str(), raw_mask.as_str()]
+            .into_iter()
+            .find(|p| p.starts_with("Art/2DArt/PassiveTree/"))
+            .unwrap_or(raw_active.as_str())
+            .to_string();
+        out.insert(
+            id,
+            ConnectionArt {
+                normal: get(normal_col),
+                intermediate: get(intermediate_col),
+                intermediate2: get(intermediate2_col),
+                active,
+                mask: raw_mask,
+                ornament1: get(ornament1_col),
+                ornament2: get(ornament2_col),
+            },
+        );
+    }
+    Ok(out)
+}
+
 /// PoE 1's UI art row names its frames and points at a background art row.
 pub fn parse_ui_art_poe1(
     bytes: Vec<u8>,
     schema: &Schema,
     node_frames: &[FrameArt],
     backgrounds: &[GroupBackground],
+    connections: &HashMap<String, ConnectionArt>,
 ) -> Result<(HashMap<String, SkillTreeArtSet>, Vec<String>), String> {
     let table = find_table(schema, "PassiveSkillTreeUIArt", false)?;
     let reader = crate::dat::analysis::open_checked(bytes, "passiveskilltreeuiart.datc64", table)?;
@@ -279,24 +378,87 @@ pub fn parse_ui_art_poe1(
                 frames.insert(*kind, frame);
             }
         }
+        if id == "Character" && !frames.contains_key(&NodeFrameKind::Jewel) {
+            frames.insert(
+                NodeFrameKind::Jewel,
+                FrameArt {
+                    id: "CharacterJewel".to_string(),
+                    normal: POE1_JEWEL_NORMAL.to_string(),
+                    can_allocate: POE1_JEWEL_CAN_ALLOCATE.to_string(),
+                    active: POE1_JEWEL_ACTIVE.to_string(),
+                    ..FrameArt::default()
+                },
+            );
+        }
         let group_background = bg_col
             .and_then(|c| row.get(c))
             .and_then(as_row)
             .and_then(|r| backgrounds.get(r))
             .cloned()
             .unwrap_or_default();
-        let connection = POE1_CONNECTION_ART
-            .iter()
-            .find(|(tree, _)| *tree == id)
-            .map(|(_, prefix)| ConnectionArt {
-                normal: format!("{}Normal", prefix),
-                intermediate: format!("{}Intermediate", prefix),
-                intermediate2: format!("{}Intermediate", prefix),
-                active: format!("{}Active", prefix),
-                ..ConnectionArt::default()
+        let connection = connections
+            .get(&id)
+            .cloned()
+            .or_else(|| {
+                POE1_CONNECTION_ART.iter().find(|(tree, _)| *tree == id).map(|(_, prefix)| ConnectionArt {
+                    normal: format!("{}Normal", prefix),
+                    intermediate: format!("{}Intermediate", prefix),
+                    intermediate2: format!("{}Intermediate", prefix),
+                    active: format!("{}Active", prefix),
+                    ..ConnectionArt::default()
+                })
             })
             .unwrap_or_default();
         out.insert(id, SkillTreeArtSet { group_background, frames, connection, glow: String::new() });
+    }
+    Ok((out, ids))
+}
+
+/// PoE 1's `PassiveSkillTreeUIArtAscendancy` rows: base ascendancies (`Default`) and bloodline panels.
+pub fn parse_ascendancy_ui_art_poe1(bytes: Vec<u8>, schema: &Schema) -> Result<(HashMap<String, SkillTreeArtSet>, Vec<String>), String> {
+    let table = find_table(schema, "PassiveSkillTreeUIArtAscendancy", false)?;
+    let reader = crate::dat::analysis::open_checked(bytes, "passiveskilltreeuiartascendancy.datc64", table)?;
+    let id_col = col_index(table, "Id").ok_or("PassiveSkillTreeUIArtAscendancy missing Id")?;
+    let start_col = col_index(table, "StartNode");
+    let p_norm = col_index(table, "PassiveFrameNormal");
+    let p_can = col_index(table, "PassiveFrameCanAllocate");
+    let p_act = col_index(table, "PassiveFrameActive");
+    let n_norm = col_index(table, "NotableFrameNormal");
+    let n_can = col_index(table, "NotableFrameCanAllocate");
+    let n_act = col_index(table, "NotableFrameActive");
+    let j_norm = col_index(table, "SocketFrameNormal");
+    let j_can = col_index(table, "SocketFrameCanAllocate");
+    let j_act = col_index(table, "SocketFrameActive");
+
+    let mut out = HashMap::new();
+    let mut ids = Vec::with_capacity(reader.row_count as usize);
+    for i in 0..reader.row_count {
+        let row = reader.read_row(i, table).map_err(|e| e.to_string())?;
+        let text = |c: Option<usize>| c.and_then(|c| row.get(c)).map(as_string).unwrap_or_default();
+        let id = text(Some(id_col));
+        ids.push(id.clone());
+        if id.is_empty() {
+            continue;
+        }
+        let mut frames = HashMap::new();
+        let start = text(start_col);
+        if !start.is_empty() {
+            frames.insert(
+                NodeFrameKind::AscendancyStart,
+                FrameArt { normal: start.clone(), can_allocate: start.clone(), active: start, ..FrameArt::default() },
+            );
+        }
+        for (kind, nc, cc, ac) in [
+            (NodeFrameKind::Passive, p_norm, p_can, p_act),
+            (NodeFrameKind::Notable, n_norm, n_can, n_act),
+            (NodeFrameKind::Jewel, j_norm, j_can, j_act),
+        ] {
+            let (normal, can_allocate, active) = (text(nc), text(cc), text(ac));
+            if !normal.is_empty() || !active.is_empty() {
+                frames.insert(kind, FrameArt { normal, can_allocate, active, ..FrameArt::default() });
+            }
+        }
+        out.insert(id, SkillTreeArtSet { frames, ..SkillTreeArtSet::default() });
     }
     Ok((out, ids))
 }

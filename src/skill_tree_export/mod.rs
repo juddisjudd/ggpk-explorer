@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 /// Keystones this close to a node are listed in its `keystonesInRadius`.
 pub const KEYSTONE_RADIUS: f64 = 1380.0;
+pub const ATLAS_PSG_PATH: &str = "metadata/atlasskillgraphs/atlasskillgraph.psg";
 
 const VIEWER_HTML: &str = include_str!("viewer.html");
 
@@ -385,8 +386,13 @@ pub(crate) fn export_tree(
     files += write("tattoo-active-effect", &tattoos, sheets::square_width(&tattoos), &mut sheet_jsons, &mut sprite_jsons)?;
 
     progress("Atlas backdrops");
-    let backdrops: Vec<(String, String)> =
-        tree.atlas_backdrops.iter().map(|b| (b.sprite.clone(), b.path.clone())).collect();
+    let mut backdrops: Vec<(String, String)> = Vec::new();
+    let mut seen_bg = HashSet::new();
+    for (sprite, path) in tree.atlas_backdrops.iter().map(|b| (&b.sprite, &b.path)).chain(tree.atlas_extras.iter().map(|(s, p)| (s, p))) {
+        if !path.is_empty() && seen_bg.insert(sprite.clone()) {
+            backdrops.push((sprite.clone(), path.clone()));
+        }
+    }
     let backdrops = scaled_sprites(&mut store, &backdrops, 0.5);
     files += write("atlas-background", &backdrops, 4000, &mut sheet_jsons, &mut sprite_jsons)?;
 
@@ -480,6 +486,8 @@ pub struct TreeBuild {
     mastery_images: Vec<String>,
     class_sheets: Vec<ClassSheet>,
     atlas_backdrops: Vec<AtlasBackdrop>,
+    /// Extra atlas/Breach sprites (start emblems, subtree icons, decorators) packed into `atlas-background`.
+    atlas_extras: Vec<(String, String)>,
     /// Every texture path above, for one batched fetch.
     texture_paths: Vec<String>,
 }
@@ -502,62 +510,71 @@ struct NodeCalc {
     edge_out: Vec<usize>,
 }
 
-/// One of the atlas tree's painted backdrops, placed in world units. The
-/// textures are square, so a single side covers both axes.
 struct AtlasBackdrop {
     sprite: String,
     path: String,
     x: f64,
     y: f64,
-    size: f64,
+    w: f64,
+    h: f64,
 }
 
-/// The atlas backdrops: one behind the main tree and one behind each league
-/// subtree. Each is sized from the nodes hanging off its own root — the
-/// subtrees sit well outside the main tree, so the whole graph's extent is far
-/// too big. Mirrors what `psg_viewer` draws in the app.
 fn atlas_backdrops(psg: &PsgFile, db: &SkillGraphDatabase, calc: &HashMap<u32, NodeCalc>) -> Vec<AtlasBackdrop> {
-    use crate::skill_tree::layout::{ATLAS_MAIN_TREE_BG_SCALE, ATLAS_SUBTREE_BG_MIN, ATLAS_SUBTREE_BG_SCALE};
-    if psg.graph_type != 1 {
-        return Vec::new();
+    use crate::skill_tree::art::{
+        POE2_ATLAS_MAIN_BG_ROOT_Y_OFFSET_FRAC, POE2_ATLAS_MAIN_BG_WORLD_SCALE, POE2_ATLAS_SUBTREE_BG_DEFAULT_SCALE,
+    };
+    if psg.graph_type == 2 {
+        if calc.is_empty() {
+            return Vec::new();
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for c in calc.values() {
+            x0 = x0.min(c.x);
+            y0 = y0.min(c.y);
+            x1 = x1.max(c.x);
+            y1 = y1.max(c.y);
+        }
+        return vec![AtlasBackdrop {
+            sprite: format!("atlasBackground:{}", art_name(crate::skill_tree::art::BREACH_BACKDROP)),
+            path: crate::skill_tree::art::BREACH_BACKDROP.to_string(),
+            x: (x0 + x1) / 2.0,
+            y: (y0 + y1) / 2.0,
+            w: 9960.0,
+            h: 8728.0,
+        }];
     }
-    let mut bounds: HashMap<u32, (f64, f64, f64, f64)> = HashMap::new();
-    for (node, root) in psg.root_membership() {
-        let Some(c) = calc.get(&node) else { continue };
-        let e = bounds.entry(root).or_insert((c.x, c.y, c.x, c.y));
-        e.0 = e.0.min(c.x);
-        e.1 = e.1.min(c.y);
-        e.2 = e.2.max(c.x);
-        e.3 = e.3.max(c.y);
+    if psg.graph_type != 1 || psg.is_poe1() {
+        return Vec::new();
     }
 
     let mut out = Vec::new();
     for &root in &psg.roots {
         let Some(info) = db.nodes.get(&root) else { continue };
-        let Some(&(x0, y0, x1, y1)) = bounds.get(&root) else { continue };
-        let longest = (x1 - x0).max(y1 - y0);
+        let Some(c) = calc.get(&root) else { continue };
         match &info.atlas_subtree_background {
-            // A subtree hangs its backdrop off its own root, nudged by the
-            // offset the DAT gives it.
-            Some((path, ix, iy)) => {
-                let Some(c) = calc.get(&root) else { continue };
+            Some((path, ix, iy, scale)) => {
+                let mult = if *scale > 0.0 { *scale } else { POE2_ATLAS_SUBTREE_BG_DEFAULT_SCALE };
+                let side = 608.0 * mult as f64;
                 out.push(AtlasBackdrop {
                     sprite: format!("atlasBackground:{}", art_name(path)),
                     path: path.clone(),
                     x: c.x + *ix as f64,
                     y: c.y + *iy as f64,
-                    size: (longest * ATLAS_SUBTREE_BG_SCALE as f64).max(ATLAS_SUBTREE_BG_MIN as f64),
+                    w: side,
+                    h: side,
                 });
             }
-            // The main tree's root has no subtree art; its backdrop is the one
-            // path that no DAT row points at, centred on what it covers.
-            None => out.push(AtlasBackdrop {
-                sprite: format!("atlasBackground:{}", art_name(ATLAS_MAIN_TREE_BG_PATH)),
-                path: ATLAS_MAIN_TREE_BG_PATH.to_string(),
-                x: (x0 + x1) / 2.0,
-                y: (y0 + y1) / 2.0,
-                size: longest * ATLAS_MAIN_TREE_BG_SCALE as f64,
-            }),
+            None => {
+                let side = 3848.0 * POE2_ATLAS_MAIN_BG_WORLD_SCALE as f64;
+                out.push(AtlasBackdrop {
+                    sprite: format!("atlasBackground:{}", art_name(ATLAS_MAIN_TREE_BG_PATH)),
+                    path: ATLAS_MAIN_TREE_BG_PATH.to_string(),
+                    x: c.x,
+                    y: c.y - side * POE2_ATLAS_MAIN_BG_ROOT_Y_OFFSET_FRAC as f64,
+                    w: side,
+                    h: side,
+                });
+            }
         }
     }
     out
@@ -1352,7 +1369,7 @@ pub fn build_tree(psg: &PsgFile, db: &SkillGraphDatabase, tables: &tables::Extra
         .unwrap_or_default();
 
     let mut group_backgrounds = Vec::new();
-    if psg.graph_type == 0 {
+    if psg.graph_type == 0 && !psg.is_poe1() {
         group_backgrounds.push(("startNode:MainCircleActive".to_string(), MAIN_CIRCLE_ACTIVE_FULL.to_string()));
         group_backgrounds.push(("startNode:MainCircle".to_string(), crate::skill_tree::art::MAIN_CIRCLE.to_string()));
     }
@@ -1424,10 +1441,60 @@ pub fn build_tree(psg: &PsgFile, db: &SkillGraphDatabase, tables: &tables::Extra
     }
 
     let backdrops = atlas_backdrops(psg, db, &calc);
+    let mut atlas_extras: Vec<(String, String)> = Vec::new();
+    let mut start_emblems: Vec<J> = Vec::new();
+    let mut atlas_decorators: Vec<J> = Vec::new();
+    let mut subtree_icons = J::obj();
+    if psg.graph_type == 1 && !psg.is_poe1() {
+        for d in &db.decorators {
+            for (path, angle) in [(&d.background, d.rotation_deg), (&d.blocked, 0.0)] {
+                if path.is_empty() {
+                    continue;
+                }
+                let sprite = format!("atlasBackground:{}", art_name(path));
+                atlas_extras.push((sprite.clone(), path.clone()));
+                let mut o = J::obj();
+                o.set("sprite", J::str(&sprite));
+                o.set("x", J::num(d.x as f64));
+                o.set("y", J::num(d.y as f64));
+                o.set("angle", J::num(angle as f64));
+                o.set("scale", J::num(d.scale as f64));
+                atlas_decorators.push(o);
+            }
+        }
+        for &root in &psg.roots {
+            let icon = db
+                .nodes
+                .get(&root)
+                .and_then(|i| i.atlas_subtree_icon.as_deref())
+                .filter(|p| !p.is_empty())
+                .unwrap_or(crate::skill_tree::art::POE2_ATLAS_GENERAL_START);
+            let sprite = format!("atlasBackground:{}", art_name(icon));
+            atlas_extras.push((sprite.clone(), icon.to_string()));
+            subtree_icons.set(&root.to_string(), J::str(&sprite));
+        }
+    } else if psg.graph_type == 2 {
+        let start_sprite = format!("atlasBackground:{}", art_name(crate::skill_tree::art::BREACH_START));
+        atlas_extras.push((start_sprite.clone(), crate::skill_tree::art::BREACH_START.to_string()));
+        for &root in &psg.roots {
+            let Some(c) = calc.get(&root) else { continue };
+            let mut s = J::obj();
+            s.set("sprite", J::str(&start_sprite));
+            s.set("x", J::num(c.x));
+            s.set("y", J::num(c.y));
+            s.set("size", J::Int(104));
+            start_emblems.push(s);
+        }
+    }
+
     texture_paths.extend(backdrops.iter().map(|b| b.path.clone()));
+    texture_paths.extend(atlas_extras.iter().map(|(_, p)| p.clone()));
     texture_paths.retain(|p| !p.is_empty());
 
     let mut extras = viewer_extras(psg, db, &radii, art_set.map(|a| &a.group_background));
+    if psg.is_poe1() {
+        extras.set("isPoe1", J::Bool(true));
+    }
     extras.set(
         "atlasBackdrops",
         J::Arr(
@@ -1438,12 +1505,22 @@ pub fn build_tree(psg: &PsgFile, db: &SkillGraphDatabase, tables: &tables::Extra
                     o.set("sprite", J::str(&b.sprite));
                     o.set("x", J::num(b.x));
                     o.set("y", J::num(b.y));
-                    o.set("size", J::num(b.size));
+                    o.set("w", J::num(b.w));
+                    o.set("h", J::num(b.h));
                     o
                 })
                 .collect(),
         ),
     );
+    if !start_emblems.is_empty() {
+        extras.set("startEmblems", J::Arr(start_emblems));
+    }
+    if !atlas_decorators.is_empty() {
+        extras.set("atlasDecorators", J::Arr(atlas_decorators));
+    }
+    if !subtree_icons.is_empty() {
+        extras.set("atlasSubtreeIcons", subtree_icons);
+    }
     let node_count = order.len();
     TreeBuild {
         name: tables.tree_name.clone(),
@@ -1459,6 +1536,7 @@ pub fn build_tree(psg: &PsgFile, db: &SkillGraphDatabase, tables: &tables::Extra
         tattoo_effects,
         class_sheets,
         atlas_backdrops: backdrops,
+        atlas_extras,
         texture_paths,
     }
 }
@@ -1865,6 +1943,31 @@ mod tests {
         assert_eq!(tree.data.get("min_x"), Some(&J::Int(100)));
         assert_eq!(tree.data.get("max_x"), Some(&J::Int(300)));
         assert_eq!(tree.data.get("groups").unwrap().get("2").unwrap().get("orbits"), Some(&J::ints([1i64])));
+    }
+
+    #[test]
+    fn breach_tree_export_includes_backdrop_and_start_emblem() {
+        use crate::dat::psg::{PsgGroup, PsgNode};
+        let psg = PsgFile {
+            graph_type: 2,
+            roots: vec![1],
+            passives_per_orbit: vec![1, 12, 24, 24, 72, 72, 72, 24, 72, 144],
+            groups: vec![PsgGroup {
+                x: 200.0,
+                y: -100.0,
+                is_proxy: false,
+                background_type: 0,
+                background_flag: 0,
+                nodes: vec![PsgNode { skill_id: 1, radius: 0, position: 0, connections: vec![] }],
+            }],
+        };
+        let db = SkillGraphDatabase::default();
+        let tables = tables::ExtraTables { tree_name: "Breach".into(), ..Default::default() };
+        let tree = build_tree(&psg, &db, &tables);
+        assert_eq!(tree.atlas_backdrops.len(), 1);
+        assert_eq!(tree.atlas_backdrops[0].path, crate::skill_tree::art::BREACH_BACKDROP);
+        assert_eq!((tree.atlas_backdrops[0].w, tree.atlas_backdrops[0].h), (9960.0, 8728.0));
+        assert!(tree.extras.get("startEmblems").is_some());
     }
 }
 

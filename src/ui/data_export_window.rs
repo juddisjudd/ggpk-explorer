@@ -27,6 +27,8 @@ pub enum ExportKind {
     Pob,
     /// Path of Building's `src/TreeData` folders.
     Tree,
+    /// Official GGG atlas skill tree export (`grindinggear/atlastree-export`).
+    Atlas,
     /// Every DAT table, whole.
     Tables,
 }
@@ -37,7 +39,7 @@ impl ExportKind {
             ExportKind::Semantic => crate::data_export::registry(),
             ExportKind::Pob => crate::pob_export::registry(),
             ExportKind::Tree => crate::pob_tree::registry(),
-            ExportKind::Tables => Vec::new(),
+            ExportKind::Atlas | ExportKind::Tables => Vec::new(),
         }
     }
 
@@ -145,7 +147,7 @@ impl DataExportWindow {
 
     fn ready(&self) -> bool {
         match self.kind {
-            ExportKind::Tables => true,
+            ExportKind::Atlas | ExportKind::Tables => true,
             ExportKind::Tree => self.version.is_some() && self.selected() > 0,
             _ => self.selected() > 0,
         }
@@ -172,6 +174,10 @@ impl DataExportWindow {
             ExportKind::Tree => (
                 "Export PoB Tree",
                 "Path of Building's passive tree folders, as in its src/TreeData. PoE 2 gets 0_X with tree.lua, tree.json, the texture sheets and orbit images. PoE 1 gets 3_X and 3_X_ruthless with tree.lua, sprites.lua and the sheet images. Assets adds what PoB keeps beside those folders: legion sheets, class backgrounds, jewel circles and the Assets rings.",
+            ),
+            ExportKind::Atlas => (
+                "Export Atlas Tree",
+                "Official GGG atlas skill tree export (grindinggear/atlastree-export layout). For PoE 1, writes data.json, league.json, ruthless.json, ruthless-league.json, and all sprite sheets across five zoom levels under assets/. For PoE 2, writes data.json, sprite sheets, and an HTML viewer.",
             ),
             ExportKind::Tables => (
                 "Export DAT Tables",
@@ -255,7 +261,7 @@ impl DataExportWindow {
                     );
                 }
 
-                if kind != ExportKind::Tables {
+                if !matches!(kind, ExportKind::Atlas | ExportKind::Tables) {
                     ui.horizontal(|ui| {
                         modal_section(ui, if kind == ExportKind::Tree { "TREES" } else { "DUMPS" });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -397,6 +403,23 @@ mod tests {
         let options = w.options();
         assert_eq!(options.only, vec!["Mods".to_string(), "Stats".to_string()]);
         assert!(options.strip_null && options.table_formats.csv && options.table_formats.json);
+    }
+
+    #[test]
+    fn the_atlas_dialog_is_ready_without_modules_and_honours_flat() {
+        let mut w = DataExportWindow::new(ExportKind::Atlas);
+        w.open_with(Some("3.30.0.3".into()), Game::Poe1);
+        assert!(w.modules.is_empty());
+        assert!(w.ready());
+        assert_eq!(w.options().version.as_deref(), Some("3.30.0.3"));
+        assert!(!w.options().flat);
+
+        w.versioned = false;
+        assert!(w.options().flat);
+        assert_eq!(w.options().version, None);
+
+        w.open_with(None, Game::Poe1);
+        assert!(w.ready());
     }
 
     #[test]

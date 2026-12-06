@@ -1,6 +1,6 @@
 use eframe::egui;
 use crate::bundles::extract::{decompress_bundle, dds_path_candidates, extract_bundle_file_sync, find_file_info_by_path, resolve_texture_path};
-use crate::skill_tree::{build_skill_graph_db, collect_needed_texture_paths};
+use crate::skill_tree::{build_atlas_skill_graph_db, build_skill_graph_db, collect_needed_texture_paths};
 use crate::ggpk::reader::GgpkReader;
 use std::collections::HashMap;
 
@@ -130,22 +130,27 @@ pub struct ContentView {
     // the atlas stat-description CSD files, shared by every open atlas .psg.
     pub skill_graph_db: Option<std::sync::Arc<crate::skill_tree::atlas_node_db::SkillGraphDatabase>>,
     skill_graph_db_rx: Option<std::sync::mpsc::Receiver<Result<crate::skill_tree::atlas_node_db::SkillGraphDatabase, String>>>,
+    pub atlas_skill_graph_db: Option<std::sync::Arc<crate::skill_tree::atlas_node_db::SkillGraphDatabase>>,
+    atlas_skill_graph_db_rx: Option<std::sync::mpsc::Receiver<Result<crate::skill_tree::atlas_node_db::SkillGraphDatabase, String>>>,
     table_stats_rx: Option<std::sync::mpsc::Receiver<Vec<crate::dat::analysis::TableStats>>>,
     /// Identity of the index the DAT viewer's table stats were computed for.
     table_stats_for: usize,
     skill_graph_db_loading: bool,
+    atlas_skill_graph_db_loading: bool,
 
     // DDS textures referenced by skill graph art (node icons, frames,
     // connectors, group backgrounds) — path-keyed, shared across every open
     // .psg viewer. Fetched/decoded lazily in small batches as `psg_viewer`
     // discovers which paths the currently-open tree actually needs.
     pub psg_texture_cache: HashMap<String, egui::TextureHandle>,
+    /// Original full-resolution pixel dimensions of each cached PSG texture before mip downscaling.
+    pub psg_texture_sizes: HashMap<String, [u32; 2]>,
     /// In-flight skill tree export: file hash it was started from + status channel.
     tree_export_rx: Option<(u64, std::sync::mpsc::Receiver<crate::export::ExportStatus>)>,
     psg_texture_pending: std::collections::HashSet<String>,
     /// Paths that could not be resolved/decoded — never re-requested.
     psg_texture_failed: std::collections::HashSet<String>,
-    psg_texture_rx: Option<std::sync::mpsc::Receiver<Vec<(String, Option<egui::ColorImage>)>>>,
+    psg_texture_rx: Option<std::sync::mpsc::Receiver<Vec<(String, Option<(egui::ColorImage, [u32; 2])>)>>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -223,11 +228,15 @@ impl Default for ContentView {
 
             skill_graph_db: None,
             skill_graph_db_rx: None,
+            atlas_skill_graph_db: None,
+            atlas_skill_graph_db_rx: None,
             table_stats_rx: None,
             table_stats_for: 0,
             skill_graph_db_loading: false,
+            atlas_skill_graph_db_loading: false,
 
             psg_texture_cache: HashMap::new(),
+            psg_texture_sizes: HashMap::new(),
             tree_export_rx: None,
             psg_texture_pending: std::collections::HashSet::new(),
             psg_texture_failed: std::collections::HashSet::new(),
@@ -317,6 +326,16 @@ impl ContentView {
                 self.skill_graph_db_loading = false;
                 match result {
                     Ok(db) => self.skill_graph_db = Some(std::sync::Arc::new(db)),
+                    Err(e) => println!("Skill graph DB build failed: {}", e),
+                }
+            }
+        }
+        if let Some(rx) = &self.atlas_skill_graph_db_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.atlas_skill_graph_db_rx = None;
+                self.atlas_skill_graph_db_loading = false;
+                match result {
+                    Ok(db) => self.atlas_skill_graph_db = Some(std::sync::Arc::new(db)),
                     Err(e) => println!("Atlas skill DB build failed: {}", e),
                 }
             }
@@ -329,19 +348,22 @@ impl ContentView {
         if let Some(rx) = &self.psg_texture_rx {
             if let Ok(batch) = rx.try_recv() {
                 self.psg_texture_rx = None;
-                for (path, img) in batch {
+                for (path, decoded) in batch {
                     self.psg_texture_pending.remove(&path);
-                    if img.is_none() {
+                    if decoded.is_none() {
                         self.psg_texture_failed.insert(path.clone());
                     }
-                    if let Some(color_image) = img {
-                        // Connector sheets are tiled along straight lines.
-                        let options = if crate::skill_tree::art::is_connector_sheet(&path) {
+                    if let Some((color_image, orig_size)) = decoded {
+                        let options = if crate::skill_tree::art::is_connector_sheet(&path)
+                            || path.eq_ignore_ascii_case(crate::skill_tree::art::BACKGROUND_TILE)
+                            || path.eq_ignore_ascii_case(crate::skill_tree::art::POE2_ATLAS_BG_TILE)
+                        {
                             egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..Default::default() }
                         } else {
                             egui::TextureOptions::default()
                         };
                         let handle = ui.ctx().load_texture(&path, color_image, options);
+                        self.psg_texture_sizes.insert(path.clone(), orig_size);
                         self.psg_texture_cache.insert(path, handle);
                     }
                 }
@@ -494,21 +516,42 @@ impl ContentView {
                                      self.open_path(index, &p);
                                  }
                             } else if file_info.path.ends_with(".psg") {
+                                 let is_poe1_atlas = self.psg_cache.get(&hash).is_some_and(|p| p.is_poe1() && p.graph_type == 1);
                                  if self.psg_cache.contains_key(&hash) {
-                                     self.ensure_skill_graph_db_loading(reader.clone(), index);
-                                     if let Some(db) = self.skill_graph_db.clone() {
+                                     if is_poe1_atlas {
+                                         self.ensure_atlas_skill_graph_db_loading(reader.clone(), index);
+                                     } else {
+                                         self.ensure_skill_graph_db_loading(reader.clone(), index);
+                                     }
+                                     let active_db = if is_poe1_atlas {
+                                         self.atlas_skill_graph_db.clone()
+                                     } else {
+                                         self.skill_graph_db.clone()
+                                     };
+                                     if let Some(db) = active_db {
                                          let needed = self.psg_cache.get(&hash).map(|psg| collect_needed_texture_paths(psg, &db));
                                          if let Some(needed) = needed {
-                                             self.ensure_psg_textures_loading(reader.clone(), index, needed);
+                                             self.ensure_psg_textures_loading(reader.clone(), index, needed, &db);
                                          }
                                      }
                                  }
                                  let is_loading_art = self.is_psg_art_loading();
+                                 let active_db = if is_poe1_atlas {
+                                     self.atlas_skill_graph_db.clone()
+                                 } else {
+                                     self.skill_graph_db.clone()
+                                 };
                                  if let Some(psg_file) = self.psg_cache.get(&hash) {
                                      let state = self.psg_viewer_state.entry(hash).or_default();
-                                     state.skill_db = self.skill_graph_db.clone();
+                                     state.skill_db = active_db;
                                      let show_graph = state.show_graph;
-                                     let mut viewer = crate::ui::psg_viewer::PsgViewer::new(state, psg_file, &self.psg_texture_cache, is_loading_art);
+                                     let mut viewer = crate::ui::psg_viewer::PsgViewer::new(
+                                         state,
+                                         psg_file,
+                                         &self.psg_texture_cache,
+                                         &self.psg_texture_sizes,
+                                         is_loading_art,
+                                     );
                                      viewer.art_pending = self.psg_texture_pending.len();
 
                                      if show_graph {
@@ -759,11 +802,23 @@ impl ContentView {
                                           }
                                       } else if file_info.path.ends_with(".psg") {
                 let is_loading_art = self.is_psg_art_loading();
+                let is_poe1_atlas = self.psg_cache.get(&hash).is_some_and(|p| p.is_poe1() && p.graph_type == 1);
+                let active_db = if is_poe1_atlas {
+                    self.atlas_skill_graph_db.clone().or_else(|| self.skill_graph_db.clone())
+                } else {
+                    self.skill_graph_db.clone()
+                };
                 if let Some(psg_file) = self.psg_cache.get(&hash) {
                      let state = self.psg_viewer_state.entry(hash).or_default();
-                     state.skill_db = self.skill_graph_db.clone();
+                     state.skill_db = active_db;
                      let show_graph = state.show_graph;
-                     let mut viewer = crate::ui::psg_viewer::PsgViewer::new(state, psg_file, &self.psg_texture_cache, is_loading_art);
+                     let mut viewer = crate::ui::psg_viewer::PsgViewer::new(
+                         state,
+                         psg_file,
+                         &self.psg_texture_cache,
+                         &self.psg_texture_sizes,
+                         is_loading_art,
+                     );
                      viewer.art_pending = self.psg_texture_pending.len();
                      
                      if show_graph {
@@ -2292,6 +2347,26 @@ impl ContentView {
         });
     }
 
+    fn ensure_atlas_skill_graph_db_loading(&mut self, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) {
+        if self.atlas_skill_graph_db.is_some() || self.atlas_skill_graph_db_loading {
+            return;
+        }
+        let schema = match self.dat_viewer.schema.clone() {
+            Some(s) => s,
+            None => return,
+        };
+
+        self.atlas_skill_graph_db_loading = true;
+        let index = index.clone();
+        let steam_loader = self.steam_loader.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.atlas_skill_graph_db_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = build_atlas_skill_graph_db(reader.as_deref(), &index, steam_loader.as_ref(), &schema);
+            let _ = tx.send(result);
+        });
+    }
+
     /// Asks for a destination folder and runs the official-format skill tree
     /// export for `psg` on a background thread.
     fn start_tree_export(
@@ -2311,8 +2386,19 @@ impl ContentView {
             }
             return;
         };
-        let Some(out_dir) = rfd::FileDialog::new().set_title("Export skill tree to folder").pick_folder() else { return };
-        let source = crate::skill_tree_export::TreeExportSource::new(reader, index.clone(), self.steam_loader.clone(), schema);
+        let title = if psg.is_poe1() && psg.graph_type == 1 {
+            "Export PoE 1 atlas tree to folder"
+        } else {
+            "Export skill tree to folder"
+        };
+        let Some(out_dir) = rfd::FileDialog::new().set_title(title).pick_folder() else { return };
+        let source = crate::skill_tree_export::TreeExportSource::with_cdn(
+            reader,
+            index.clone(),
+            self.steam_loader.clone(),
+            self.cdn_loader.clone(),
+            schema,
+        );
         let db = self.skill_graph_db.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.tree_export_rx = Some((hash, rx));
@@ -2353,7 +2439,7 @@ impl ContentView {
     /// True while the shared skill graph database and/or any of its art
     /// textures are still being fetched/decoded in the background.
     pub fn is_psg_art_loading(&self) -> bool {
-        self.skill_graph_db_loading || self.psg_texture_rx.is_some() || !self.psg_texture_pending.is_empty()
+        self.skill_graph_db_loading || self.atlas_skill_graph_db_loading || self.psg_texture_rx.is_some() || !self.psg_texture_pending.is_empty()
     }
 
     /// Requests background fetch+decode of any of `paths` not already cached
@@ -2366,6 +2452,7 @@ impl ContentView {
         reader: Option<std::sync::Arc<GgpkReader>>,
         index: &std::sync::Arc<crate::bundles::index::Index>,
         paths: Vec<String>,
+        db: &crate::skill_tree::atlas_node_db::SkillGraphDatabase,
     ) {
         if self.psg_texture_rx.is_some() {
             return;
@@ -2388,8 +2475,8 @@ impl ContentView {
 
         let index = index.clone();
         let steam_loader = self.steam_loader.clone();
-        let atlas = self.skill_graph_db.as_ref().and_then(|db| db.ui_atlas.clone());
-        let game = crate::settings::Game::from_is_poe2(self.skill_graph_db.as_ref().map(|db| db.is_poe2).unwrap_or(true));
+        let atlas = db.ui_atlas.clone();
+        let game = crate::settings::Game::from_is_poe2(db.is_poe2);
         let (tx, rx) = std::sync::mpsc::channel();
         self.psg_texture_rx = Some(rx);
         std::thread::spawn(move || {
@@ -3056,26 +3143,42 @@ fn rgba_to_color_image(img: &image::RgbaImage) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())
 }
 
-/// Decodes DDS (or PNG/JPG/WebP) bytes, picking a mip that fits the tree-art budget.
 fn decode_dds_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
-    /// Tree art is drawn at world scale, never 1:1, so pick the first mip that
-    /// fits — the 4000² centre ring and 9960² Breach backdrop would otherwise
-    /// cost hundreds of MB of GPU memory each.
-    const MAX_DIM: u32 = 1024;
+    decode_dds_rgba_sized(bytes, 1024).map(|(img, _)| img)
+}
+
+/// Decodes DDS (or PNG/JPG/WebP) bytes, picking a mip that fits `max_dim`,
+/// and returns both the image and its full-resolution pixel dimensions.
+fn decode_dds_rgba_sized(bytes: &[u8], max_dim: u32) -> Option<(image::RgbaImage, [u32; 2])> {
     let mut cursor = std::io::Cursor::new(bytes);
     if let Ok(dds) = ddsfile::Dds::read(&mut cursor) {
+        let orig = [dds.get_width(), dds.get_height()];
         let mips = dds.get_num_mipmap_levels().max(1);
         let mut mip = 0u32;
-        let mut dim = dds.get_width().max(dds.get_height());
-        while dim > MAX_DIM && mip + 1 < mips {
+        let mut dim = orig[0].max(orig[1]);
+        while dim > max_dim && mip + 1 < mips {
             mip += 1;
             dim /= 2;
         }
         if let Ok(image) = image_dds::image_from_dds(&dds, mip) {
-            return Some(image);
+            return Some((image, orig));
         }
     }
-    image::load_from_memory(bytes).ok().map(|img| img.to_rgba8())
+    image::load_from_memory(bytes).ok().map(|img| {
+        let rgba = img.to_rgba8();
+        let orig = [rgba.width(), rgba.height()];
+        (rgba, orig)
+    })
+}
+
+fn read_cached_dim(path: &std::path::Path) -> Option<[u32; 2]> {
+    let text = std::fs::read_to_string(path.with_extension("dim")).ok()?;
+    let (w, h) = text.trim().split_once('x')?;
+    Some([w.parse().ok()?, h.parse().ok()?])
+}
+
+fn write_cached_dim(path: &std::path::Path, dim: [u32; 2]) {
+    let _ = std::fs::write(path.with_extension("dim"), format!("{}x{}", dim[0], dim[1]));
 }
 
 /// A sheet is decoded at full size, since the rectangles that index into it
@@ -3110,7 +3213,7 @@ fn fetch_and_decode_dds_batch(
     atlas: Option<&crate::skill_tree::ui_atlas::UiAtlas>,
     game: crate::settings::Game,
     paths: Vec<String>,
-) -> Vec<(String, Option<egui::ColorImage>)> {
+) -> Vec<(String, Option<(egui::ColorImage, [u32; 2])>)> {
     // Decoded art is cached per game, so clearing one game's cache leaves the
     // other's alone.
     let cache_dir = crate::settings::AppSettings::cache_dir(game).join("cache").join("tree_art");
@@ -3136,8 +3239,22 @@ fn fetch_and_decode_dds_batch(
         .map(|(path, info, entry)| {
             let Some(info) = info else { return (path, None) };
             let cache_file = tree_art_cache_path(game, &path, info);
+            let lower = path.to_ascii_lowercase();
+            let is_large_backdrop = lower.contains("atlaspassivebackground")
+                || lower.contains("atlasmaintreebg")
+                || lower.contains("breachtreepassivebackground")
+                || lower.contains("baseclassillustrations")
+                || lower.contains("passivetreemaincircle");
             if let Ok(img) = image::open(&cache_file) {
-                return (path, Some(rgba_to_color_image(&img.to_rgba8())));
+                let rgba = img.to_rgba8();
+                let cached_dim = read_cached_dim(&cache_file).or_else(|| entry.as_ref().map(|e| [e.width(), e.height()]));
+                if let Some(dim) = cached_dim {
+                    return (path, Some((rgba_to_color_image(&rgba), dim)));
+                }
+                if !is_large_backdrop {
+                    let dim = [rgba.width(), rgba.height()];
+                    return (path, Some((rgba_to_color_image(&rgba), dim)));
+                }
             }
             let bytes = if info.bundle_index == crate::bundles::index::GGPK_LOOSE_FILE_SENTINEL
                 || info.bundle_index == crate::bundles::steam::LOOSE_FILE_SENTINEL
@@ -3153,7 +3270,7 @@ fn fetch_and_decode_dds_batch(
                     (end <= data.len()).then(|| data[start..end].to_vec())
                 })
             };
-            let img = match &entry {
+            let decoded = match &entry {
                 // Sheet coordinates are full-resolution, so the sheet is
                 // decoded at its own size and kept for its other images.
                 Some(entry) => {
@@ -3164,13 +3281,21 @@ fn fetch_and_decode_dds_batch(
                         .as_ref()
                         .and_then(|(_, sheet)| sheet.as_ref())
                         .and_then(|sheet| crate::skill_tree::ui_atlas::crop(sheet, entry))
+                        .map(|img| {
+                            let dim = [img.width(), img.height()];
+                            (img, dim)
+                        })
                 }
-                None => bytes.and_then(|b| decode_dds_rgba(&b)),
+                None => {
+                    let max_dim = if is_large_backdrop { 2048 } else { 1024 };
+                    bytes.and_then(|b| decode_dds_rgba_sized(&b, max_dim))
+                }
             };
-            if let Some(img) = &img {
+            if let Some((img, dim)) = &decoded {
                 let _ = img.save(&cache_file);
+                write_cached_dim(&cache_file, *dim);
             }
-            (path, img.map(|i| rgba_to_color_image(&i)))
+            (path, decoded.map(|(i, dim)| (rgba_to_color_image(&i), dim)))
         })
         .collect()
 }

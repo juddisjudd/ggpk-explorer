@@ -17,46 +17,7 @@ use crate::skill_tree_export::{export_tree, TreeExportOptions, TreeExportSource}
 use std::path::Path;
 use std::sync::Arc;
 
-/// Where PoB puts each ascendancy's start group (`NODE_GROUPS`).
-const NODE_GROUPS: [(&str, i64, i64); 37] = [
-    ("Juggernaut", -10400, 5200),
-    ("Berserker", -10400, 3700),
-    ("Chieftain", -10400, 2200),
-    ("Raider", 10200, 5200),
-    ("Deadeye", 10200, 2200),
-    ("Pathfinder", 10200, 3700),
-    ("Occultist", -1500, -9850),
-    ("Elementalist", 0, -9850),
-    ("Necromancer", 1500, -9850),
-    ("Slayer", 1500, 9800),
-    ("Gladiator", -1500, 9800),
-    ("Champion", 0, 9800),
-    ("Inquisitor", -10400, -2200),
-    ("Hierophant", -10400, -3700),
-    ("Guardian", -10400, -5200),
-    ("Assassin", 10200, -5200),
-    ("Trickster", 10200, -3700),
-    ("Saboteur", 10200, -2200),
-    ("Ascendant", -7800, 7200),
-    ("Reliquarian", -7800, 8900),
-    ("Luminary", -7800, 10600),
-    ("Warden", 8250, 8350),
-    ("Primalist", 7200, 9400),
-    ("Warlock", 9300, 7300),
-    ("Aul", -6750, 12000),
-    ("Breachlord", -5250, 12000),
-    ("Catarina", -3750, 12000),
-    ("Trialmaster", -2250, 12000),
-    ("Delirious", -750, 12000),
-    ("Farrul", 750, 12000),
-    ("Lycia", 2250, 12000),
-    ("KingInTheMists", 3750, 12000),
-    ("Olroth", 5250, 12000),
-    ("Oshabi", 6750, 12000),
-    ("Necromantic", 9750, 12000),
-    ("Abyssal", -750, 13600),
-    ("Brinerot", 750, 13600),
-];
+use crate::skill_tree::layout::POE1_POB_ASCENDANCY_POSITIONS as NODE_GROUPS;
 
 /// A node the game retired that PoB still lets old builds use
 /// (`EXTRA_NODES`, `EXTRA_NODE_IDS`, `EXTRA_NODES_STATS`).

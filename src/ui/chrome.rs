@@ -23,6 +23,7 @@ pub struct ChromeActions {
     pub export_data: bool,
     pub export_pob: bool,
     pub export_tree: bool,
+    pub export_atlas: bool,
     pub export_tables: bool,
     pub open_about: bool,
     pub open_command_palette: bool,
@@ -43,6 +44,7 @@ impl ChromeActions {
             export_data: false,
             export_pob: false,
             export_tree: false,
+            export_atlas: false,
             export_tables: false,
             open_about: false,
             open_command_palette: false,
@@ -371,6 +373,7 @@ impl AppChrome {
                         let mut export_data = false;
                         let mut export_pob = false;
                         let mut export_tree = false;
+                        let mut export_atlas = false;
                         let mut export_tables = false;
                         let mut toggle_inspector = false;
                         Self::nav_button_menu(ui, "File", |ui| {
@@ -412,6 +415,14 @@ impl AppChrome {
                                 ui.close_menu();
                             }
                             if ui
+                                .button("Export Atlas Tree...")
+                                .on_hover_text("Write the atlas skill tree in GGG's official atlastree-export layout (data.json, league.json, ruthless variants, and sprite sheets)")
+                                .clicked()
+                            {
+                                export_atlas = true;
+                                ui.close_menu();
+                            }
+                            if ui
                                 .button("Export DAT Tables...")
                                 .on_hover_text("Write every DAT table whole, as JSON and/or CSV, with foreign keys named by their target row's key")
                                 .clicked()
@@ -444,6 +455,9 @@ impl AppChrome {
                         }
                         if export_tree {
                             actions.export_tree = true;
+                        }
+                        if export_atlas {
+                            actions.export_atlas = true;
                         }
                         if export_tables {
                             actions.export_tables = true;

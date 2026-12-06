@@ -15,6 +15,36 @@ use crate::dat::psg::PsgFile;
 use crate::dat::schema::Schema;
 use crate::ggpk::reader::GgpkReader;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Poe1AtlasKind {
+    Radial,
+    Legacy,
+    Blank,
+}
+
+pub fn poe1_atlas_kind(psg: &PsgFile) -> Poe1AtlasKind {
+    if psg.groups.len() <= 1 {
+        return Poe1AtlasKind::Blank;
+    }
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut root_y = None;
+    let root_id = psg.roots.first().copied();
+    for g in &psg.groups {
+        min_y = min_y.min(g.y);
+        max_y = max_y.max(g.y);
+        if root_y.is_none() && root_id.is_some_and(|r| g.nodes.iter().any(|n| n.skill_id == r)) {
+            root_y = Some(g.y);
+        }
+    }
+    let ry = root_y.unwrap_or(max_y);
+    if ry - min_y > 1000.0 && max_y - ry <= 1000.0 {
+        Poe1AtlasKind::Legacy
+    } else {
+        Poe1AtlasKind::Radial
+    }
+}
+
 /// Every DDS path the given `.psg`'s art (icons + tree-context frames,
 /// connectors, group backgrounds) will need, deduplicated. Only 771 unique
 /// node icons exist across the *entire* game's passive skill data, so a
@@ -30,6 +60,9 @@ pub fn collect_needed_texture_paths(
         paths.push(art.group_background.small.clone());
         paths.push(art.group_background.medium.clone());
         paths.push(art.group_background.large.clone());
+        paths.push(art.group_background.small_blank.clone());
+        paths.push(art.group_background.medium_blank.clone());
+        paths.push(art.group_background.large_blank.clone());
         paths.push(art.connection.normal.clone());
         paths.push(art.connection.active.clone());
         for frame in art.frames.values() {
@@ -38,18 +71,72 @@ pub fn collect_needed_texture_paths(
         }
     };
 
-    match psg.graph_type {
-        1 => {
-            paths.push(atlas_node_db::ATLAS_MAIN_TREE_BG_PATH.to_string());
+    paths.push(art::BACKGROUND_TILE.to_string());
+
+    match (psg.graph_type, psg.is_poe1()) {
+        (1, true) => {
+            match poe1_atlas_kind(psg) {
+                Poe1AtlasKind::Radial => {
+                    for layer in art::POE1_ATLAS_BACKDROP_LAYERS {
+                        paths.push(art::poe1_atlas_backdrop_layer_path(layer));
+                    }
+                }
+                Poe1AtlasKind::Legacy => {
+                    paths.push(art::POE1_ATLAS_LEGACY_BG.to_string());
+                }
+                Poe1AtlasKind::Blank => {}
+            }
             paths.push(art::ATLAS_START.to_string());
+            paths.push(art::POE1_ATLAS_WORMHOLE_ACTIVE_ICON.to_string());
+            paths.push(art::POE1_ATLAS_WORMHOLE_DEFAULT_ICON.to_string());
+            paths.push(art::POE1_ATLAS_WORMHOLE_FRAME_NORMAL.to_string());
+            paths.push(art::POE1_ATLAS_WORMHOLE_FRAME_ACTIVE.to_string());
+            for group in &psg.groups {
+                if let Some(league) = db.atlas_league_for_group(group) {
+                    paths.push(art::poe1_atlas_league_backdrop(league));
+                }
+            }
+        }
+        (1, false) => {
+            paths.push(art::POE2_ATLAS_BG_TILE.to_string());
+            paths.push(atlas_node_db::ATLAS_MAIN_TREE_BG_PATH.to_string());
+            paths.push(art::POE2_ATLAS_GENERAL_START.to_string());
             for d in &db.decorators {
                 paths.push(d.background.clone());
                 paths.push(d.blocked.clone());
             }
         }
-        2 => {
+        (2, _) => {
             paths.push(art::BREACH_BACKDROP.to_string());
             paths.push(art::BREACH_START.to_string());
+        }
+        (_, true) => {
+            paths.push(art::POE1_START_INACTIVE.to_string());
+            paths.push(art::POE1_BLIGHTED_NORMAL.to_string());
+            paths.push(art::POE1_BLIGHTED_ACTIVE.to_string());
+            for (_, _, img) in art::POE1_BASE_CLASS_ILLUSTRATIONS {
+                paths.push(img.to_string());
+            }
+            for ch in &db.characters {
+                if !ch.start_background.is_empty() {
+                    paths.push(ch.start_background.clone());
+                }
+            }
+            for a in &db.ascendancies {
+                if a.is_enabled() {
+                    if let Some(img) = &a.illustration {
+                        paths.push(img.clone());
+                    }
+                }
+            }
+            for d in &db.descendancies {
+                if let Some(img) = &d.illustration {
+                    paths.push(img.clone());
+                }
+            }
+            for art in db.poe1_ascendancy_art.values() {
+                push_art_set(art, &mut paths);
+            }
         }
         _ => {
             paths.push(art::MAIN_CIRCLE.to_string());
@@ -93,7 +180,12 @@ pub fn collect_needed_texture_paths(
                 if let Some(pattern) = info.mastery_group.and_then(|g| db.mastery_effect_images.get(&g)) {
                     paths.push(pattern.clone());
                 }
-                if let Some((bg, _, _)) = &info.atlas_subtree_background {
+                if let Some(group) = info.mastery_group.and_then(|g| db.mastery_groups.get(&g)) {
+                    paths.push(group.inactive_icon.clone());
+                    paths.push(group.active_icon.clone());
+                    paths.push(group.active_effect_image.clone());
+                }
+                if let Some((bg, _, _, _)) = &info.atlas_subtree_background {
                     paths.push(bg.clone());
                 }
                 if let Some(icon) = &info.atlas_subtree_icon {
@@ -120,11 +212,30 @@ pub fn build_skill_graph_db(
     steam_loader: Option<&SteamBundleLoader>,
     schema: &Schema,
 ) -> Result<atlas_node_db::SkillGraphDatabase, String> {
+    build_skill_graph_db_with_options(reader, index, steam_loader, schema, false)
+}
+
+pub fn build_atlas_skill_graph_db(
+    reader: Option<&GgpkReader>,
+    index: &Index,
+    steam_loader: Option<&SteamBundleLoader>,
+    schema: &Schema,
+) -> Result<atlas_node_db::SkillGraphDatabase, String> {
+    build_skill_graph_db_with_options(reader, index, steam_loader, schema, true)
+}
+
+fn build_skill_graph_db_with_options(
+    reader: Option<&GgpkReader>,
+    index: &Index,
+    steam_loader: Option<&SteamBundleLoader>,
+    schema: &Schema,
+    atlas_wording: bool,
+) -> Result<atlas_node_db::SkillGraphDatabase, String> {
     let is_poe2 = crate::data_export::game_from_index(index).map(|g| g.is_poe2()).unwrap_or(true);
     let fetch = |path: &str| {
         find_file_info_by_path(index, path).and_then(|info| extract_bundle_file_sync(info, index, reader, steam_loader))
     };
-    build_skill_graph_db_from(&fetch, schema, is_poe2, false, false)
+    build_skill_graph_db_from(&fetch, schema, is_poe2, false, atlas_wording)
 }
 
 /// `build_skill_graph_db` over any source of game files. `hardmode` reads PoE 1's
@@ -195,6 +306,9 @@ pub fn build_skill_graph_db_from(
         mastery_groups: fetch_optional(&table("passiveskillmasterygroups")),
         mastery_art: atlas_node_db::mastery_art_table(schema, is_poe2)
             .and_then(|name| fetch_optional(&table(&name.to_ascii_lowercase()))),
+        atlas_group_types: fetch_optional(&table("atlaspassiveskilltreegrouptype")),
+        skill_variants: fetch_optional(&table("passiveskillvariants")),
+        skill_variant_types: fetch_optional(&table("passiveskillvarianttypes")),
     };
 
     let mut db = atlas_node_db::build(
@@ -224,7 +338,16 @@ pub fn build_skill_graph_db_from(
                 Some(bytes) => art::parse_group_background_art(bytes, schema, is_poe2)?,
                 None => Vec::new(),
             };
-            art::parse_ui_art_poe1(ui_art_bytes, schema, &node_frames, &backgrounds)?
+            let connections = fetch_optional(&table("passiveskilltreeconnectionart"))
+                .and_then(|bytes| art::parse_connection_art_by_id_poe1(bytes, schema).ok())
+                .unwrap_or_default();
+            if let Some((asc_art, asc_ids)) = fetch_optional(&table("passiveskilltreeuiartascendancy"))
+                .and_then(|bytes| art::parse_ascendancy_ui_art_poe1(bytes, schema).ok())
+            {
+                db.poe1_ascendancy_art = asc_art;
+                db.poe1_ascendancy_art_ids = asc_ids;
+            }
+            art::parse_ui_art_poe1(ui_art_bytes, schema, &node_frames, &backgrounds, &connections)?
         }
     };
     db.art_sets = art_sets;
@@ -237,4 +360,205 @@ pub fn build_skill_graph_db_from(
         .map(std::sync::Arc::new);
 
     Ok(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dat::psg::{PsgGroup, PsgNode};
+
+    #[test]
+    fn poe1_atlas_collects_poe1_backdrops_wormholes_and_league_art() {
+        let psg = PsgFile {
+            graph_type: 1,
+            roots: vec![29045],
+            passives_per_orbit: vec![1, 6, 16, 16, 40, 72, 72],
+            groups: vec![
+                PsgGroup {
+                    x: 0.0,
+                    y: -6700.0,
+                    is_proxy: false,
+                    background_type: 4,
+                    background_flag: 0,
+                    nodes: vec![
+                        PsgNode { skill_id: 29045, radius: 0, position: 0, connections: vec![] },
+                        PsgNode { skill_id: 100, radius: 1, position: 0, connections: vec![] },
+                    ],
+                },
+                PsgGroup {
+                    x: 0.0,
+                    y: -14000.0,
+                    is_proxy: false,
+                    background_type: 0,
+                    background_flag: 0,
+                    nodes: vec![],
+                },
+                PsgGroup {
+                    x: 0.0,
+                    y: 200.0,
+                    is_proxy: false,
+                    background_type: 0,
+                    background_flag: 0,
+                    nodes: vec![],
+                },
+            ],
+        };
+        let mut db = atlas_node_db::SkillGraphDatabase {
+            atlas_group_types: vec!["CleansingFire".to_string()],
+            ..Default::default()
+        };
+        db.nodes.insert(
+            100,
+            atlas_node_db::SkillGraphNodeInfo { atlas_group: Some(0), ..Default::default() },
+        );
+        db.art_sets.insert(
+            "Atlas".to_string(),
+            art::SkillTreeArtSet {
+                group_background: art::GroupBackground {
+                    small_blank: "Art/2DArt/UIImages/InGame/AtlasScreen/AtlasSmallAlt".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(poe1_atlas_kind(&psg), Poe1AtlasKind::Radial);
+        let paths = collect_needed_texture_paths(&psg, &db);
+        assert!(!paths.iter().any(|p| p == atlas_node_db::ATLAS_MAIN_TREE_BG_PATH));
+        assert!(!paths.iter().any(|p| p == art::POE1_ATLAS_LEGACY_BG));
+        assert!(paths.iter().any(|p| p == art::BACKGROUND_TILE));
+        assert!(paths.iter().any(|p| p == &art::poe1_atlas_backdrop_layer_path("NewAtlasPassiveBackground")));
+        assert!(paths.iter().any(|p| p == &art::poe1_atlas_backdrop_layer_path("NewAtlasPassiveBackgroundOuterRing2")));
+        assert!(paths.iter().any(|p| p == art::POE1_ATLAS_WORMHOLE_DEFAULT_ICON));
+        assert!(paths.iter().any(|p| p == art::POE1_ATLAS_WORMHOLE_FRAME_NORMAL));
+        assert!(paths.iter().any(|p| p == &art::poe1_atlas_league_backdrop("CleansingFire")));
+        assert!(paths.iter().any(|p| p == "Art/2DArt/UIImages/InGame/AtlasScreen/AtlasSmallAlt"));
+    }
+
+    #[test]
+    fn poe1_atlas_detects_legacy_and_blank_graphs() {
+        let legacy = PsgFile {
+            graph_type: 1,
+            roots: vec![29045],
+            passives_per_orbit: vec![1, 6, 16, 16, 40, 72, 72],
+            groups: vec![
+                PsgGroup {
+                    x: 0.0,
+                    y: 0.0,
+                    is_proxy: false,
+                    background_type: 0,
+                    background_flag: 0,
+                    nodes: vec![PsgNode { skill_id: 29045, radius: 0, position: 0, connections: vec![] }],
+                },
+                PsgGroup {
+                    x: 0.0,
+                    y: -10800.0,
+                    is_proxy: false,
+                    background_type: 0,
+                    background_flag: 0,
+                    nodes: vec![],
+                },
+            ],
+        };
+        let blank = PsgFile {
+            graph_type: 1,
+            roots: vec![29045],
+            passives_per_orbit: vec![1, 6, 16, 16, 40, 72, 72],
+            groups: vec![PsgGroup {
+                x: -1.0,
+                y: 2.0,
+                is_proxy: false,
+                background_type: 0,
+                background_flag: 0,
+                nodes: vec![PsgNode { skill_id: 29045, radius: 0, position: 0, connections: vec![] }],
+            }],
+        };
+        let db = atlas_node_db::SkillGraphDatabase::default();
+
+        assert_eq!(poe1_atlas_kind(&legacy), Poe1AtlasKind::Legacy);
+        let legacy_paths = collect_needed_texture_paths(&legacy, &db);
+        assert!(legacy_paths.iter().any(|p| p == art::POE1_ATLAS_LEGACY_BG));
+        assert!(!legacy_paths.iter().any(|p| p == &art::poe1_atlas_backdrop_layer_path("NewAtlasPassiveBackground")));
+
+        assert_eq!(poe1_atlas_kind(&blank), Poe1AtlasKind::Blank);
+        let blank_paths = collect_needed_texture_paths(&blank, &db);
+        assert!(!blank_paths.iter().any(|p| p == art::POE1_ATLAS_LEGACY_BG));
+        assert!(!blank_paths.iter().any(|p| p == &art::poe1_atlas_backdrop_layer_path("NewAtlasPassiveBackground")));
+    }
+
+    #[test]
+    fn poe2_atlas_collects_precursor_tile_and_general_start_not_poe1_wheel() {
+        let psg = PsgFile {
+            graph_type: 1,
+            roots: vec![25703],
+            passives_per_orbit: vec![1, 12, 24, 24, 72, 72, 72, 40, 72, 72],
+            groups: vec![PsgGroup {
+                x: 0.0,
+                y: -454.655,
+                is_proxy: false,
+                background_type: 0,
+                background_flag: 0,
+                nodes: vec![PsgNode { skill_id: 25703, radius: 0, position: 0, connections: vec![] }],
+            }],
+        };
+        let db = atlas_node_db::SkillGraphDatabase::default();
+        let paths = collect_needed_texture_paths(&psg, &db);
+        assert!(paths.iter().any(|p| p == art::POE2_ATLAS_BG_TILE));
+        assert!(paths.iter().any(|p| p == atlas_node_db::ATLAS_MAIN_TREE_BG_PATH));
+        assert!(paths.iter().any(|p| p == art::POE2_ATLAS_GENERAL_START));
+        assert!(!paths.iter().any(|p| p == art::ATLAS_START));
+    }
+
+    #[test]
+    fn poe1_character_collects_start_roundels_illustrations_plates_and_mastery_icons() {
+        let psg = PsgFile {
+            graph_type: 0,
+            roots: vec![1],
+            passives_per_orbit: vec![1, 6, 16, 16, 40, 72, 72],
+            groups: vec![PsgGroup {
+                x: 0.0,
+                y: 0.0,
+                is_proxy: false,
+                background_type: 0,
+                background_flag: 0,
+                nodes: vec![PsgNode { skill_id: 2, radius: 0, position: 0, connections: vec![] }],
+            }],
+        };
+        let mut db = atlas_node_db::SkillGraphDatabase::default();
+        db.characters.push(atlas_node_db::CharacterInfo {
+            start_background: "Art/2DArt/UIImages/InGame/centerscion".to_string(),
+            ..Default::default()
+        });
+        db.ascendancies.push(atlas_node_db::AscendancyInfo {
+            name: "Juggernaut".to_string(),
+            illustration: Some("Art/2DArt/UIImages/InGame/ClassesJuggernaut".to_string()),
+            ..Default::default()
+        });
+        db.descendancies.push(atlas_node_db::DescendancyInfo {
+            name: "Warlock".to_string(),
+            illustration: Some("Art/2DArt/UIImages/InGame/ClassesWarlock".to_string()),
+            ..Default::default()
+        });
+        db.mastery_groups.insert(
+            0,
+            atlas_node_db::MasteryGroup {
+                inactive_icon: "Art/2DArt/SkillIcons/passives/MasteryLifeInactive.dds".to_string(),
+                active_icon: "Art/2DArt/SkillIcons/passives/MasteryLifeActive.dds".to_string(),
+                active_effect_image: "Art/2DArt/UIImages/InGame/MasteryLifePattern.dds".to_string(),
+                effects: vec![],
+            },
+        );
+        db.nodes.insert(2, atlas_node_db::SkillGraphNodeInfo { is_mastery: true, mastery_group: Some(0), ..Default::default() });
+
+        let paths = collect_needed_texture_paths(&psg, &db);
+        assert!(paths.iter().any(|p| p == art::BACKGROUND_TILE));
+        assert!(paths.iter().any(|p| p == art::POE1_START_INACTIVE));
+        assert!(paths.iter().any(|p| p == art::POE1_BLIGHTED_NORMAL));
+        assert!(paths.iter().any(|p| p == "Art/2DArt/BaseClassIllustrations/Str.dds"));
+        assert!(paths.iter().any(|p| p == "Art/2DArt/UIImages/InGame/centerscion"));
+        assert!(paths.iter().any(|p| p == "Art/2DArt/UIImages/InGame/ClassesJuggernaut"));
+        assert!(paths.iter().any(|p| p == "Art/2DArt/UIImages/InGame/ClassesWarlock"));
+        assert!(paths.iter().any(|p| p == "Art/2DArt/SkillIcons/passives/MasteryLifeInactive.dds"));
+        assert!(paths.iter().any(|p| p == "Art/2DArt/SkillIcons/passives/MasteryLifeActive.dds"));
+    }
 }

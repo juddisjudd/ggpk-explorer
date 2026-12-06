@@ -124,6 +124,13 @@ fn main() -> eframe::Result<()> {
             }
             return Ok(());
         }
+        Some("export-atlas") => {
+            if let Err(e) = cli::run_atlas_export(&args[2..]) {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Some("export-tables") => {
             if let Err(e) = cli::run_table_export(&args[2..]) {
                 eprintln!("{}", e);

@@ -108,7 +108,12 @@ impl ExportWindow {
                         ui.radio_value(&mut self.settings.psg_format, PsgFormat::Original, "Original");
                         ui.radio_value(&mut self.settings.psg_format, PsgFormat::Json, "JSON");
                         if !self.is_folder {
-                            ui.radio_value(&mut self.settings.psg_format, PsgFormat::Tree, "Skill tree (official layout + viewer)");
+                            let label = if self.target_name.to_ascii_lowercase().contains("atlas") {
+                                "Atlas tree (official GGG layout)"
+                            } else {
+                                "Skill tree (official layout + viewer)"
+                            };
+                            ui.radio_value(&mut self.settings.psg_format, PsgFormat::Tree, label);
                         }
                     });
                 }

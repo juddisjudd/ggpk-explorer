@@ -4,8 +4,8 @@ use crate::dat::schema::{Schema, Table};
 use crate::dat::stat_translation::TranslationLookup;
 use std::collections::HashMap;
 
-/// `(UI_Background, IllustrationX, IllustrationY)` and `UI_Image` of an atlas subtree row.
-type AtlasSubtreeArt = (Option<(String, f32, f32)>, Option<String>);
+/// `(UI_Background, IllustrationX, IllustrationY, scale)` and `UI_Image` of an atlas subtree row.
+type AtlasSubtreeArt = (Option<(String, f32, f32, f32)>, Option<String>);
 
 /// Resolved display info for one node, keyed by `PassiveSkillGraphId` (the
 /// same id a `.psg` file's `skill_id` refers to). Pre-rendered at build time
@@ -34,7 +34,7 @@ pub struct SkillGraphNodeInfo {
     /// each root through the `.psg`'s own connection graph, computed by the
     /// renderer (see `psg_viewer.rs`), matching how community atlas planners
     /// derive it.
-    pub atlas_subtree_background: Option<(String, f32, f32)>,
+    pub atlas_subtree_background: Option<(String, f32, f32, f32)>,
     /// `AtlasPassiveSkillSubTrees.UI_Image`: the themed icon drawn on an atlas root.
     pub atlas_subtree_icon: Option<String>,
     /// `Ascendancy` row index for every node that belongs to an ascendancy.
@@ -181,9 +181,27 @@ pub struct SkillGraphDatabase {
     /// Where PoE 1's interface art sits inside its sheets, when the install
     /// has the descriptor. Filled by the caller, like `art_sets`.
     pub ui_atlas: Option<std::sync::Arc<crate::skill_tree::ui_atlas::UiAtlas>>,
+    /// `AtlasPassiveSkillTreeGroupType.Id` in row order (PoE 1 league group backdrops).
+    pub atlas_group_types: Vec<String>,
+    /// Parent atlas notable graph id -> choice variant graph ids (`PassiveSkillVariants`).
+    pub variant_effects: HashMap<u32, Vec<u32>>,
+    /// PoE 1 `PassiveSkillTreeUIArtAscendancy` sets keyed by `Id` (`Default`, `Descendancy*`).
+    pub poe1_ascendancy_art: HashMap<String, crate::skill_tree::art::SkillTreeArtSet>,
+    /// Row-ordered `PassiveSkillTreeUIArtAscendancy.Id` list for `Descendancy.UIArt` lookups.
+    pub poe1_ascendancy_art_ids: Vec<String>,
 }
 
 impl SkillGraphDatabase {
+    pub fn atlas_league_for_group(&self, group: &crate::dat::psg::PsgGroup) -> Option<&str> {
+        if group.background_type != 4 {
+            return None;
+        }
+        group
+            .nodes
+            .iter()
+            .filter_map(|n| self.nodes.get(&n.skill_id)?.atlas_group)
+            .find_map(|row| self.atlas_group_types.get(row).map(String::as_str).filter(|id| !id.is_empty()))
+    }
     /// Characters that have at least one enabled ascendancy — the playable PoE 2 classes.
     pub fn playable_characters(&self) -> Vec<usize> {
         let mut out: Vec<usize> = self
@@ -204,8 +222,18 @@ impl SkillGraphDatabase {
     }
 
     pub fn ui_art_for_ascendancy(&self, asc: usize) -> Option<&crate::skill_tree::art::SkillTreeArtSet> {
+        if !self.is_poe2 {
+            if let Some(art) = self.poe1_ascendancy_art.get("Default") {
+                return Some(art);
+            }
+        }
         let id = self.ascendancies.get(asc)?.ui_art.and_then(|i| self.ui_art_ids.get(i))?;
         self.art_sets.get(id).or_else(|| self.art_sets.get("Ascendancy"))
+    }
+
+    pub fn ui_art_for_descendancy(&self, desc: usize) -> Option<&crate::skill_tree::art::SkillTreeArtSet> {
+        let id = self.descendancies.get(desc)?.ui_art.and_then(|i| self.poe1_ascendancy_art_ids.get(i));
+        id.and_then(|id| self.poe1_ascendancy_art.get(id)).or_else(|| self.poe1_ascendancy_art.get("Default"))
     }
 }
 
@@ -357,8 +385,8 @@ fn parse_ascendancies(bytes: Vec<u8>, schema: &Schema, is_poe2: bool) -> Result<
     let reader = crate::dat::analysis::open_checked(bytes, "ascendancy.datc64", table)?;
     let id_col = col_index(table, "Id").ok_or("Ascendancy missing Id")?;
     let get = |name: &str| col_index(table, name);
-    let (name_col, char_col, class_col, img_col, angle_col, disabled_col, base_col, ui_col) = (
-        get("Name"), get("Character"), get("ClassNo"), get("PassiveTreeImage"),
+    let (name_col, char_col, class_col, img_col, bg_img_col, angle_col, disabled_col, base_col, ui_col) = (
+        get("Name"), get("Character"), get("ClassNo"), get("PassiveTreeImage"), get("BackgroundImage"),
         get("TreeRegionAngle"), get("Disabled"), get("BaseAscendancy"), get("UIArt"),
     );
     let (flavour_col, colour_col, rect_col, vector_col) =
@@ -368,12 +396,16 @@ fn parse_ascendancies(bytes: Vec<u8>, schema: &Schema, is_poe2: bool) -> Result<
     for i in 0..reader.row_count {
         let row = reader.read_row(i, table).map_err(|e| e.to_string())?;
         let text = |c: Option<usize>| c.and_then(|c| row.get(c)).and_then(as_string).unwrap_or_default();
+        let illustration = img_col
+            .and_then(|c| row.get(c))
+            .and_then(as_string)
+            .or_else(|| bg_img_col.and_then(|c| row.get(c)).and_then(as_string));
         out.push(AscendancyInfo {
             id: row.get(id_col).and_then(as_string).unwrap_or_default(),
             name: name_col.and_then(|c| row.get(c)).and_then(as_string).unwrap_or_default(),
             character: char_col.and_then(|c| row.get(c)).and_then(as_foreign_row),
             class_no: class_col.and_then(|c| row.get(c)).map(as_int).unwrap_or(0),
-            illustration: img_col.and_then(|c| row.get(c)).and_then(as_string),
+            illustration,
             tree_region_angle: angle_col.and_then(|c| row.get(c)).map(as_int).unwrap_or(0),
             disabled: disabled_col.and_then(|c| row.get(c)).map(as_bool).unwrap_or(false),
             base_ascendancy: base_col.and_then(|c| row.get(c)).and_then(as_foreign_row),
@@ -502,8 +534,15 @@ fn parse_descendancies(bytes: Vec<u8>, schema: &Schema, is_poe2: bool) -> Result
     let table = find_table(schema, "Descendancy", is_poe2)?;
     let reader = crate::dat::analysis::open_checked(bytes, "descendancy.datc64", table)?;
     let get = |name: &str| col_index(table, name);
-    let (id, name, flavour, colour, rect) =
-        (get("Id"), get("Name"), get("FlavourText"), get("RGBFlavourTextColour"), get("CoordinateRect"));
+    let (id, name, flavour, colour, rect, bg, ui_art) = (
+        get("Id"),
+        get("Name"),
+        get("FlavourText"),
+        get("RGBFlavourTextColour"),
+        get("CoordinateRect"),
+        get("BackgroundImage"),
+        get("UIArt"),
+    );
     let mut out = Vec::with_capacity(reader.row_count as usize);
     for i in 0..reader.row_count {
         let row = reader.read_row(i, table).map_err(|e| e.to_string())?;
@@ -514,6 +553,8 @@ fn parse_descendancies(bytes: Vec<u8>, schema: &Schema, is_poe2: bool) -> Result
             flavour_text: text(flavour),
             flavour_text_colour: text(colour),
             coordinate_rect: text(rect),
+            illustration: bg.and_then(|c| row.get(c)).and_then(as_string),
+            ui_art: ui_art.and_then(|c| row.get(c)).and_then(as_foreign_row),
         });
     }
     Ok(out)
@@ -623,15 +664,17 @@ fn parse_decorators(bytes: Vec<u8>, schema: &Schema, is_poe2: bool) -> Result<Ve
         let row = reader.read_row(i, table).map_err(|e| e.to_string())?;
         let u = |k: usize| unnamed.get(k).and_then(|&c| row.get(c));
         let node = u(1).map(as_int).unwrap_or(0);
-        if node <= 0 {
+        let x = u(2).map(as_float).unwrap_or(0.0);
+        let y = u(3).map(as_float).unwrap_or(0.0);
+        if node <= 0 && x == 0.0 && y == 0.0 {
             continue;
         }
         out.push(Decorator {
-            node: node as u32,
+            node: node.max(0) as u32,
             background: bg_col.and_then(|c| row.get(c)).and_then(as_string).unwrap_or_default(),
             blocked: blocked_col.and_then(|c| row.get(c)).and_then(as_string).unwrap_or_default(),
-            x: u(2).map(as_float).unwrap_or(0.0),
-            y: u(3).map(as_float).unwrap_or(0.0),
+            x,
+            y,
             rotation_deg: u(4).map(as_float).unwrap_or(0.0),
             scale: u(5).map(as_float).filter(|s| *s > 0.0).unwrap_or(1.0),
             tree: tree_col.and_then(|c| row.get(c)).and_then(as_foreign_row),
@@ -648,6 +691,8 @@ pub struct DescendancyInfo {
     pub flavour_text: String,
     pub flavour_text_colour: String,
     pub coordinate_rect: String,
+    pub illustration: Option<String>,
+    pub ui_art: Option<usize>,
 }
 
 /// One choice a mastery node offers: the client's own id for it and the lines
@@ -683,6 +728,9 @@ pub struct ExtraTables {
     pub decorators: Option<Vec<u8>>,
     pub mastery_groups: Option<Vec<u8>>,
     pub mastery_art: Option<Vec<u8>>,
+    pub atlas_group_types: Option<Vec<u8>>,
+    pub skill_variants: Option<Vec<u8>>,
+    pub skill_variant_types: Option<Vec<u8>>,
 }
 
 /// A mastery group's icons as the row its `Art` key names holds them.
@@ -762,6 +810,9 @@ pub fn build(
         decorators: decorators_bytes,
         mastery_groups,
         mastery_art: mastery_art_bytes,
+        atlas_group_types: atlas_group_types_bytes,
+        skill_variants: skill_variants_bytes,
+        skill_variant_types: skill_variant_types_bytes,
     } = extra;
     let mastery_group_bytes = mastery_groups.clone();
     let mastery_art = match (mastery_groups, mastery_art_bytes) {
@@ -813,7 +864,7 @@ pub fn build(
         None => Vec::new(),
     };
 
-    // AtlasPassiveSkillSubTrees row index -> (UI_Background, IllustrationX, IllustrationY), UI_Image.
+    // AtlasPassiveSkillSubTrees row index -> (UI_Background, IllustrationX, IllustrationY, scale), UI_Image.
     let atlas_subtrees: Vec<AtlasSubtreeArt> = if let Some(bytes) = atlas_subtrees_bytes {
         let table = find_table(schema, "AtlasPassiveSkillSubTrees", is_poe2)?;
         let reader = crate::dat::analysis::open_checked(bytes, "atlaspassiveskillsubtrees.datc64", table)?;
@@ -821,13 +872,17 @@ pub fn build(
         let icon_col = col_index(table, "UI_Image");
         let ix_col = col_index(table, "IllustrationX");
         let iy_col = col_index(table, "IllustrationY");
+        let scale_col = col_index(table, "IllustrationScale")
+            .or_else(|| col_index(table, "Scale"))
+            .or_else(|| table.columns.iter().position(|c| c.r#type == "f32" && !c.array));
         (0..reader.row_count)
             .map(|i| {
                 let Ok(row) = reader.read_row(i, table) else { return (None, None) };
                 let bg = bg_col.and_then(|c| row.get(c)).and_then(as_string).map(|bg| {
                     let ix = ix_col.and_then(|c| row.get(c)).map(as_int).unwrap_or(0) as f32;
                     let iy = iy_col.and_then(|c| row.get(c)).map(as_int).unwrap_or(0) as f32;
-                    (bg, ix, iy)
+                    let scale = scale_col.and_then(|c| row.get(c)).map(as_float).filter(|s| *s > 0.0).unwrap_or(0.0);
+                    (bg, ix, iy, scale)
                 });
                 (bg, icon_col.and_then(|c| row.get(c)).and_then(as_string))
             })
@@ -1117,6 +1172,15 @@ pub fn build(
         nodes.insert(graph_id as u32, info);
     }
 
+    let atlas_group_types = atlas_group_types_bytes
+        .and_then(|bytes| parse_id_column(bytes, "atlaspassiveskilltreegrouptype.datc64", schema, "AtlasPassiveSkillTreeGroupType", is_poe2).ok())
+        .unwrap_or_default();
+
+    let variant_effects = match (skill_variants_bytes, skill_variant_types_bytes) {
+        (Some(variants), Some(types)) => parse_variant_effects(variants, types, schema, is_poe2, &row_graph_ids, &nodes).unwrap_or_default(),
+        _ => HashMap::new(),
+    };
+
     Ok(SkillGraphDatabase {
         nodes,
         art_sets: HashMap::new(),
@@ -1131,5 +1195,44 @@ pub fn build(
         mastery_groups: mastery_group_table,
         is_poe2,
         ui_atlas: None,
+        atlas_group_types,
+        variant_effects,
+        poe1_ascendancy_art: HashMap::new(),
+        poe1_ascendancy_art_ids: Vec::new(),
     })
+}
+
+fn parse_id_column(bytes: Vec<u8>, file: &str, schema: &Schema, table_name: &str, is_poe2: bool) -> Result<Vec<String>, String> {
+    let table = find_table(schema, table_name, is_poe2)?;
+    let reader = crate::dat::analysis::open_checked(bytes, file, table)?;
+    let id_col = col_index(table, "Id").ok_or_else(|| format!("{} missing Id", table_name))?;
+    Ok((0..reader.row_count)
+        .map(|i| reader.read_row(i, table).ok().and_then(|r| r.get(id_col).and_then(as_string)).unwrap_or_default())
+        .collect())
+}
+
+fn parse_variant_effects(
+    variants_bytes: Vec<u8>,
+    types_bytes: Vec<u8>,
+    schema: &Schema,
+    is_poe2: bool,
+    row_graph_ids: &[u32],
+    nodes: &HashMap<u32, SkillGraphNodeInfo>,
+) -> Result<HashMap<u32, Vec<u32>>, String> {
+    let type_ids = parse_id_column(types_bytes, "passiveskillvarianttypes.datc64", schema, "PassiveSkillVariantTypes", is_poe2)?;
+    let var_table = find_table(schema, "PassiveSkillVariants", is_poe2)?;
+    let var_reader = crate::dat::analysis::open_checked(variants_bytes, "passiveskillvariants.datc64", var_table)?;
+    let type_col = col_index(var_table, "Type");
+    let variant_col = col_index(var_table, "Variant");
+    let graph_of_id: HashMap<&str, u32> = nodes.iter().map(|(g, n)| (n.id.as_str(), *g)).collect();
+    let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
+    for i in 0..var_reader.row_count {
+        let Ok(row) = var_reader.read_row(i, var_table) else { continue };
+        let Some(kind) = type_col.and_then(|c| row.get(c)).and_then(as_row_index) else { continue };
+        let Some(var_row) = variant_col.and_then(|c| row.get(c)).and_then(as_row_index) else { continue };
+        let Some(&gid) = row_graph_ids.get(var_row).filter(|&&g| g > 0) else { continue };
+        let Some(parent) = type_ids.get(kind).and_then(|id| graph_of_id.get(id.as_str()).copied()) else { continue };
+        out.entry(parent).or_default().push(gid);
+    }
+    Ok(out)
 }

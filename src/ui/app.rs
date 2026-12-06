@@ -57,6 +57,7 @@ pub struct ExplorerApp {
     pub data_export_window: crate::ui::data_export_window::DataExportWindow,
     pub pob_export_window: crate::ui::data_export_window::DataExportWindow,
     pub pob_tree_export_window: crate::ui::data_export_window::DataExportWindow,
+    pub atlas_export_window: crate::ui::data_export_window::DataExportWindow,
     pub table_export_window: crate::ui::data_export_window::DataExportWindow,
     pub diff_window: crate::ui::diff_window::DiffWindow,
     pub show_about: bool,
@@ -170,6 +171,9 @@ impl ExplorerApp {
             ),
             pob_tree_export_window: crate::ui::data_export_window::DataExportWindow::new(
                 crate::ui::data_export_window::ExportKind::Tree,
+            ),
+            atlas_export_window: crate::ui::data_export_window::DataExportWindow::new(
+                crate::ui::data_export_window::ExportKind::Atlas,
             ),
             table_export_window: crate::ui::data_export_window::DataExportWindow::new(
                 crate::ui::data_export_window::ExportKind::Tables,
@@ -881,6 +885,7 @@ impl ExplorerApp {
             crate::ui::data_export_window::ExportKind::Semantic => self.data_export_window.open_with(version, game),
             crate::ui::data_export_window::ExportKind::Pob => self.pob_export_window.open_with(version, game),
             crate::ui::data_export_window::ExportKind::Tree => self.pob_tree_export_window.open_with(version, game),
+            crate::ui::data_export_window::ExportKind::Atlas => self.atlas_export_window.open_with(version, game),
             crate::ui::data_export_window::ExportKind::Tables => self.table_export_window.open_with(version, game),
         }
     }
@@ -906,6 +911,7 @@ impl ExplorerApp {
                 crate::ui::data_export_window::ExportKind::Semantic => "Choose a folder for the game data export",
                 crate::ui::data_export_window::ExportKind::Pob => "Choose a folder for the PoB data export",
                 crate::ui::data_export_window::ExportKind::Tree => "Choose a folder for the PoB tree export",
+                crate::ui::data_export_window::ExportKind::Atlas => "Choose a folder for the atlas tree export",
                 crate::ui::data_export_window::ExportKind::Tables => "Choose a folder for the table export",
             })
             .pick_folder()
@@ -934,6 +940,38 @@ impl ExplorerApp {
             crate::ui::data_export_window::ExportKind::Tree => {
                 crate::pob_tree::run(files, schema, is_poe2, out_dir, options, tx)
             }
+            crate::ui::data_export_window::ExportKind::Atlas => {
+                let target_dir = match (&options.version, options.flat) {
+                    (Some(version), false) => out_dir.join(options.folder_name(version)),
+                    _ => out_dir,
+                };
+                let source = crate::skill_tree_export::TreeExportSource::with_cdn(
+                    files.reader,
+                    files.index,
+                    files.steam,
+                    files.cdn,
+                    schema,
+                );
+                let psg_path = crate::skill_tree_export::ATLAS_PSG_PATH;
+                let Some(bytes) = source.fetch(psg_path) else {
+                    let _ = tx.send(crate::export::ExportStatus::Error(format!("Could not read {}", psg_path)));
+                    return;
+                };
+                match crate::dat::psg::parse_psg(&bytes) {
+                    Ok(psg) => crate::skill_tree_export::run_tree_export(
+                        source,
+                        psg_path.to_string(),
+                        psg,
+                        None,
+                        crate::skill_tree_export::TreeExportOptions::default(),
+                        target_dir,
+                        tx,
+                    ),
+                    Err(e) => {
+                        let _ = tx.send(crate::export::ExportStatus::Error(format!("Could not parse {}: {}", psg_path, e)));
+                    }
+                }
+            }
             crate::ui::data_export_window::ExportKind::Tables => {
                 crate::table_export::run(files, schema, is_poe2, out_dir, options, tx)
             }
@@ -955,10 +993,11 @@ impl ExplorerApp {
             self.status_msg = "Schema not loaded yet — open a DAT file first".to_string();
             return true;
         };
-        let source = crate::skill_tree_export::TreeExportSource::new(
+        let source = crate::skill_tree_export::TreeExportSource::with_cdn(
             self.reader.clone(),
             index,
             self.content_view.steam_loader.clone(),
+            self.content_view.cdn_loader.clone(),
             schema,
         );
         let db = self.content_view.skill_graph_db.clone();
@@ -1359,6 +1398,9 @@ impl eframe::App for ExplorerApp {
         if chrome_actions.export_tree {
             self.open_data_export(crate::ui::data_export_window::ExportKind::Tree);
         }
+        if chrome_actions.export_atlas {
+            self.open_data_export(crate::ui::data_export_window::ExportKind::Atlas);
+        }
         if chrome_actions.export_tables {
             self.open_data_export(crate::ui::data_export_window::ExportKind::Tables);
         }
@@ -1373,6 +1415,10 @@ impl eframe::App for ExplorerApp {
         if self.pob_tree_export_window.show(ctx) {
             let options = self.pob_tree_export_window.options();
             self.start_data_export(options, crate::ui::data_export_window::ExportKind::Tree);
+        }
+        if self.atlas_export_window.show(ctx) {
+            let options = self.atlas_export_window.options();
+            self.start_data_export(options, crate::ui::data_export_window::ExportKind::Atlas);
         }
         if self.table_export_window.show(ctx) {
             let options = self.table_export_window.options();
@@ -1667,6 +1713,7 @@ impl eframe::App for ExplorerApp {
             (home_actions.export_data, crate::ui::data_export_window::ExportKind::Semantic),
             (home_actions.export_pob, crate::ui::data_export_window::ExportKind::Pob),
             (home_actions.export_tree, crate::ui::data_export_window::ExportKind::Tree),
+            (home_actions.export_atlas, crate::ui::data_export_window::ExportKind::Atlas),
             (home_actions.export_tables, crate::ui::data_export_window::ExportKind::Tables),
         ] {
             if wanted {

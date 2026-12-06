@@ -82,6 +82,7 @@ USAGE:
     ggpk-explorer export-data [OPTIONS]    Write RePoE-style semantic JSON dumps
     ggpk-explorer export-pob [OPTIONS]     Write Path of Building's data files as pob-data JSON
     ggpk-explorer export-tree [OPTIONS]    Write Path of Building's passive tree folders (src/TreeData)
+    ggpk-explorer export-atlas [OPTIONS]   Write the atlas tree in GGG's official atlastree-export layout
     ggpk-explorer export-tables [OPTIONS]  Write every DAT table whole, as JSON and/or CSV
     ggpk-explorer refit [OPTIONS]          Re-derive drifted table layouts from an earlier patch
     ggpk-explorer lint [OPTIONS]           Check the schema against the game files and the game client's own reading
@@ -133,6 +134,14 @@ EXPORT-TREE OPTIONS:
     -o, --out <DIR>        Output folder (default: ./pob-tree)
         --only <A,B,...>   Run only these modules (tree, ruthless, assets)
     -l, --list             List module names and exit
+    Plus --ggpk / --steam / --cdn / --schema / --flat / --version / --poe1 / --poe2 as above.
+
+EXPORT-ATLAS OPTIONS:
+    Official GGG atlas skill tree export (grindinggear/atlastree-export).
+    For PoE 1, writes data.json, league.json, ruthless.json, ruthless-league.json,
+    and all sprite sheets across five zoom levels under assets/. For PoE 2, writes
+    data.json, sprite sheets, and an HTML viewer.
+    -o, --out <DIR>        Output folder (default: ./atlas)
     Plus --ggpk / --steam / --cdn / --schema / --flat / --version / --poe1 / --poe2 as above.
 
 EXPORT-TABLES OPTIONS:
@@ -192,6 +201,8 @@ enum DataKind {
     Pob,
     /// Path of Building's `src/TreeData` folders.
     Tree,
+    /// Official GGG atlas skill tree export (`grindinggear/atlastree-export`).
+    Atlas,
     /// Every DAT table, whole.
     Tables,
 }
@@ -211,6 +222,11 @@ pub fn run_tree_export(args: &[String]) -> Result<(), String> {
     run_export_command(args, DataKind::Tree)
 }
 
+/// Parses `export-atlas` arguments and writes the official GGG atlas tree export.
+pub fn run_atlas_export(args: &[String]) -> Result<(), String> {
+    run_export_command(args, DataKind::Atlas)
+}
+
 pub fn run_table_export(args: &[String]) -> Result<(), String> {
     run_export_command(args, DataKind::Tables)
 }
@@ -224,6 +240,7 @@ fn run_export_command(args: &[String], kind: DataKind) -> Result<(), String> {
         DataKind::Semantic => "data",
         DataKind::Pob => "pob-data",
         DataKind::Tree => "pob-tree",
+        DataKind::Atlas => "atlas",
         DataKind::Tables => "tables",
     });
     let mut ggpk: Option<String> = None;
@@ -248,6 +265,9 @@ fn run_export_command(args: &[String], kind: DataKind) -> Result<(), String> {
             "--ggpk" => ggpk = Some(value(&mut i)?),
             "--steam" => steam = Some(value(&mut i)?),
             "--schema" => schema_path = Some(value(&mut i)?),
+            "--only" if kind == DataKind::Atlas => {
+                return Err("export-atlas has no modules".to_string());
+            }
             "--only" => {
                 options.only = value(&mut i)?.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
             }
@@ -281,6 +301,7 @@ fn run_export_command(args: &[String], kind: DataKind) -> Result<(), String> {
                     DataKind::Semantic => crate::data_export::module_names(),
                     DataKind::Pob => crate::pob_export::module_names(),
                     DataKind::Tree => crate::pob_tree::module_names(),
+                    DataKind::Atlas => return Err("export-atlas has no modules".to_string()),
                     DataKind::Tables => return Err("export-tables has no modules; --only takes table names".to_string()),
                 };
                 for name in names {
@@ -393,6 +414,38 @@ fn drive_export(
         DataKind::Semantic => crate::data_export::run(files, schema, game.is_poe2(), out, options, tx),
         DataKind::Pob => crate::pob_export::run(files, schema, game.is_poe2(), out, options, tx),
         DataKind::Tree => crate::pob_tree::run(files, schema, game.is_poe2(), out, options, tx),
+        DataKind::Atlas => {
+            let target_dir = match (&options.version, options.flat) {
+                (Some(version), false) => out.join(options.folder_name(version)),
+                _ => out,
+            };
+            let source = crate::skill_tree_export::TreeExportSource::with_cdn(
+                files.reader,
+                files.index,
+                files.steam,
+                files.cdn,
+                schema,
+            );
+            let psg_path = crate::skill_tree_export::ATLAS_PSG_PATH;
+            let Some(bytes) = source.fetch(psg_path) else {
+                let _ = tx.send(crate::export::ExportStatus::Error(format!("Could not read {}", psg_path)));
+                return;
+            };
+            match crate::dat::psg::parse_psg(&bytes) {
+                Ok(psg) => crate::skill_tree_export::run_tree_export(
+                    source,
+                    psg_path.to_string(),
+                    psg,
+                    None,
+                    crate::skill_tree_export::TreeExportOptions::default(),
+                    target_dir,
+                    tx,
+                ),
+                Err(e) => {
+                    let _ = tx.send(crate::export::ExportStatus::Error(format!("Could not parse {}: {}", psg_path, e)));
+                }
+            }
+        }
         DataKind::Tables => crate::table_export::run(files, schema, game.is_poe2(), out, options, tx),
     });
 

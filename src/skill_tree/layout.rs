@@ -106,6 +106,12 @@ pub struct Plate {
     pub center: Pos2,
 }
 
+#[derive(Debug, Clone)]
+pub struct DescendancyPlate {
+    pub descendancy: usize,
+    pub center: Pos2,
+}
+
 #[derive(Debug, Default)]
 pub struct TreeLayout {
     /// Translation applied to each psg group (zero for the main tree).
@@ -113,7 +119,9 @@ pub struct TreeLayout {
     /// Groups belonging to disabled / unused ascendancies are not drawn.
     pub group_hidden: Vec<bool>,
     pub group_ascendancy: Vec<Option<usize>>,
+    pub group_descendancy: Vec<Option<usize>>,
     pub plates: Vec<Plate>,
+    pub descendancy_plates: Vec<DescendancyPlate>,
     pub node_pos: HashMap<u32, Pos2>,
     pub node_group: HashMap<u32, usize>,
     /// Ascendancy row index -> ring angle (degrees, clockwise from north).
@@ -187,12 +195,71 @@ pub fn ascendancy_slots(db: &SkillGraphDatabase) -> HashMap<usize, f32> {
     slots
 }
 
+pub const POE1_POB_ASCENDANCY_POSITIONS: [(&str, i64, i64); 37] = [
+    ("Juggernaut", -10400, 5200),
+    ("Berserker", -10400, 3700),
+    ("Chieftain", -10400, 2200),
+    ("Raider", 10200, 5200),
+    ("Deadeye", 10200, 2200),
+    ("Pathfinder", 10200, 3700),
+    ("Occultist", -1500, -9850),
+    ("Elementalist", 0, -9850),
+    ("Necromancer", 1500, -9850),
+    ("Slayer", 1500, 9800),
+    ("Gladiator", -1500, 9800),
+    ("Champion", 0, 9800),
+    ("Inquisitor", -10400, -2200),
+    ("Hierophant", -10400, -3700),
+    ("Guardian", -10400, -5200),
+    ("Assassin", 10200, -5200),
+    ("Trickster", 10200, -3700),
+    ("Saboteur", 10200, -2200),
+    ("Ascendant", -7800, 7200),
+    ("Reliquarian", -7800, 8900),
+    ("Luminary", -7800, 10600),
+    ("Warden", 8250, 8350),
+    ("Primalist", 7200, 9400),
+    ("Warlock", 9300, 7300),
+    ("Aul", -6750, 12000),
+    ("Breachlord", -5250, 12000),
+    ("Catarina", -3750, 12000),
+    ("Trialmaster", -2250, 12000),
+    ("Delirious", -750, 12000),
+    ("Farrul", 750, 12000),
+    ("Lycia", 2250, 12000),
+    ("KingInTheMists", 3750, 12000),
+    ("Olroth", 5250, 12000),
+    ("Oshabi", 6750, 12000),
+    ("Necromantic", 9750, 12000),
+    ("Abyssal", -750, 13600),
+    ("Brinerot", 750, 13600),
+];
+
+fn poe1_pob_position(id: &str) -> Option<Pos2> {
+    POE1_POB_ASCENDANCY_POSITIONS
+        .iter()
+        .find(|(name, _, _)| *name == id)
+        .map(|(_, x, y)| pos2(*x as f32, *y as f32))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayoutOptions {
+    pub spread_poe1_ascendancies: bool,
+    pub poe2_ascendancy_on_hub: bool,
+    pub selected_ascendancy: Option<usize>,
+}
+
 pub fn compute(psg: &PsgFile, db: Option<&SkillGraphDatabase>) -> TreeLayout {
+    compute_with_options(psg, db, LayoutOptions::default())
+}
+
+pub fn compute_with_options(psg: &PsgFile, db: Option<&SkillGraphDatabase>, opts: LayoutOptions) -> TreeLayout {
     let n = psg.groups.len();
     let mut layout = TreeLayout {
         group_offset: vec![Vec2::ZERO; n],
         group_hidden: vec![false; n],
         group_ascendancy: vec![None; n],
+        group_descendancy: vec![None; n],
         ..Default::default()
     };
     let radii = psg.orbit_radii();
@@ -204,11 +271,72 @@ pub fn compute(psg: &PsgFile, db: Option<&SkillGraphDatabase>) -> TreeLayout {
                     .nodes
                     .iter()
                     .find_map(|n| db.nodes.get(&n.skill_id).and_then(|i| i.ascendancy));
+                layout.group_descendancy[gi] = group
+                    .nodes
+                    .iter()
+                    .find_map(|n| db.nodes.get(&n.skill_id).and_then(|i| i.descendancy));
             }
         }
         // Only the PoE 2 client parks its ascendancies outside the tree; a
         // PoE 1 graph already holds them where they are drawn.
-        if psg.graph_type == 0 && !psg.is_poe1() {
+        if psg.graph_type == 0 && psg.is_poe1() {
+            let mut asc_start: HashMap<usize, Pos2> = HashMap::new();
+            let mut desc_start: HashMap<usize, Pos2> = HashMap::new();
+            for group in &psg.groups {
+                let origin = pos2(group.x, group.y);
+                for node in &group.nodes {
+                    let Some(info) = db.nodes.get(&node.skill_id) else { continue };
+                    if info.is_ascendancy_start {
+                        if let Some(a) = info.ascendancy {
+                            asc_start.entry(a).or_insert(origin);
+                        }
+                        if let Some(d) = info.descendancy {
+                            desc_start.entry(d).or_insert(origin);
+                        }
+                    }
+                }
+            }
+            for (gi, group) in psg.groups.iter().enumerate() {
+                let origin = pos2(group.x, group.y);
+                if let Some(a) = layout.group_ascendancy[gi] {
+                    asc_start.entry(a).or_insert(origin);
+                }
+                if let Some(d) = layout.group_descendancy[gi] {
+                    desc_start.entry(d).or_insert(origin);
+                }
+            }
+            let mut asc_translation: HashMap<usize, Vec2> = HashMap::new();
+            let mut desc_translation: HashMap<usize, Vec2> = HashMap::new();
+            if opts.spread_poe1_ascendancies {
+                for (&ascendancy, &origin) in &asc_start {
+                    if let Some(target) = db.ascendancies.get(ascendancy).and_then(|a| poe1_pob_position(&a.id)) {
+                        asc_translation.insert(ascendancy, target - origin);
+                    }
+                }
+                for (&descendancy, &origin) in &desc_start {
+                    if let Some(target) = db.descendancies.get(descendancy).and_then(|d| poe1_pob_position(&d.id)) {
+                        desc_translation.insert(descendancy, target - origin);
+                    }
+                }
+                for gi in 0..n {
+                    if let Some(t) = layout.group_ascendancy[gi].and_then(|a| asc_translation.get(&a)) {
+                        layout.group_offset[gi] = *t;
+                    } else if let Some(t) = layout.group_descendancy[gi].and_then(|d| desc_translation.get(&d)) {
+                        layout.group_offset[gi] = *t;
+                    }
+                }
+            }
+            for (ascendancy, center) in asc_start {
+                if db.ascendancies.get(ascendancy).is_some_and(|a| a.is_enabled()) {
+                    let offset = asc_translation.get(&ascendancy).copied().unwrap_or(Vec2::ZERO);
+                    layout.plates.push(Plate { ascendancy, center: center + offset });
+                }
+            }
+            for (descendancy, center) in desc_start {
+                let offset = desc_translation.get(&descendancy).copied().unwrap_or(Vec2::ZERO);
+                layout.descendancy_plates.push(DescendancyPlate { descendancy, center: center + offset });
+            }
+        } else if psg.graph_type == 0 && !psg.is_poe1() {
             layout.slots = ascendancy_slots(db);
 
             // Start group per ascendancy.
@@ -226,15 +354,34 @@ pub fn compute(psg: &PsgFile, db: Option<&SkillGraphDatabase>) -> TreeLayout {
             }
 
             let mut translation: HashMap<usize, Vec2> = HashMap::new();
-            for (&asc, &gi) in &start_group {
-                let a = &db.ascendancies[asc];
-                let Some(&angle) = layout.slots.get(&asc) else { continue };
-                let center = polar(ASCENDANCY_RING_RADIUS, angle);
-                let nudge = plate_nudge(&a.id);
-                let origin = pos2(psg.groups[gi].x, psg.groups[gi].y);
-                translation.insert(asc, (center + nudge) - origin);
-                if a.base_ascendancy.is_none() {
-                    layout.plates.push(Plate { ascendancy: asc, center });
+            if opts.poe2_ascendancy_on_hub {
+                if let Some(sel) = opts.selected_ascendancy {
+                    let active = if start_group.contains_key(&sel) {
+                        Some(sel)
+                    } else {
+                        db.ascendancies.get(sel).and_then(|a| a.base_ascendancy)
+                    };
+                    if let Some(asc) = active {
+                        if let (Some(&gi), Some(a)) = (start_group.get(&asc), db.ascendancies.get(asc)) {
+                            if a.is_enabled() {
+                                let nudge = plate_nudge(&a.id);
+                                let origin = pos2(psg.groups[gi].x, psg.groups[gi].y);
+                                translation.insert(asc, (pos2(0.0, 0.0) + nudge) - origin);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (&asc, &gi) in &start_group {
+                    let a = &db.ascendancies[asc];
+                    let Some(&angle) = layout.slots.get(&asc) else { continue };
+                    let center = polar(ASCENDANCY_RING_RADIUS, angle);
+                    let nudge = plate_nudge(&a.id);
+                    let origin = pos2(psg.groups[gi].x, psg.groups[gi].y);
+                    translation.insert(asc, (center + nudge) - origin);
+                    if a.base_ascendancy.is_none() {
+                        layout.plates.push(Plate { ascendancy: asc, center });
+                    }
                 }
             }
 
@@ -276,6 +423,10 @@ impl TreeLayout {
     pub fn node_ascendancy(&self, skill_id: u32) -> Option<usize> {
         self.node_group.get(&skill_id).and_then(|&g| self.group_ascendancy[g])
     }
+
+    pub fn node_descendancy(&self, skill_id: u32) -> Option<usize> {
+        self.node_group.get(&skill_id).and_then(|&g| self.group_descendancy[g])
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +441,100 @@ mod tests {
         assert!((p.x - 10.0).abs() < 1e-4 && p.y.abs() < 1e-4);
         let p = polar(10.0, 240.0);
         assert!(p.x < 0.0 && p.y > 0.0);
+    }
+
+    #[test]
+    fn poe1_plates_keep_in_place_positions_for_ascendancies_and_descendancies() {
+        use crate::dat::psg::{PsgGroup, PsgNode};
+        use crate::skill_tree::atlas_node_db::{AscendancyInfo, DescendancyInfo, SkillGraphNodeInfo};
+        let psg = PsgFile {
+            graph_type: 0,
+            roots: vec![],
+            passives_per_orbit: vec![1, 6, 16, 16, 40, 72, 72],
+            groups: vec![
+                PsgGroup { x: -5000.0, y: 2000.0, is_proxy: false, background_type: 0, background_flag: 0, nodes: vec![PsgNode { skill_id: 10, radius: 0, position: 0, connections: vec![] }] },
+                PsgGroup { x: 4000.0, y: 6000.0, is_proxy: false, background_type: 0, background_flag: 0, nodes: vec![PsgNode { skill_id: 20, radius: 0, position: 0, connections: vec![] }] },
+            ],
+        };
+        let mut db = SkillGraphDatabase::default();
+        db.ascendancies.push(AscendancyInfo { name: "Juggernaut".into(), ..Default::default() });
+        db.descendancies.push(DescendancyInfo { name: "Warlock".into(), ..Default::default() });
+        db.nodes.insert(10, SkillGraphNodeInfo { ascendancy: Some(0), is_ascendancy_start: true, ..Default::default() });
+        db.nodes.insert(20, SkillGraphNodeInfo { descendancy: Some(0), is_ascendancy_start: true, ..Default::default() });
+
+        let layout = compute(&psg, Some(&db));
+        assert_eq!(layout.group_offset, vec![Vec2::ZERO, Vec2::ZERO]);
+        assert_eq!(layout.plates.len(), 1);
+        assert_eq!(layout.plates[0].center, pos2(-5000.0, 2000.0));
+        assert_eq!(layout.descendancy_plates.len(), 1);
+        assert_eq!(layout.descendancy_plates[0].center, pos2(4000.0, 6000.0));
+    }
+
+    #[test]
+    fn poe1_spread_moves_ascendancies_and_bloodlines_to_pob_positions() {
+        use crate::dat::psg::{PsgGroup, PsgNode};
+        use crate::skill_tree::atlas_node_db::{AscendancyInfo, DescendancyInfo, SkillGraphNodeInfo};
+        let psg = PsgFile {
+            graph_type: 0,
+            roots: vec![],
+            passives_per_orbit: vec![1, 6, 16, 16, 40, 72, 72],
+            groups: vec![
+                PsgGroup { x: -5000.0, y: 2000.0, is_proxy: false, background_type: 0, background_flag: 0, nodes: vec![PsgNode { skill_id: 10, radius: 0, position: 0, connections: vec![] }] },
+                PsgGroup { x: -4900.0, y: 2100.0, is_proxy: false, background_type: 0, background_flag: 0, nodes: vec![PsgNode { skill_id: 11, radius: 0, position: 0, connections: vec![] }] },
+                PsgGroup { x: -12000.0, y: 6000.0, is_proxy: false, background_type: 0, background_flag: 0, nodes: vec![PsgNode { skill_id: 20, radius: 0, position: 0, connections: vec![] }] },
+            ],
+        };
+        let mut db = SkillGraphDatabase::default();
+        db.ascendancies.push(AscendancyInfo { id: "Raider".into(), name: "Warden".into(), ..Default::default() });
+        db.descendancies.push(DescendancyInfo { id: "Warden".into(), name: "Warden of the Maji".into(), ..Default::default() });
+        db.nodes.insert(10, SkillGraphNodeInfo { ascendancy: Some(0), is_ascendancy_start: true, ..Default::default() });
+        db.nodes.insert(11, SkillGraphNodeInfo { ascendancy: Some(0), ..Default::default() });
+        db.nodes.insert(20, SkillGraphNodeInfo { descendancy: Some(0), is_ascendancy_start: true, ..Default::default() });
+
+        let layout = compute_with_options(
+            &psg,
+            Some(&db),
+            LayoutOptions { spread_poe1_ascendancies: true, ..Default::default() },
+        );
+        assert_eq!(layout.plates[0].center, pos2(10200.0, 5200.0));
+        assert_eq!(layout.node_pos[&10], pos2(10200.0, 5200.0));
+        assert_eq!(layout.node_pos[&11], pos2(10300.0, 5300.0));
+        assert_eq!(layout.descendancy_plates[0].center, pos2(8250.0, 8350.0));
+        assert_eq!(layout.node_pos[&20], pos2(8250.0, 8350.0));
+    }
+
+    #[test]
+    fn poe2_center_ascendancy_moves_selected_to_origin_and_hides_others() {
+        use crate::dat::psg::{PsgGroup, PsgNode};
+        use crate::skill_tree::atlas_node_db::{AscendancyInfo, SkillGraphNodeInfo};
+        let psg = PsgFile {
+            graph_type: 0,
+            roots: vec![],
+            passives_per_orbit: vec![1, 12, 24, 24, 72, 72, 72, 40, 72, 72],
+            groups: vec![
+                PsgGroup { x: 20000.0, y: 1000.0, is_proxy: false, background_type: 0, background_flag: 0, nodes: vec![PsgNode { skill_id: 1, radius: 0, position: 0, connections: vec![] }] },
+                PsgGroup { x: 20100.0, y: 1200.0, is_proxy: false, background_type: 0, background_flag: 0, nodes: vec![PsgNode { skill_id: 2, radius: 0, position: 0, connections: vec![] }] },
+                PsgGroup { x: -20000.0, y: 1000.0, is_proxy: false, background_type: 0, background_flag: 0, nodes: vec![PsgNode { skill_id: 3, radius: 0, position: 0, connections: vec![] }] },
+            ],
+        };
+        let mut db = SkillGraphDatabase::default();
+        db.ascendancies.push(AscendancyInfo { id: "Warrior2".into(), name: "Titan".into(), tree_region_angle: 240, ..Default::default() });
+        db.ascendancies.push(AscendancyInfo { id: "Monk2".into(), name: "Acolyte".into(), tree_region_angle: 60, ..Default::default() });
+        db.nodes.insert(1, SkillGraphNodeInfo { ascendancy: Some(0), is_ascendancy_start: true, ..Default::default() });
+        db.nodes.insert(2, SkillGraphNodeInfo { ascendancy: Some(0), ..Default::default() });
+        db.nodes.insert(3, SkillGraphNodeInfo { ascendancy: Some(1), is_ascendancy_start: true, ..Default::default() });
+
+        let layout = compute_with_options(
+            &psg,
+            Some(&db),
+            LayoutOptions { poe2_ascendancy_on_hub: true, selected_ascendancy: Some(0), ..Default::default() },
+        );
+        assert!(layout.plates.is_empty());
+        assert!(!layout.group_hidden[0]);
+        assert!(!layout.group_hidden[1]);
+        assert!(layout.group_hidden[2]);
+        assert_eq!(layout.node_pos[&1], pos2(-421.0, 242.0));
+        assert_eq!(layout.node_pos[&2], pos2(-321.0, 442.0));
     }
 }
 

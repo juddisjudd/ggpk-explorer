@@ -72,14 +72,62 @@
     if (alpha !== undefined) ctx.globalAlpha = 1;
     return true;
   }
+  function drawSpriteBox(sp, cx, cy, w, h, angle, alpha) {
+    if (!sp) return false;
+    ctx.save();
+    if (alpha !== undefined) ctx.globalAlpha = alpha;
+    ctx.translate(cx, cy);
+    if (angle) ctx.rotate(angle);
+    ctx.drawImage(sp.img, sp.x, sp.y, sp.w, sp.h, -w / 2, -h / 2, w, h);
+    ctx.restore();
+    return true;
+  }
   function firstSprite(sheet, keys) { for (const k of keys) { const s = sprite(sheet, k); if (s) return s; } return null; }
 
   // ── data ──────────────────────────────────────────────────────────
-  const nodes = D.nodes, groups = D.groups, edges = D.edges;
+  const isPoe1 = Boolean(X.isPoe1 || !D.edges);
+  const nodes = D.nodes, groups = D.groups;
+  const radii = (D.constants && D.constants.orbitRadii) || X.orbitRadii || [0, 82, 164, 334, 488, 657, 839, 250, 1076, 1320];
+  const skillsPerOrbit = (D.constants && D.constants.skillsPerOrbit) || X.skillsPerOrbit || [1, 12, 24, 24, 72, 72, 72, 24, 72, 144];
+  const DEG16 = [0, 30, 45, 60, 90, 120, 135, 150, 180, 210, 225, 240, 270, 300, 315, 330];
+  const DEG40 = [0, 10, 20, 30, 40, 45, 50, 60, 70, 80, 90, 100, 110, 120, 130, 135, 140, 150, 160, 170, 180, 190, 200, 210, 220, 225, 230, 240, 250, 260, 270, 280, 290, 300, 310, 315, 320, 330, 340, 350];
+  function orbitAngle(orbit, idx) {
+    const cap = skillsPerOrbit[orbit] || 12;
+    if (cap === 16) return DEG16[idx % 16] * Math.PI / 180;
+    if (cap === 40) return DEG40[idx % 40] * Math.PI / 180;
+    return cap ? (idx / cap) * Math.PI * 2 : 0;
+  }
+  for (const k in nodes) {
+    if (k === 'root') continue;
+    const n = nodes[k];
+    if (n.x === undefined && n.group !== undefined && groups[String(n.group)]) {
+      const g = groups[String(n.group)];
+      const r = radii[n.orbit || 0] || 0;
+      const a = orbitAngle(n.orbit || 0, n.orbitIndex || 0);
+      n.x = g.x + Math.sin(a) * r;
+      n.y = g.y - Math.cos(a) * r;
+    }
+  }
+  const edges = D.edges || (() => {
+    const out = [], seen = new Set();
+    for (const k in nodes) {
+      if (k === 'root') continue;
+      const a = Number(k);
+      for (const t of nodes[k].out || []) {
+        const b = Number(t);
+        const key = a < b ? a + ':' + b : b + ':' + a;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ from: a, to: b, orbit: 0 });
+      }
+    }
+    return out;
+  })();
   const ids = Object.keys(nodes).filter(k => k !== 'root' && nodes[k].x !== undefined);
   const byId = id => nodes[String(id)];
-  const classes = D.classes.map((c, i) => ({ ...c, index: i })).filter(c => c.ascendancies && c.ascendancies.length);
-  const ascOfNode = n => n.ascendancyId || null;
+  const classes = (D.classes || []).map((c, i) => ({ ...c, index: i })).filter(c => c.ascendancies && c.ascendancies.length);
+  const ascOfNode = n => n.ascendancyId || n.ascendancyName || null;
+  const isClassStart = n => n.classStartIndex !== undefined && n.classStartIndex !== null && (!Array.isArray(n.classStartIndex) || n.classStartIndex.length > 0);
   const neighbours = {};
   for (const e of edges) {
     if (e.from === 'root') continue;
@@ -137,11 +185,11 @@
     return visibleAscendancy(ascOfNode(n));
   }
   // Cluster theme glyphs ("mastery" rows) are decoration, not nodes.
-  const selectable = n => nodeVisible(n) && !n.classStartIndex && !n.isMastery;
+  const selectable = n => nodeVisible(n) && !isClassStart(n) && (!n.isMastery || (isPoe1 && n.masteryEffects));
   // Class starts connect from their roundel on the centre ring; the line
   // stops under the roundel's mount so it never crosses the quatrefoil.
   function anchor(n, other) {
-    if (!n.classStartIndex) return [n.x, n.y];
+    if (isPoe1 || !isClassStart(n)) return [n.x, n.y];
     const r = Math.hypot(n.x, n.y) || 1, R = (X.sizes && X.sizes.classStartRadius) || 1564;
     const ax = n.x / r * R, ay = n.y / r * R;
     const dx = other.x - ax, dy = other.y - ay, len = Math.hypot(dx, dy) || 1;
@@ -218,6 +266,7 @@
     if (n.isBlighted) return ['frame:AnointNotableFrame' + std, 'frame:BlightedNotableFrame' + std];
     if (n.isNotable) return ['frame:NotableFrame' + std];
     if (n.isJewelSocket) return ['frame:JewelFrame' + std];
+    if (n.isMultipleChoice) return ['frame:MultipleChoiceFrame' + std];
     if (n.isGenericAttribute) return ['frame:AttributeFrame' + std, 'frame:PSSkillFrame' + { '': '', CanAllocate: 'Highlighted', Allocated: 'Active' }[state]];
     return ['frame:PSSkillFrame' + { '': '', CanAllocate: 'Highlighted', Allocated: 'Active' }[state]];
   }
@@ -229,15 +278,20 @@
   let R = new Set();
   function roots() {
     const r = new Set();
-    const start = selClass && X.classStart && X.classStart[selClass.index];
+    if (!selClass) {
+      for (const id of (D.nodes.root && D.nodes.root.out) || []) r.add(Number(id));
+      return r;
+    }
+    const start = X.classStart && X.classStart[selClass.index];
     if (start) r.add(Number(start));
-    if (selAsc) { const a = ids.find(id => nodes[id].isAscendancyStart && nodes[id].ascendancyId === selAsc.id); if (a) r.add(Number(a)); }
+    if (selAsc) { const a = ids.find(id => nodes[id].isAscendancyStart && ascOfNode(nodes[id]) === selAsc.id); if (a) r.add(Number(a)); }
     return r;
   }
   const taken = id => allocated.has(id) || R.has(id);
   function pathable(n) {
-    if (!n || !nodeVisible(n) || n.isMastery || n.classStartIndex || n.isAscendancyStart || n.isMultipleChoiceOption) return false;
-    if (n.ascendancyId && !(selAsc && n.ascendancyId === selAsc.id)) return false;
+    if (!n || !nodeVisible(n) || n.isMastery || isClassStart(n) || n.isAscendancyStart || n.isMultipleChoiceOption) return false;
+    const asc = ascOfNode(n);
+    if (asc && !(selAsc && asc === selAsc.id)) return false;
     return true;
   }
   function allocState(n) {
@@ -308,15 +362,16 @@
     ctx.setTransform(view.zoom, 0, 0, view.zoom, view.x, view.y);
     ctx.imageSmoothingEnabled = true;
 
-    // atlas backdrops: the main tree's, then one per league subtree
+    // atlas & league backdrops
     for (const b of X.atlasBackdrops || []) {
-      if (!inView(b.x, b.y, b.size)) continue;
-      drawSprite(sprite('atlas-background', b.sprite), b.x, b.y, b.size);
+      const bw = b.w || b.size || 0, bh = b.h || b.size || 0;
+      if (!inView(b.x, b.y, Math.max(bw, bh))) continue;
+      drawSpriteBox(sprite('atlas-background', b.sprite), b.x, b.y, bw, bh);
     }
 
     // centre art
     const sizes = X.sizes || {};
-    if (selClass) {
+    if (selClass && !isPoe1) {
       const sheet = 'background-' + selClass.name.toLowerCase();
       drawSprite(sprite(sheet, 'class' + selClass.name + ':Class0'), 0, 0, sizes.classIllustration || 2518);
     }
@@ -327,30 +382,37 @@
       const sheet = 'background-' + c.name.toLowerCase();
       let slot = 0;
       for (const a of c.ascendancies) {
-        if (!a.name || !a.image) continue;
+        if (!a.name) continue;
         slot++;
         const p = plates[a.id]; if (!p) continue;
         if (!inView(p[0], p[1], 1500)) continue;
         const dim = selAsc && a.id !== selAsc.id;
-        drawSprite(sprite(sheet, 'class' + c.name + ':Class' + slot), p[0], p[1], sizes.ascendancyPlate || 2518, dim ? 0.45 : 1);
+        const sp = isPoe1
+          ? sprite('ascendancy', 'ascendancy:Classes' + a.id)
+          : sprite(sheet, 'class' + c.name + ':Class' + slot);
+        if (sp) drawSprite(sp, p[0], p[1], isPoe1 ? sp.w : (sizes.ascendancyPlate || 2518), dim ? 0.45 : 1);
       }
     }
 
     // group backgrounds
     const gbs = X.groupBackgrounds || {};
-    for (const gid in gbs) {
+    for (const gid in groups) {
       const g = groups[gid]; if (!g) continue;
-      const first = byId(g.nodes[0]); if (first && !nodeVisible(first) && !first.isMultipleChoiceOption) continue;
+      const first = byId(g.nodes && g.nodes[0]); if (first && !nodeVisible(first) && !first.isMultipleChoiceOption) continue;
       if (!inView(g.x, g.y, 800)) continue;
-      const sp = sprite('group-background', 'groupBackground:' + gbs[gid]); if (!sp) continue;
+      const bgName = gbs[gid] || (g.background && g.background.image);
+      if (!bgName) continue;
+      const sp = sprite('group-background', 'groupBackground:' + bgName); if (!sp) continue;
       const w = sp.w / SHEET_SCALE, h = sp.h / SHEET_SCALE;
-      if (/Half/.test(gbs[gid])) {
-        ctx.drawImage(sp.img, sp.x, sp.y, sp.w, sp.h, g.x - w / 2, g.y - h, w, h);
-        ctx.save(); ctx.translate(g.x, g.y); ctx.scale(1, -1);
+      const ox = (g.background && g.background.offsetX) || 0, oy = (g.background && g.background.offsetY) || 0;
+      const isHalf = (g.background && g.background.isHalfImage) || /Half/.test(bgName);
+      if (isHalf) {
+        ctx.drawImage(sp.img, sp.x, sp.y, sp.w, sp.h, g.x + ox - w / 2, g.y + oy - h, w, h);
+        ctx.save(); ctx.translate(g.x + ox, g.y + oy); ctx.scale(1, -1);
         ctx.drawImage(sp.img, sp.x, sp.y, sp.w, sp.h, -w / 2, -h, w, h);
         ctx.restore();
       } else {
-        ctx.drawImage(sp.img, sp.x, sp.y, sp.w, sp.h, g.x - w / 2, g.y - h / 2, w, h);
+        ctx.drawImage(sp.img, sp.x, sp.y, sp.w, sp.h, g.x + ox - w / 2, g.y + oy - h / 2, w, h);
       }
     }
 
@@ -359,11 +421,12 @@
       const n = nodes[id];
       if (!n.isMastery || !n.activeEffectImage || !nodeVisible(n) || !inView(n.x, n.y, 400)) continue;
       const lit = (neighbours[n.skill] || []).some(o => allocated.has(o));
-      drawSprite(sprite('mastery-effect-active', 'masteryEffectActive:' + n.activeEffectImage), n.x, n.y, 400, (dimmed(n) ? 0.4 : 1) * (lit ? 1 : 0.45));
+      const pat = sprite('mastery-effect-active', 'masteryEffectActive:' + n.activeEffectImage)
+        || sprite('mastery-effect-active', 'masteryActiveEffect:' + n.activeEffectImage);
+      drawSprite(pat, n.x, n.y, isPoe1 ? 774 : 400, (dimmed(n) ? 0.4 : 1) * (lit ? 1 : 0.45));
     }
 
     // connectors
-    const radii = X.orbitRadii || [0, 82, 164, 334, 488, 657, 839, 250, 1076, 1320];
     for (const e of edges) {
       if (e.from === 'root') continue;
       const a = byId(e.from), b = byId(e.to);
@@ -391,16 +454,50 @@
       ctx.globalAlpha = 1;
     }
 
-    // centre ring, over the connectors so class-start lines end under the roundel mounts
-    drawSprite(sprite('group-background', 'startNode:MainCircle'), 0, 0, sizes.mainCircle || 4000);
+    // centre ring & start emblems, over the connectors
+    if (!isPoe1 && X.tree === 0) {
+      drawSprite(sprite('group-background', 'startNode:MainCircle'), 0, 0, sizes.mainCircle || 4000);
+    }
+    if (isPoe1 && X.tree === 0) {
+      for (const id of ids) {
+        const n = nodes[id];
+        if (!isClassStart(n)) continue;
+        const activeClass = selClass && n.classStartIndex === selClass.index;
+        const sp = (activeClass && sprite('group-background', 'startNode:center' + selClass.name.toLowerCase()))
+          || sprite('group-background', 'startNode:PSStartNodeBackgroundInactive');
+        drawSprite(sp, n.x, n.y);
+      }
+    }
+    for (const d of X.atlasDecorators || []) {
+      if (!inView(d.x, d.y, 1200)) continue;
+      const sp = sprite('atlas-background', d.sprite);
+      if (!sp) continue;
+      const scale = d.scale || 1;
+      drawSpriteBox(sp, d.x, d.y, sp.w / SHEET_SCALE * scale, sp.h / SHEET_SCALE * scale, (d.angle || 0) * Math.PI / 180);
+    }
+    for (const s of X.startEmblems || []) {
+      const sp = sprite('atlas-background', s.sprite);
+      if (sp) drawSprite(sp, s.x, s.y, s.size);
+    }
 
     // nodes
+    const subtreeIcons = X.atlasSubtreeIcons || {};
     for (const id of ids) {
       const n = nodes[id];
-      if (!nodeVisible(n) || n.classStartIndex) continue;
+      if (!nodeVisible(n) || isClassStart(n)) continue;
       if (!inView(n.x, n.y, 300)) continue;
       const alpha = dimmed(n) ? 0.4 : 1;
-      if (n.isMastery) continue; // drawn as a cluster pattern before the connectors
+      if (subtreeIcons[id]) {
+        const sp = sprite('atlas-background', subtreeIcons[id]);
+        if (sp) { drawSprite(sp, n.x, n.y, sp.w / SHEET_SCALE * 2, alpha); continue; }
+      }
+      if (n.isMastery) {
+        if (isPoe1 && n.inactiveIcon) {
+          const sp = sprite('mastery-icons', 'masteryInactive:' + n.inactiveIcon);
+          drawSprite(sp, n.x, n.y, 226, alpha);
+        }
+        continue;
+      }
       const state = allocState(n);
       const allocatedHere = state === 'Allocated';
       ctx.globalAlpha = alpha;
@@ -482,9 +579,10 @@
   function showTip(n, sx, sy) {
     const cls = n.isKeystone ? 'keystone' : n.isNotable ? 'notable' : n.isMastery ? 'mastery' : n.isJewelSocket ? 'jewel' : 'normal';
     let type = n.isKeystone ? 'Keystone' : n.isNotable ? 'Notable' : n.isMastery ? 'Mastery' : n.isJewelSocket ? 'Jewel Socket' : n.isGenericAttribute ? 'Attribute' : n.isAscendancyStart ? 'Ascendancy start' : 'Passive';
-    if (n.ascendancyId) { const a = D.classes.flatMap(c => c.ascendancies).find(a => a.id === n.ascendancyId); type = (a && a.name ? a.name : n.ascendancyId) + ' · ' + type; }
+    if (ascOfNode(n)) { const a = (D.classes || []).flatMap(c => c.ascendancies).find(a => a.id === ascOfNode(n)); type = (a && a.name ? a.name : ascOfNode(n)) + ' · ' + type; }
     let html = `<div class="name ${cls}">${esc(n.name || ('#' + n.skill))}</div><div class="type">${esc(type)}${n.isBlighted ? ' · anoint only' : ''}${n.isFree ? ' · free' : ''}</div>`;
     for (const s of n.stats || []) for (const line of s.split('\n')) html += `<div class="stat">${esc(clean(line))}</div>`;
+    for (const m of n.masteryEffects || []) html += `<div class="opt">${esc((m.stats || []).map(clean).join(' / '))}</div>`;
     if (n.grantedPassivePoints) html += `<div class="stat">Grants ${n.grantedPassivePoints} passive skill point(s)</div>`;
     if (n.grantedSkill) html += `<div class="stat">Grants skill: ${esc(n.grantedSkill.typeLine || '')}</div>`;
     if (n.unlockConstraint) html += `<div class="extra">Unlocked by node(s) ${esc(n.unlockConstraint.nodes.map(id => (byId(id) || {}).name || id).join(', '))}${n.unlockConstraint.ascendancy ? ' (' + esc(n.unlockConstraint.ascendancy) + ')' : ''}</div>`;
