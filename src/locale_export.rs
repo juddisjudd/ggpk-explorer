@@ -61,6 +61,7 @@ struct LocalePack {
     gem_tags: BTreeMap<String, String>,
     passives: BTreeMap<String, String>,
     passive_flavours: BTreeMap<String, String>,
+    descriptions: BTreeMap<String, String>,
     keywords: BTreeMap<String, KeywordEntry>,
     client_strings: BTreeMap<String, String>,
     client_labels: BTreeMap<String, String>,
@@ -256,9 +257,11 @@ fn build_pack(
     let mut gem_tags = BTreeMap::new();
     let mut passives = BTreeMap::new();
     let mut passive_flavours = BTreeMap::new();
+    let mut descriptions = BTreeMap::new();
     let mut keywords = BTreeMap::new();
     let mut client_strings = BTreeMap::new();
     let mut client_labels = BTreeMap::new();
+    let mut client_templates = BTreeMap::new();
 
     let has_dat = rr.table_lang("BaseItemTypes", spec.dat_folder).is_some();
 
@@ -276,12 +279,36 @@ fn build_pack(
         extract_pairs(rr, "GemTags", &["Name", "Tag"], spec.dat_folder, game, &mut gem_tags);
         extract_pairs(rr, "PassiveSkills", &["Name"], spec.dat_folder, game, &mut passives);
         extract_pairs(rr, "PassiveSkills", &["FlavourText"], spec.dat_folder, game, &mut passive_flavours);
+        extract_descriptions(rr, "ActiveSkills", &["Description"], spec.dat_folder, game, &mut descriptions);
+        extract_descriptions(rr, "GemEffects", &["SupportText"], spec.dat_folder, game, &mut descriptions);
+        extract_descriptions(rr, "SkillGemInfo", &["Description"], spec.dat_folder, game, &mut descriptions);
+        extract_descriptions(rr, "FlavourText", &["Text"], spec.dat_folder, game, &mut descriptions);
         extract_keywords(rr, spec.dat_folder, &mut keywords);
-        extract_client_strings(rr, "ClientStrings", spec.dat_folder, game, &mut client_strings, &mut client_labels);
-        extract_client_strings(rr, "ClientStrings2", spec.dat_folder, game, &mut client_strings, &mut client_labels);
+        extract_client_strings(
+            rr,
+            "ClientStrings",
+            spec.dat_folder,
+            game,
+            &mut client_strings,
+            &mut client_labels,
+            &mut client_templates,
+        );
+        extract_client_strings(
+            rr,
+            "ClientStrings2",
+            spec.dat_folder,
+            game,
+            &mut client_strings,
+            &mut client_labels,
+            &mut client_templates,
+        );
+        extract_pairs(rr, "CharacterPanelStats", &["Text"], spec.dat_folder, game, &mut client_labels);
     }
 
-    let (stat_exact, stat_templates) = extract_stat_rules(csds, spec.csd_lang, game);
+    let (stat_exact, mut stat_templates) = extract_stat_rules(csds, spec.csd_lang, game);
+    for (en, loc) in client_templates {
+        stat_templates.entry(en).or_insert(loc);
+    }
 
     LocalePack {
         version: version.to_string(),
@@ -296,6 +323,7 @@ fn build_pack(
         gem_tags,
         passives,
         passive_flavours,
+        descriptions,
         keywords,
         client_strings,
         client_labels,
@@ -445,6 +473,35 @@ fn is_relevant_client_string(id: &str) -> bool {
     PREFIXES.iter().any(|p| id.starts_with(p)) || EXACT.contains(&id)
 }
 
+fn extract_descriptions(
+    rr: &RelationalReader<'_>,
+    table_name: &str,
+    columns: &[&str],
+    folder: &str,
+    game: Game,
+    out: &mut BTreeMap<String, String>,
+) {
+    let Some((en_t, loc_t)) = paired_tables(rr, table_name, folder) else { return };
+    let Some(col) = en_t.pick(columns) else { return };
+    for (en_row, loc_row) in en_t.rows().zip(loc_t.rows()) {
+        let en = clean_text(en_row.str(col));
+        let loc = clean_text(loc_row.str(col));
+        if is_skip(&en) || loc.is_empty() || en == loc {
+            continue;
+        }
+        insert_pair(out, &en, &loc, game);
+        if en.contains('\n') && loc.contains('\n') {
+            let en_lines: Vec<&str> = en.split('\n').map(str::trim).filter(|s| !s.is_empty()).collect();
+            let loc_lines: Vec<&str> = loc.split('\n').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if en_lines.len() == loc_lines.len() {
+                for (el, ll) in en_lines.into_iter().zip(loc_lines) {
+                    insert_pair(out, el, ll, game);
+                }
+            }
+        }
+    }
+}
+
 fn extract_client_strings(
     rr: &RelationalReader<'_>,
     table_name: &str,
@@ -452,9 +509,11 @@ fn extract_client_strings(
     game: Game,
     by_id: &mut BTreeMap<String, String>,
     by_en: &mut BTreeMap<String, String>,
+    templates: &mut BTreeMap<String, String>,
 ) {
     let Some((en_t, loc_t)) = paired_tables(rr, table_name, folder) else { return };
     let Some(col) = en_t.pick(&["Text"]) else { return };
+    // Authoritative item/character/gem UI strings first so they take precedence over generic strings.
     for (er, lr) in en_t.rows().zip(loc_t.rows()) {
         let id = er.id();
         if !is_relevant_client_string(id) {
@@ -465,10 +524,30 @@ fn extract_client_strings(
         if en.is_empty() || loc.is_empty() {
             continue;
         }
-        by_id.entry(id.to_string()).or_insert_with(|| loc.clone());
-        // Skip strings with format placeholders for exact label lookup unless simple.
-        if !en.contains('{') && !loc.contains('{') && en != loc {
-            insert_pair(by_en, &en, &loc, game);
+        if loc.len() <= 120 {
+            by_id.entry(id.to_string()).or_insert_with(|| loc.clone());
+        }
+        if !en.contains('\n') && !loc.contains('\n') && en != loc {
+            if !en.contains('{') && !loc.contains('{') {
+                insert_pair(by_en, &en, &loc, game);
+            } else if !en.contains("{{") && has_placeholder(&en) && same_placeholder_set(&en, &loc) {
+                insert_pair(templates, &en, &loc, game);
+            }
+        }
+    }
+    // Second pass: short single-line client strings cover gem tooltip labels, units, and stat names.
+    for (er, lr) in en_t.rows().zip(loc_t.rows()) {
+        let en = clean_text(er.str(col));
+        let loc = clean_text(lr.str(col));
+        if en.is_empty() || loc.is_empty() || en == loc || en.len() > 80 {
+            continue;
+        }
+        if !en.contains('\n') && !loc.contains('\n') {
+            if !en.contains('{') && !loc.contains('{') && en.len() <= 60 {
+                insert_pair(by_en, &en, &loc, game);
+            } else if !en.contains("{{") && has_placeholder(&en) && same_placeholder_set(&en, &loc) {
+                insert_pair(templates, &en, &loc, game);
+            }
         }
     }
 }
