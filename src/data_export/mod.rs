@@ -38,6 +38,8 @@ pub struct DataExportOptions {
     pub strip_null: bool,
     /// Which files the table dump writes for each table.
     pub table_formats: crate::table_export::Formats,
+    /// Compress locale packs with zstd (`.json.zst`).
+    pub zst: bool,
 }
 
 impl DataExportOptions {

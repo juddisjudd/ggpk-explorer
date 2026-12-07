@@ -340,6 +340,25 @@ impl<'a> RelationalReader<'a> {
         loaded
     }
 
+    /// Loads a localized copy of a table from `<dat_dir>/<folder>/<name>.datc64`.
+    pub fn table_lang(&self, name: &str, folder: &str) -> Option<Rc<LoadedTable>> {
+        let key = format!("{}\u{0}{}", folder, name);
+        if let Some(hit) = self.tables.borrow().get(&key) {
+            return hit.clone();
+        }
+        let def = self.schema.find_table(name, self.is_poe2)?.clone();
+        let loaded = fetch_table_lang(self.source, name, folder)
+            .and_then(|(path, bytes)| match DatReader::new(bytes, &path) {
+                Ok(reader) => Some(Rc::new(LoadedTable::new(name, def, reader))),
+                Err(e) => {
+                    eprintln!("relational: could not read {}: {}", path, e);
+                    None
+                }
+            });
+        self.tables.borrow_mut().insert(key, loaded.clone());
+        loaded
+    }
+
     /// Loads a table under a layout the caller gives, for tables the community schema lacks or names too little of.
     pub fn table_as(&self, name: &str, def: Table) -> Option<Rc<LoadedTable>> {
         let key = format!("{}\u{0}given", name);
@@ -421,6 +440,16 @@ pub fn fetch_table(source: &dyn FileSource, name: &str) -> Option<(String, Vec<u
     let lower = name.to_ascii_lowercase();
     DAT_DIRS.iter().find_map(|dir| {
         let p = format!("{}{}{}", dir, lower, DAT_EXT);
+        source.fetch(&p).map(|b| (p, b))
+    })
+}
+
+/// A localized table's path and bytes from `<dat_dir>/<folder>/<name>.datc64`.
+pub fn fetch_table_lang(source: &dyn FileSource, name: &str, folder: &str) -> Option<(String, Vec<u8>)> {
+    let lower = name.to_ascii_lowercase();
+    let folder = folder.to_ascii_lowercase();
+    DAT_DIRS.iter().find_map(|dir| {
+        let p = format!("{}{}/{}{}", dir, folder, lower, DAT_EXT);
         source.fetch(&p).map(|b| (p, b))
     })
 }

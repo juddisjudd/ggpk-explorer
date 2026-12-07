@@ -84,6 +84,7 @@ USAGE:
     ggpk-explorer export-tree [OPTIONS]    Write Path of Building's passive tree folders (src/TreeData)
     ggpk-explorer export-atlas [OPTIONS]   Write the atlas tree in GGG's official atlastree-export layout
     ggpk-explorer export-tables [OPTIONS]  Write every DAT table whole, as JSON and/or CSV
+    ggpk-explorer export-locales [OPTIONS] Write per-locale game translation packs (JSON or .json.zst)
     ggpk-explorer refit [OPTIONS]          Re-derive drifted table layouts from an earlier patch
     ggpk-explorer lint [OPTIONS]           Check the schema against the game files and the game client's own reading
     ggpk-explorer patch-check [OPTIONS]    Check a patch, re-fit the tables it moved, compare exports
@@ -205,6 +206,8 @@ enum DataKind {
     Atlas,
     /// Every DAT table, whole.
     Tables,
+    /// Per-locale game translation packs.
+    Locales,
 }
 
 /// Parses `export-data` arguments and runs the export, reporting to stdout.
@@ -231,6 +234,10 @@ pub fn run_table_export(args: &[String]) -> Result<(), String> {
     run_export_command(args, DataKind::Tables)
 }
 
+pub fn run_locale_export(args: &[String]) -> Result<(), String> {
+    run_export_command(args, DataKind::Locales)
+}
+
 fn run_export_command(args: &[String], kind: DataKind) -> Result<(), String> {
     use crate::data_export::{source::GameFiles, DataExportOptions};
     use std::path::PathBuf;
@@ -242,6 +249,7 @@ fn run_export_command(args: &[String], kind: DataKind) -> Result<(), String> {
         DataKind::Tree => "pob-tree",
         DataKind::Atlas => "atlas",
         DataKind::Tables => "tables",
+        DataKind::Locales => "locales",
     });
     let mut ggpk: Option<String> = None;
     let mut steam: Option<String> = None;
@@ -292,6 +300,7 @@ fn run_export_command(args: &[String], kind: DataKind) -> Result<(), String> {
             "--images" => options.images = true,
             "--trade-stats" => options.trade_stats = true,
             "--flat" => options.flat = true,
+            "--zst" => options.zst = true,
             "--strip-null" => options.strip_null = true,
             "--version" => options.version = Some(value(&mut i)?),
             "--poe1" => requested_game = Some(Game::Poe1),
@@ -303,6 +312,7 @@ fn run_export_command(args: &[String], kind: DataKind) -> Result<(), String> {
                     DataKind::Tree => crate::pob_tree::module_names(),
                     DataKind::Atlas => return Err("export-atlas has no modules".to_string()),
                     DataKind::Tables => return Err("export-tables has no modules; --only takes table names".to_string()),
+                    DataKind::Locales => crate::locale_export::locale_codes(),
                 };
                 for name in names {
                     println!("{}", name);
@@ -339,7 +349,7 @@ fn run_export_command(args: &[String], kind: DataKind) -> Result<(), String> {
     // The patch names the output folder: taken from the CDN version when one
     // was asked for, otherwise from the install's own client log. A tree is
     // named after its patch even in a flat export.
-    if options.version.is_none() && (!options.flat || kind == DataKind::Tree) {
+    if options.version.is_none() && (!options.flat || matches!(kind, DataKind::Tree | DataKind::Locales)) {
         options.version = match &cdn {
             Some(cdn) => Some(cdn.patch_version().to_string()),
             None => install_root(ggpk.as_deref(), steam.as_deref())
@@ -447,6 +457,7 @@ fn drive_export(
             }
         }
         DataKind::Tables => crate::table_export::run(files, schema, game.is_poe2(), out, options, tx),
+        DataKind::Locales => crate::locale_export::run(files, schema, game.is_poe2(), out, options, tx),
     });
 
     let mut failed = 0;
