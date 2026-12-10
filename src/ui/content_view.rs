@@ -2915,8 +2915,8 @@ fn fetch_mesh_textures(
     steam_loader: Option<&crate::bundles::steam::SteamBundleLoader>,
     materials: Vec<String>,
 ) -> Batch<crate::ui::mesh_preview::Material> {
-    use crate::ui::material_viewer::{colour_texture, is_opaque, is_shadow_only, surface_texture};
-    use crate::ui::mesh_preview::{Material, MeshTexture};
+    use crate::ui::material_viewer::{colour_texture, glow, is_opaque, is_shadow_only, surface_texture};
+    use crate::ui::mesh_preview::{GlowMap, Material, MeshTexture};
     // PoE 2 keeps some textures only as a `.dds.header` stub of their smallest mips.
     let decode = |texture: &str| {
         let info = resolve_texture_path(index, texture).or_else(|| find_file_info_by_path(index, &format!("{}.header", texture)))?;
@@ -2928,7 +2928,7 @@ fn fetch_mesh_textures(
             // Effects ask for their textures by name, with no material around them.
             if material.to_ascii_lowercase().ends_with(".dds") {
                 let colour = decode(&material).map(|image| MeshTexture::new(&image));
-                return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, hidden: false }));
+                return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, glow: None, hidden: false }));
             }
             let doc = find_file_info_by_path(index, &material)
                 .and_then(|info| extract_bundle_file_sync(info, index, reader, steam_loader))
@@ -2942,7 +2942,11 @@ fn fetch_mesh_textures(
                     MeshTexture::new(&image)
                 });
                 let surface = surface_texture(&doc).and_then(|(texture, packing)| Some((MeshTexture::new(&decode(&texture)?), packing)));
-                Material { colour, surface, hidden: is_shadow_only(&doc) }
+                let glow = glow(&doc).and_then(|g| {
+                    let mask = g.mask.as_deref().and_then(decode).map(|image| MeshTexture::new(&image));
+                    Some(GlowMap { texture: MeshTexture::new(&decode(&g.texture)?), mask, colour: g.colour })
+                });
+                Material { colour, surface, glow, hidden: is_shadow_only(&doc) }
             });
             (material, read)
         })

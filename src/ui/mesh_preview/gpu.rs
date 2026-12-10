@@ -1,7 +1,7 @@
 //! The preview drawn by the graphics card inside egui's OpenGL painter, with the software picture's camera, lights and materials.
 
 use super::{Camera, Material, MeshData, MeshTexture};
-use crate::ui::effects::look::{Blend, Look, MAX_LAYERS, MAX_TEXTURES};
+use crate::ui::effects::look::{Bend, Blend, Look, MAX_LAYERS, MAX_TEXTURES};
 use crate::ui::effects::sim::{INSTANCE, VERTEX};
 use crate::ui::effects::ParticleMesh;
 use crate::ui::material_viewer::SurfaceMap;
@@ -133,6 +133,9 @@ struct GpuMaterial {
     surface: Option<glow::Texture>,
     kind: i32,
     cut_out: bool,
+    glow_texture: Option<glow::Texture>,
+    glow_mask: Option<glow::Texture>,
+    glow_colour: [f32; 3],
 }
 
 struct Program {
@@ -371,6 +374,10 @@ uniform sampler2D u_surface;
 uniform int u_has_colour;
 uniform int u_cut_out;
 uniform int u_surface_kind;
+uniform sampler2D u_glow;
+uniform sampler2D u_glow_mask;
+uniform int u_glow_kind;
+uniform vec3 u_glow_colour;
 uniform vec3 u_tint;
 uniform float u_darkest;
 uniform vec3 u_eye;
@@ -385,6 +392,17 @@ out vec4 o_colour;
 
 vec3 shoulder(vec3 c) {
     return min(c, 0.8) + 0.2 * (1.0 - exp(-max(c - 0.8, 0.0) / 0.2));
+}
+
+// Glow runs far above what a pixel shows, so it is brought down as a whole rather than each channel clipping to white.
+vec3 keep_hue(vec3 c) {
+    float peak = max(max(c.r, c.g), c.b);
+    return peak > 0.8 ? c * (0.8 + 0.2 * (1.0 - exp((0.8 - peak) / 0.2))) / peak : c;
+}
+
+vec3 glow_light() {
+    vec3 light = texture(u_glow, v_uv).rgb * u_glow_colour;
+    return u_glow_kind == 2 ? light * texture(u_glow_mask, v_uv).r : light;
 }
 
 void main() {
@@ -413,7 +431,9 @@ void main() {
     }
     if (u_lit == 0) {
         float shade = u_darkest + (1.0 - u_darkest) * (dot(n, u_flat_light) * 0.5 + 0.5);
-        o_colour = vec4(pow(texel.rgb, vec3(1.0 / 2.2)) * u_tint * shade, 1.0);
+        vec3 shown = pow(texel.rgb, vec3(1.0 / 2.2)) * u_tint * shade;
+        if (u_glow_kind != 0) shown = pow(keep_hue(pow(max(shown, vec3(0.0)), vec3(2.2)) + glow_light()), vec3(1.0 / 2.2));
+        o_colour = vec4(shown, 1.0);
         return;
     }
     vec3 normal = n;
@@ -460,6 +480,7 @@ void main() {
     float glint = pow(max(dot(normal, halfway), 0.0), 8.0 + gloss * gloss * 240.0) * shine * (1.0 + gloss * 3.0) * reach;
     float rim = pow(1.0 - max(dot(normal, view), 0.0), 3.0) * 0.1 * occlusion * sky;
     vec3 c = shoulder(texel.rgb * u_tint * spread + vec3(glint + rim));
+    if (u_glow_kind != 0) c = keep_hue(c + glow_light());
     o_colour = vec4(pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
 }
 "#;
@@ -534,16 +555,23 @@ layout(location = 4) in vec3 a_centre;
 layout(location = 5) in vec3 a_axis_x;
 layout(location = 6) in vec3 a_axis_y;
 layout(location = 7) in vec3 a_axis_z;
+layout(location = 8) in vec3 a_normal;
 uniform mat4 u_clip;
 uniform int u_model;
 out vec2 v_uv;
 out vec4 v_colour;
 out vec3 v_extra;
+out vec4 v_centre;
+out vec3 v_world;
+out vec3 v_normal;
 void main() {
     v_uv = a_uv;
     v_colour = a_colour;
     v_extra = a_extra;
+    v_centre = u_model == 1 ? u_clip * vec4(a_centre, 1.0) : vec4(0.0, 0.0, 0.0, 1.0);
     vec3 p = u_model == 1 ? a_centre + a_pos.x * a_axis_x + a_pos.y * a_axis_y + a_pos.z * a_axis_z : a_pos;
+    v_world = p;
+    v_normal = u_model == 1 ? a_normal.x * a_axis_x + a_normal.y * a_axis_y + a_normal.z * a_axis_z : vec3(0.0);
     gl_Position = u_clip * vec4(p, 1.0);
 }
 "#;
@@ -553,6 +581,15 @@ const EFFECT_FRAGMENT: &str = r#"
 in vec2 v_uv;
 in vec4 v_colour;
 in vec3 v_extra;
+in vec4 v_centre;
+in vec3 v_world;
+in vec3 v_normal;
+uniform vec3 u_eye;
+uniform int u_model;
+uniform int u_bend;
+uniform float u_bend_amount;
+uniform sampler2D u_picture;
+uniform vec2 u_screen;
 uniform sampler2D u_tex0;
 uniform sampler2D u_tex1;
 uniform sampler2D u_tex2;
@@ -613,6 +650,16 @@ float smooth_step(float x, float centre, float steepness) {
     return isnan(y) ? c : clamp(y, 0.0, 1.0);
 }
 
+// From the particle's centre on screen to this pixel, in pixels: a model knows its centre, a card finds it where its coordinates are a half.
+vec2 outward() {
+    if (u_model == 1) return gl_FragCoord.xy - (v_centre.xy / v_centre.w * 0.5 + 0.5) * u_screen;
+    vec2 across = dFdx(v_uv), down = dFdy(v_uv);
+    float spread = across.x * down.y - down.x * across.y;
+    if (abs(spread) < 1e-12) return vec2(0.0);
+    vec2 d = v_uv - 0.5;
+    return vec2(down.y * d.x - down.x * d.y, across.x * d.y - across.y * d.x) / spread;
+}
+
 void main() {
     float seed = v_extra.y;
     float seed2 = fract(seed * 13.731 + 0.27);
@@ -620,7 +667,9 @@ void main() {
     float dot_mask = clamp(1.0 - length(v_uv - 0.5) * 2.0, 0.0, 1.0);
     vec3 albedo = vec3(1.0);
     vec3 glow = vec3(0.0);
-    float alpha = u_layers == 0 ? dot_mask * dot_mask : 1.0;
+    float alpha = u_layers == 0 && !(u_bend != 0 && u_model == 1) ? dot_mask * dot_mask : 1.0;
+    vec3 normal = dot(v_normal, v_normal) > 1e-12 ? v_normal : cross(dFdx(v_world), dFdy(v_world));
+    float facing = dot(normal, normal) > 1e-12 ? abs(dot(normalize(normal), normalize(u_eye - v_world))) : 1.0;
     for (int i = 0; i < 8; i++) {
         if (i >= u_layers) break;
         vec4 kind = u_kind[i];
@@ -654,7 +703,7 @@ void main() {
             vec3 source = shape == 5 ? albedo * v_colour.rgb : shape == 6 ? vec3(alpha) : glow;
             value = vec4(remap(i, source.r), remap(i, source.g), remap(i, source.b), remap(i, source.r));
         } else {
-            float x = shape == 1 ? v_uv.x : shape == 2 ? v_uv.y : shape == 3 ? clamp(length(v_uv - 0.5) * 2.0, 0.0, 1.0) : -1.0;
+            float x = shape == 1 ? v_uv.x : shape == 2 ? v_uv.y : shape == 3 ? clamp(length(v_uv - 0.5) * 2.0, 0.0, 1.0) : shape == 4 ? facing : -1.0;
             value = x < 0.0 ? vec4(dot_mask) : vec4(remap(i, x));
         }
         int target = int(kind.w + 0.5);
@@ -686,6 +735,18 @@ void main() {
     colour *= v_colour.rgb;
     alpha *= clamp(v_colour.a * u_alpha_scale, 0.0, 1.0);
     if (alpha < 0.002) discard;
+    if (u_bend != 0) {
+        vec2 push = alpha * (u_bend == 1 ? (albedo.rg * 2.0 - 1.0) * u_bend_amount * u_screen.y * 0.03 : outward() * u_bend_amount * 0.002);
+        // A different start per pixel turns the steps between taps into fine grain.
+        float start = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+        vec3 seen = vec3(0.0);
+        for (int k = 0; k < 12; k++) {
+            float along = u_bend == 1 ? 0.85 + 0.025 * (float(k) + start) / 2.0 : (float(k) + start) / 12.0;
+            seen += texture(u_picture, (gl_FragCoord.xy + push * along) / u_screen).rgb;
+        }
+        o_colour = vec4(seen / 12.0, clamp(alpha, 0.0, 1.0));
+        return;
+    }
     vec3 lit = max(u_blend == 0 ? colour : colour * alpha, vec3(0.0));
     float peak = max(max(lit.r, lit.g), lit.b);
     if (peak > 0.7) lit *= (0.7 + 0.3 * (1.0 - exp((0.7 - peak) / 0.3))) / peak;
@@ -724,9 +785,12 @@ void main() {
 }
 "#;
 
-const EFFECT_UNIFORMS: [&str; 23] = [
-    "u_clip", "u_model", "u_tex0", "u_tex1", "u_tex2", "u_tex3", "u_layers", "u_kind", "u_how", "u_uv", "u_turn", "u_cells", "u_remap", "u_ramp", "u_ramp_mode", "u_erosion", "u_alpha_scale", "u_soft_edge", "u_blend", "u_time", "u_sprite_cells", "u_luminance_alpha", "u_alpha_step",
+const EFFECT_UNIFORMS: [&str; 28] = [
+    "u_clip", "u_eye", "u_model", "u_tex0", "u_tex1", "u_tex2", "u_tex3", "u_layers", "u_kind", "u_how", "u_uv", "u_turn", "u_cells", "u_remap", "u_ramp", "u_ramp_mode", "u_erosion", "u_alpha_scale", "u_soft_edge", "u_blend", "u_time", "u_sprite_cells", "u_luminance_alpha", "u_alpha_step", "u_bend", "u_bend_amount", "u_picture", "u_screen",
 ];
+
+/// The unit the haze pass reads the picture behind it from.
+const PICTURE_UNIT: u32 = 7;
 
 unsafe fn compile(gl: &glow::Context, header: &str, vertex: &str, fragment: &str, uniforms: &[&'static str]) -> Result<Program, String> {
     let program = gl.create_program()?;
@@ -763,7 +827,7 @@ impl Programs {
         let header = if embedded { "#version 300 es\nprecision highp float;\nprecision highp int;\n" } else { "#version 330 core\n" };
         let lookup_uniforms = ["u_shadow", "u_light_clip", "u_lit"];
         let mesh_uniforms = [
-            "u_clip", "u_colour", "u_surface", "u_has_colour", "u_cut_out", "u_surface_kind", "u_tint", "u_darkest", "u_eye", "u_key", "u_fill", "u_up", "u_flat_light", "u_reach", "u_wire", "u_wire_colour",
+            "u_clip", "u_colour", "u_surface", "u_has_colour", "u_cut_out", "u_surface_kind", "u_glow", "u_glow_mask", "u_glow_kind", "u_glow_colour", "u_tint", "u_darkest", "u_eye", "u_key", "u_fill", "u_up", "u_flat_light", "u_reach", "u_wire", "u_wire_colour",
         ];
         let ground_uniforms = ["u_clip", "u_eye", "u_ray", "u_across", "u_rise", "u_axis", "u_level", "u_step", "u_line"];
         Ok(Self {
@@ -977,10 +1041,13 @@ impl Renderer {
                     None => 0,
                 };
                 let cut_out = material.colour.as_ref().is_some_and(|t| t.cut_out);
-                self.materials.push((material.clone(), GpuMaterial { colour, surface, kind, cut_out }));
+                let glow_texture = material.glow.as_ref().map(|g| upload_texture(gl, &g.texture, true, self.anisotropy)).transpose()?;
+                let glow_mask = material.glow.as_ref().and_then(|g| g.mask.as_ref()).map(|t| upload_texture(gl, t, false, self.anisotropy)).transpose()?;
+                let glow_colour = material.glow.as_ref().map_or([0.0; 3], |g| g.colour);
+                self.materials.push((material.clone(), GpuMaterial { colour, surface, kind, cut_out, glow_texture, glow_mask, glow_colour }));
                 while self.materials.len() > KEEP_MATERIALS {
                     let (_, old) = self.materials.remove(0);
-                    old.colour.into_iter().chain(old.surface).for_each(|t| gl.delete_texture(t));
+                    [old.colour, old.surface, old.glow_texture, old.glow_mask].into_iter().flatten().for_each(|t| gl.delete_texture(t));
                 }
             }
             found.push(Some(material));
@@ -1045,18 +1112,19 @@ impl Renderer {
             let mut data = Vec::new();
             let mut ranges = Vec::with_capacity(effects.models.len());
             for model in effects.models.iter() {
-                ranges.push(((data.len() / 5) as i32, model.corners.len() as i32));
-                for (p, uv) in &model.corners {
+                ranges.push(((data.len() / 8) as i32, model.corners.len() as i32));
+                for (k, (p, uv)) in model.corners.iter().enumerate() {
                     data.extend_from_slice(p);
                     data.extend_from_slice(uv);
+                    data.extend_from_slice(&model.normals.get(k).copied().unwrap_or([0.0; 3]));
                 }
             }
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(corners));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, floats(&data), glow::STATIC_DRAW);
-            for (index, size, offset) in [(0, 3, 0), (1, 2, 12)] {
+            for (index, size, offset) in [(0, 3, 0), (1, 2, 12), (8, 3, 20)] {
                 gl.enable_vertex_attrib_array(index);
-                gl.vertex_attrib_pointer_f32(index, size, glow::FLOAT, false, 20, offset);
+                gl.vertex_attrib_pointer_f32(index, size, glow::FLOAT, false, 32, offset);
             }
             for index in 2..8 {
                 gl.enable_vertex_attrib_array(index);
@@ -1072,18 +1140,45 @@ impl Renderer {
         Ok(())
     }
 
-    unsafe fn draw_effects(&self, gl: &glow::Context, program: &Program, scene: &Scene, effects: &EffectScene, cards: Option<glow::VertexArray>, textures: &[[Option<glow::Texture>; MAX_LAYERS]]) {
+    /// Draws the effects; haze comes last, over a copy of everything drawn before it.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_effects(&self, gl: &glow::Context, program: &Program, scene: &Scene, effects: &EffectScene, cards: Option<glow::VertexArray>, textures: &[[Option<glow::Texture>; MAX_LAYERS]], targets: &Targets) {
         gl.use_program(Some(program.id));
         gl.uniform_matrix_4_f32_slice(program.at("u_clip"), false, &scene.clip);
         gl.uniform_1_f32(program.at("u_time"), effects.time);
         for (i, name) in ["u_tex0", "u_tex1", "u_tex2", "u_tex3"].into_iter().enumerate() {
             gl.uniform_1_i32(program.at(name), 3 + i as i32);
         }
+        gl.uniform_1_i32(program.at("u_picture"), PICTURE_UNIT as i32);
+        gl.uniform_3_f32(program.at("u_eye"), scene.eye[0], scene.eye[1], scene.eye[2]);
+        gl.uniform_2_f32(program.at("u_screen"), targets.size.0 as f32, targets.size.1 as f32);
         gl.depth_mask(false);
         gl.enable(glow::DEPTH_TEST);
         gl.depth_func(glow::LESS);
         gl.enable(glow::BLEND);
-        for (draw, units) in effects.draws.iter().zip(textures) {
+        let haze = effects.draws.iter().any(|d| d.look.bend.is_some());
+        for bending in [false, true] {
+            if bending {
+                if !haze {
+                    break;
+                }
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(targets.msaa));
+                gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(targets.resolve));
+                gl.blit_framebuffer(0, 0, targets.size.0, targets.size.1, 0, 0, targets.size.0, targets.size.1, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(targets.msaa));
+                gl.active_texture(glow::TEXTURE0 + PICTURE_UNIT);
+                gl.bind_texture(glow::TEXTURE_2D, Some(targets.picture));
+            }
+            self.draw_effect_pass(gl, program, effects, cards, textures, bending);
+        }
+        gl.active_texture(glow::TEXTURE0 + PICTURE_UNIT);
+        gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        gl.active_texture(glow::TEXTURE0);
+    }
+
+    unsafe fn draw_effect_pass(&self, gl: &glow::Context, program: &Program, effects: &EffectScene, cards: Option<glow::VertexArray>, textures: &[[Option<glow::Texture>; MAX_LAYERS]], bending: bool) {
+        for (draw, units) in effects.draws.iter().zip(textures).filter(|(d, _)| d.look.bend.is_some() == bending) {
             let look = &draw.look;
             let (mut kind, mut how, mut uv, mut turn, mut cells, mut remap) = ([0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [1.0_f32; MAX_LAYERS * 2], [0.0_f32; MAX_LAYERS * 8]);
             let mut unit = 0;
@@ -1126,10 +1221,17 @@ impl Renderer {
             let step = look.alpha_step.map_or([0.0; 3], |[centre, steepness]| [1.0, centre, steepness]);
             gl.uniform_3_f32(program.at("u_alpha_step"), step[0], step[1], step[2]);
             gl.uniform_2_f32(program.at("u_sprite_cells"), draw.cells[0], draw.cells[1]);
-            let (mode, source, dest) = match draw.blend {
-                Blend::Alpha => (0, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA),
-                Blend::Additive => (1, glow::ONE, glow::ONE),
-                Blend::Premultiplied => (2, glow::ONE, glow::ONE_MINUS_SRC_ALPHA),
+            let (bend, amount) = match look.bend {
+                None => (0, 0.0),
+                Some(Bend::Shimmer(strength)) => (1, strength),
+                Some(Bend::Blur(intensity)) => (2, intensity),
+            };
+            gl.uniform_1_i32(program.at("u_bend"), bend);
+            gl.uniform_1_f32(program.at("u_bend_amount"), amount);
+            let (mode, source, dest) = match (bend, draw.blend) {
+                (1.., _) | (_, Blend::Alpha) => (0, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA),
+                (_, Blend::Additive) => (1, glow::ONE, glow::ONE),
+                (_, Blend::Premultiplied) => (2, glow::ONE, glow::ONE_MINUS_SRC_ALPHA),
             };
             gl.uniform_1_i32(program.at("u_blend"), mode);
             gl.blend_func_separate(source, dest, glow::ZERO, glow::ONE);
@@ -1154,8 +1256,6 @@ impl Renderer {
                 _ => {}
             }
         }
-        gl.bind_buffer(glow::ARRAY_BUFFER, None);
-        gl.active_texture(glow::TEXTURE0);
     }
 
     unsafe fn bind_material(&self, gl: &glow::Context, program: &Program, material: Option<usize>) -> bool {
@@ -1169,6 +1269,15 @@ impl Renderer {
         gl.active_texture(glow::TEXTURE1);
         gl.bind_texture(glow::TEXTURE_2D, material.and_then(|m| m.surface));
         gl.uniform_1_i32(program.at("u_surface_kind"), material.filter(|m| m.surface.is_some()).map_or(0, |m| m.kind));
+        let glow = material.filter(|m| m.glow_texture.is_some());
+        gl.active_texture(glow::TEXTURE3);
+        gl.bind_texture(glow::TEXTURE_2D, glow.and_then(|m| m.glow_texture));
+        gl.active_texture(glow::TEXTURE4);
+        gl.bind_texture(glow::TEXTURE_2D, glow.and_then(|m| m.glow_mask));
+        gl.active_texture(glow::TEXTURE0);
+        gl.uniform_1_i32(program.at("u_glow_kind"), glow.map_or(0, |m| if m.glow_mask.is_some() { 2 } else { 1 }));
+        let colour = glow.map_or([0.0; 3], |m| m.glow_colour);
+        gl.uniform_3_f32(program.at("u_glow_colour"), colour[0], colour[1], colour[2]);
         cut_out
     }
 
@@ -1243,6 +1352,8 @@ impl Renderer {
             gl.uniform_matrix_4_f32_slice(program.at("u_clip"), false, &scene.clip);
             gl.uniform_1_i32(program.at("u_colour"), 0);
             gl.uniform_1_i32(program.at("u_surface"), 1);
+            gl.uniform_1_i32(program.at("u_glow"), 3);
+            gl.uniform_1_i32(program.at("u_glow_mask"), 4);
             for (name, v) in [("u_eye", scene.eye), ("u_key", scene.key), ("u_fill", scene.fill), ("u_up", scene.up), ("u_flat_light", scene.flat_light)] {
                 gl.uniform_3_f32(program.at(name), v[0], v[1], v[2]);
             }
@@ -1298,7 +1409,7 @@ impl Renderer {
         gl.bind_vertex_array(Some(empty));
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         if let Some(effects) = &scene.effects {
-            self.draw_effects(gl, &programs.effect, scene, effects, self.effect_buffer.map(|(vao, _)| vao), &effect_textures);
+            self.draw_effects(gl, &programs.effect, scene, effects, self.effect_buffer.map(|(vao, _)| vao), &effect_textures, targets);
         }
         gl.disable(glow::BLEND);
         gl.depth_mask(true);

@@ -56,6 +56,8 @@ pub struct Shown<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParticleMesh {
     pub corners: Vec<([f32; 3], [f32; 2])>,
+    /// One per corner; zero where the file gives the vertex none, and the shader then takes the triangle's own.
+    pub normals: Vec<[f32; 3]>,
 }
 
 impl ParticleMesh {
@@ -64,7 +66,9 @@ impl ParticleMesh {
         if triangles == 0 || triangles > MAX_MESH_TRIANGLES {
             return None;
         }
-        Some(Self { corners: mesh.indices.iter().map(|&i| (mesh.positions[i as usize], mesh.uvs[i as usize])).collect() })
+        let corners: Vec<_> = mesh.indices.iter().map(|&i| (mesh.positions[i as usize], mesh.uvs[i as usize])).collect();
+        let normals = mesh.indices.iter().map(|&i| mesh.normals.get(i as usize).copied().unwrap_or([0.0; 3])).collect();
+        Some(Self { corners, normals })
     }
 }
 
@@ -272,13 +276,36 @@ impl Resolver<'_> {
             return Some((b, [0.0; 3]));
         }
         let (_, parent, offset) = self.wiring.sockets.iter().rev().find(|(s, _, _)| s.eq_ignore_ascii_case(name))?;
+        if parent.is_empty() {
+            return (!self.skeleton.is_empty()).then_some((0, *offset));
+        }
         Some((bone(parent)?, *offset))
+    }
+
+    /// Each bone and socket a `bone-` pattern names, as an anchor of its own.
+    fn bones(&self, pattern: &str, out: &mut Vec<(String, Anchor)>) {
+        let names = self.skeleton.names.iter().chain(self.wiring.sockets.iter().map(|s| &s.0));
+        for name in names.filter(|n| matches(pattern, n)) {
+            if out.len() >= MAX_GROUPS {
+                return;
+            }
+            if out.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            if let Some(point) = self.point(name) {
+                out.push((name.clone(), Anchor { bones: vec![point] }));
+            }
+        }
     }
 
     /// Every group the patterns name, as anchors; a pattern that names no group may name a bone or socket itself.
     fn anchors(&self, patterns: &str) -> Vec<(String, Anchor)> {
         let mut out: Vec<(String, Anchor)> = Vec::new();
         for pattern in patterns.split([' ', ',']).filter(|p| !p.is_empty()) {
+            if let Some(bones) = pattern.strip_prefix("bone-") {
+                self.bones(bones, &mut out);
+                continue;
+            }
             let mut found = false;
             for (name, bones) in self.wiring.groups.iter().filter(|(n, _)| matches(pattern, n)) {
                 found = true;
@@ -539,6 +566,21 @@ mod tests {
         assert!(matches("FX_*_eye", "fx_left_eye"));
         assert!(!matches("grp_*", "frameupper"));
         assert!(matches("frameupper", "FrameUpper"));
+    }
+
+    #[test]
+    fn bone_patterns_name_bones_and_sockets_and_a_socket_with_no_parent_hangs_from_the_root() {
+        let mut skeleton = Skeleton::default();
+        for name in ["root_jntBnd", "R_arm_jntBnd", "R_hand_jntBnd", "L_arm_jntBnd"] {
+            skeleton.attach(name, &Skeleton::default(), None, crate::parsers::model::pose::IDENTITY, &[]);
+        }
+        let wiring = Wiring { sockets: vec![("aux_spot".into(), String::new(), [0.0, 50.0, 0.0]), ("Head_Attachment".into(), "R_hand_jntBnd".into(), [1.0, 0.0, 0.0])], ..Wiring::default() };
+        let resolver = Resolver { skeleton: &skeleton, wiring: &wiring };
+        let names = |found: Vec<(String, Anchor)>| found.into_iter().map(|(n, a)| (n, a.bones)).collect::<Vec<_>>();
+        assert_eq!(names(resolver.anchors("bone-r_*")), vec![("R_arm_jntBnd".into(), vec![(1, [0.0; 3])]), ("R_hand_jntBnd".into(), vec![(2, [0.0; 3])])]);
+        assert_eq!(names(resolver.anchors("bone-Head_Attachment")), vec![("Head_Attachment".into(), vec![(2, [1.0, 0.0, 0.0])])]);
+        assert_eq!(names(resolver.anchors("aux_spot")), vec![("aux_spot".into(), vec![(0, [0.0, 50.0, 0.0])])]);
+        assert!(resolver.anchors("bone-tail_*").is_empty());
     }
 
     #[test]

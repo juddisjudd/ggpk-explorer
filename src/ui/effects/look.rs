@@ -19,6 +19,8 @@ pub enum Blend {
 
 /// A layer target past the graphs' own (albedo 0, alpha 1, glow 2): a colour texture, its colour into albedo and its alpha into alpha.
 pub const BOTH: u8 = 3;
+/// The shape of a layer that is how squarely the surface faces the camera: 1 face on, 0 edge on.
+pub const FACING: u8 = 4;
 /// The shape of a layer that reads albedo, alpha or glow as built so far, plus that channel.
 pub const FROM: u8 = 5;
 /// The shape of a layer that is one number per particle, picked between its first two remap values.
@@ -88,6 +90,8 @@ pub struct Look {
     pub skipped: Vec<String>,
     /// Why the material is not drawn: it makes something this view cannot.
     pub left_out: Option<&'static str>,
+    /// The material bends the picture behind it rather than drawing colour of its own.
+    pub bend: Option<Bend>,
     /// The particles are joined in order into one ribbon, rather than drawn one by one.
     pub chains: bool,
 }
@@ -117,9 +121,19 @@ impl Default for Look {
             alpha_step: None,
             skipped: Vec::new(),
             left_out: None,
+            bend: None,
             chains: false,
         }
     }
+}
+
+/// How a haze material moves the picture behind it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Bend {
+    /// The red and green of its colour push the picture, scaled by this.
+    Shimmer(f32),
+    /// The picture is blurred outward from the particle's centre by this many centimetres, inward when negative.
+    Blur(f32),
 }
 
 /// One graph module in a material, its parameters laid over the module's own.
@@ -183,6 +197,25 @@ impl Instance {
         let path = self.params.get(name)?.get("path")?.as_str()?;
         (!path.is_empty()).then(|| path.to_string())
     }
+
+    fn srgb(&self, name: &str) -> bool {
+        self.params.get(name).and_then(|p| p.get("srgb")).and_then(Value::as_bool).unwrap_or(false)
+    }
+}
+
+/// The game's SmoothStep node, as the effect shader has it.
+fn smooth_step(x: f32, centre: f32, steepness: f32) -> f32 {
+    let c = centre.clamp(1e-4, 1.0 - 1e-4);
+    let power = (2.0 / (1.0 - steepness).max(1e-3) - 1.0).clamp(-1e5, 1e5);
+    let y = 1.0 - c - ((1.0 - c.max(x)) / (1.0 - c)).clamp(0.0, 1.0).powf(power) * (1.0 - c) + (c.min(x) / c).clamp(0.0, 1.0).powf(power) * c;
+    if y.is_nan() { c } else { y.clamp(0.0, 1.0) }
+}
+
+/// The game's `Vibrance`: a smoothstep raised to one over each colour channel, so the weakest channels fall away first.
+fn vibrance(value: f32, colour: [f32; 3]) -> [f32; 3] {
+    let v = value.clamp(0.0, 1.0);
+    let s = (3.0 * v * v - 2.0 * v * v * v).clamp(0.0, 1.0);
+    colour.map(|c| s.powf(1.0 / (c + 1e-5)))
 }
 
 #[derive(Default)]
@@ -311,6 +344,7 @@ impl Look {
         let mut look = Look::default();
         let mut layers = Vec::new();
         let (mut warps, mut shadow_only, mut liquid) = (false, false, false);
+        let (mut blur, mut shimmering, mut shimmer) = (None, false, 1.0);
         for (at, g) in instances.iter().enumerate() {
             // Saturation and hue shifts, which this view does not draw.
             if g.name.starts_with("mask_") && g.uint("Operation on Channel") > 7 {
@@ -319,7 +353,14 @@ impl Look {
             }
             let forced = match g.blend.as_deref() {
                 Some("Shimmer") => {
-                    warps = true;
+                    if g.name.contains("blur") || g.name.ends_with("_centerobject") {
+                        let intensity = g.float("Blur Intensity");
+                        blur = Some(if intensity == 0.0 { 100.0 } else { intensity });
+                    } else if g.name.contains("shimmer") {
+                        shimmering = true;
+                    } else {
+                        warps = true;
+                    }
                     true
                 }
                 Some(mode) if mode.contains("ShadowOnly") => {
@@ -410,6 +451,37 @@ impl Look {
                         frames: [1.0; 2],
                         remap: sampled(None),
                     });
+                }
+                "basic_flipbook" => {
+                    let Some(texture) = g.texture("00. Flipbook Texture") else { continue };
+                    let frames = g.floats::<2>("01. Number of Frames X & Y").map(|f| f.max(1.0));
+                    if g.float("- Random Frame per Particle") == 0.0 {
+                        look.flipbook = Some(frames);
+                    }
+                    layers.push(Layer { texture: Some(texture), srgb: g.srgb("00. Flipbook Texture"), channel: 0, target: 0, op: 3, frames, ..Layer::plain() });
+                }
+                "mask_fresnelstatic" => {
+                    let Some(target) = drawn(g.uint("Channel to Affect")) else { continue };
+                    let shape = g.curve("Mask Shape");
+                    let ramp = g.float("Fresnel Ramp");
+                    let remap = std::array::from_fn(|i| {
+                        let facing = (i as f32 / 7.0).powf(ramp);
+                        shape.as_ref().map_or(facing, |c| c.at(facing))
+                    });
+                    layers.push(Layer { shape: FACING, channel: 1, target, op: g.uint("Operation on Channel") as u8, scalar: g.float("Operations Scalar"), remap, ..Layer::plain() });
+                }
+                "lightning_main" => {
+                    let Some(texture) = g.texture("00. Lightning Texture ( 4x1 )") else { continue };
+                    layers.push(Layer { texture: Some(texture), channel: 1, target: 1, op: 3, frames: [4.0, 1.0], ..Layer::plain() });
+                    let [steepness, floor] = g.floats::<2>("01. Lightning Steepness & Vibrance Range");
+                    let colour = g.floats::<3>("02. Lightning Color");
+                    look.alpha_step = Some([0.0, steepness]);
+                    look.ramp_from_alpha = true;
+                    look.ramp = Some(std::array::from_fn(|i| {
+                        let alpha = smooth_step(i as f32 / (RAMP - 1) as f32, 0.0, steepness);
+                        let lit = vibrance(alpha * (1.0 - floor) + floor, colour);
+                        std::array::from_fn(|k| lit[k] * colour[k] * 100.0)
+                    }));
                 }
                 "6ptinputs_flipbook" => {
                     let Some(texture) = g.texture("6pt MDC1 + Albedo").or_else(|| g.texture("6pt MDC1 + Emissive")) else { continue };
@@ -523,19 +595,23 @@ impl Look {
                 }
                 "rotate_local" => look.roll = g.range("Rotate Z"),
                 "chaintotrail" | "custom_chaintotrail" => look.chains = true,
-                name if name.contains("shimmer") || name.contains("distort") || name.contains("refract") => warps = true,
+                "shimmermulti" => shimmer *= g.float("- Shimmer Multi"),
+                name if name.contains("shimmer") => shimmering = true,
+                name if name.contains("distort") || name.contains("refract") => warps = true,
                 name if name.starts_with("field_") => liquid = true,
                 _ if forced => {}
                 name if QUIET.contains(&name) => {}
                 name => look.skipped.push(name.to_string()),
             }
         }
-        look.left_out = if warps || layers.iter().any(|l: &Layer| l.texture.as_deref().is_some_and(bending_texture)) {
-            Some(BENDS)
-        } else if shadow_only {
+        let bending = shimmering || layers.iter().any(|l: &Layer| l.texture.as_deref().is_some_and(bending_texture));
+        look.bend = blur.map(Bend::Blur).or_else(|| bending.then_some(Bend::Shimmer(shimmer)));
+        look.left_out = if shadow_only {
             Some(SHADOW_ONLY)
         } else if liquid {
             Some(LIQUID)
+        } else if warps && look.bend.is_none() {
+            Some(BENDS)
         } else {
             None
         };
@@ -564,7 +640,7 @@ impl Look {
         if look.layers.is_empty() {
             if let Some(texture) = crate::ui::material_viewer::colour_texture(&doc) {
                 if bending_texture(&texture) {
-                    look.left_out = Some(BENDS);
+                    look.bend = Some(Bend::Shimmer(1.0));
                 }
                 look.layers.push(Layer { texture: Some(texture), srgb: true, shape: 0, channel: 0, target: BOTH, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) });
             }
@@ -667,9 +743,41 @@ mod tests {
         let forcing = |name: &str, mode: &str| Instance { name: name.to_string(), params: HashMap::new(), blend: Some(mode.to_string()) };
         assert_eq!(Look::from_instances(&[forcing("forcepremulalphablend", "PremultipliedAlphaBlend")]).blend, Blend::Premultiplied);
         let blur = Look::from_instances(&[forcing("blur_centerobject", "Shimmer")]);
-        assert_eq!((blur.left_out, blur.skipped.len()), (Some(BENDS), 0));
+        assert_eq!((blur.left_out, blur.bend, blur.skipped.len()), (None, Some(Bend::Blur(100.0)), 0));
+        let haze = Look::from_instances(&[forcing("shimmer", "Shimmer"), instance("shimmermulti", r#"{"- Shimmer Multi": {"value": 0.5}}"#)]);
+        assert_eq!((haze.left_out, haze.bend), (None, Some(Bend::Shimmer(0.5))));
+        assert_eq!(Look::from_instances(&[instance("subsurfacerefraction", "{}")]).left_out, Some(BENDS));
         assert_eq!(Look::from_instances(&[forcing("forcealphatestshadowonly", "ShadowOnlyAlphaTest")]).left_out, Some(SHADOW_ONLY));
         assert_eq!(Look::from_instances(&[instance("field_liquid_init", "{}")]).left_out, Some(LIQUID));
         assert_eq!(Look::from_instances(&[forcing("cutout", "DepthOverride")]).skipped, vec!["cutout".to_string()]);
+    }
+
+    #[test]
+    fn a_fresnel_mask_reads_how_squarely_the_surface_faces_the_camera() {
+        let look = Look::from_instances(&[instance(
+            "mask_fresnelstatic",
+            r#"{"Channel to Affect": {"value": 1}, "Operation on Channel": {"value": 2}, "Fresnel Ramp": {"value": 2.0}, "Mask Shape": {"A": {"points": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 1.0}]}}}"#,
+        )]);
+        let layer = &look.layers[0];
+        assert_eq!((layer.shape, layer.target, layer.op), (FACING, 1, 2));
+        assert!((layer.remap[7] - 1.0).abs() < 1e-4 && (layer.remap[3] - (3.0f32 / 7.0).powi(2)).abs() < 0.02, "{:?}", layer.remap);
+    }
+
+    #[test]
+    fn lightning_picks_one_of_four_bolts_and_colours_it_by_its_alpha() {
+        let look = Look::from_instances(&[instance(
+            "lightning_main",
+            r#"{"00. Lightning Texture ( 4x1 )": {"path": "Art/strike.dds"}, "01. Lightning Steepness & Vibrance Range": {"value": [0.75, 0.8]}, "02. Lightning Color": {"value": [0.04, 0.04, 0.27]}}"#,
+        )]);
+        assert_eq!((look.layers[0].frames, look.layers[0].target, look.alpha_step), ([4.0, 1.0], 1, Some([0.0, 0.75])));
+        let ramp = look.ramp.expect("lightning colours itself");
+        assert!(look.ramp_from_alpha && ramp[RAMP - 1][2] > 20.0 && ramp[RAMP - 1][2] > ramp[RAMP - 1][0] * 5.0, "{:?}", ramp[RAMP - 1]);
+    }
+
+    #[test]
+    fn a_basic_flipbook_plays_over_life_unless_each_particle_picks_a_frame() {
+        let book = |random: bool| Look::from_instances(&[instance("basic_flipbook", &format!(r#"{{"00. Flipbook Texture": {{"path": "Art/tuft.dds"}}, "01. Number of Frames X & Y": {{"value": [4.0, 4.0]}}, "- Random Frame per Particle": {{"value": {random}}}}}"#))]);
+        assert_eq!((book(false).flipbook, book(false).layers[0].frames, book(false).layers[0].target), (Some([4.0, 4.0]), [4.0, 4.0], 0));
+        assert_eq!(book(true).flipbook, None);
     }
 }

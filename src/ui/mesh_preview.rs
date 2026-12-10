@@ -24,8 +24,16 @@ pub struct Material {
     pub colour: Option<MeshTexture>,
     /// The map the lit picture reads surface detail from, and how its channels are packed.
     pub surface: Option<(MeshTexture, SurfaceMap)>,
+    pub glow: Option<GlowMap>,
     /// A material that only casts a shadow in the game, so its shapes are left out.
     pub hidden: bool,
+}
+
+/// What a material adds after lighting: its texture, the texture whose red masks it, and its colour times its intensity.
+pub struct GlowMap {
+    pub texture: MeshTexture,
+    pub mask: Option<MeshTexture>,
+    pub colour: [f32; 3],
 }
 
 /// A texture at each halving of its size, so a triangle drawn small reads texels near its own size.
@@ -181,6 +189,7 @@ struct ScreenTriangle<'a> {
     normal: [[f32; 3]; 3],
     tangent: [[f32; 4]; 3],
     surface: Option<(&'a Level, SurfaceMap)>,
+    glow: Option<(&'a Level, Option<&'a Level>, [f32; 3])>,
 }
 
 /// The ground under the model, drawn out to the horizon: a grid that fades as its squares shrink, and the model's shadow.
@@ -238,6 +247,16 @@ fn smoothstep(low: f32, high: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Brings light above what a pixel shows down to it without washing its hue out to white.
+fn keep_hue(light: [f32; 3]) -> [f32; 3] {
+    let peak = light[0].max(light[1]).max(light[2]);
+    if peak <= 0.8 {
+        return light;
+    }
+    let scale = (0.8 + 0.2 * (1.0 - (-(peak - 0.8) / 0.2).exp())) / peak;
+    light.map(|c| c * scale)
+}
+
 fn mix<const N: usize>(corners: [[f32; N]; 3], share: [f32; 3]) -> [f32; N] {
     std::array::from_fn(|i| corners[0][i] * share[0] + corners[1][i] * share[1] + corners[2][i] * share[2])
 }
@@ -254,11 +273,26 @@ impl ScreenTriangle<'_> {
         self.texture.map_or([255.0; 4], |level| level.sample(u, v))
     }
 
+    /// The light the material's glow adds over a point.
+    fn glow(&self, share: [f32; 3]) -> Option<[f32; 3]> {
+        let (texture, mask, colour) = self.glow?;
+        let [u, v] = mix(self.uv, share);
+        let texel = texture.sample(u, v);
+        let masked = mask.map_or(1.0, |mask| mask.sample(u, v)[0] / 255.0);
+        Some([0, 1, 2].map(|i| LINEAR[texel[i] as usize] * colour[i] * masked))
+    }
+
     fn colour(&self, share: [f32; 3], lights: Option<&Lights>) -> Color32 {
         let texel = self.texel(share);
         let Some(lights) = lights else {
             let shade = share[0] * self.shade[0] + share[1] * self.shade[1] + share[2] * self.shade[2];
-            return Color32::from_rgb((texel[0] * self.tint[0] * shade) as u8, (texel[1] * self.tint[1] * shade) as u8, (texel[2] * self.tint[2] * shade) as u8);
+            let shown = [0, 1, 2].map(|i| texel[i] * self.tint[i] * shade);
+            if let Some(glow) = self.glow(share) {
+                let light = keep_hue([0, 1, 2].map(|i| (shown[i] / 255.0).max(0.0).powf(2.2) + glow[i]));
+                let lit = light.map(|c| DISPLAY[(c.clamp(0.0, 1.0) * 1024.0) as usize]);
+                return Color32::from_rgb(lit[0], lit[1], lit[2]);
+            }
+            return Color32::from_rgb(shown[0] as u8, shown[1] as u8, shown[2] as u8);
         };
         let point = mix(self.world, share);
         let facing = norm(mix(self.normal, share));
@@ -293,7 +327,11 @@ impl ScreenTriangle<'_> {
         let half = norm([lights.key[0] + view[0], lights.key[1] + view[1], lights.key[2] + view[2]]);
         let glint = dot(normal, half).max(0.0).powf(8.0 + gloss * gloss * 240.0) * shine * (1.0 + gloss * 3.0) * reach;
         let rim = (1.0 - dot(normal, view).max(0.0)).powi(3) * 0.1 * occlusion * sky;
-        let lit = [0, 1, 2].map(|i| DISPLAY[((LINEAR[texel[i] as usize] * self.tint[i] * spread + glint + rim).clamp(0.0, 1.0) * 1024.0) as usize]);
+        let mut light = [0, 1, 2].map(|i| (LINEAR[texel[i] as usize] * self.tint[i] * spread + glint + rim).clamp(0.0, 1.0));
+        if let Some(glow) = self.glow(share) {
+            light = keep_hue([0, 1, 2].map(|i| light[i] + glow[i]));
+        }
+        let lit = light.map(|c| DISPLAY[(c.clamp(0.0, 1.0) * 1024.0) as usize]);
         Color32::from_rgb(lit[0], lit[1], lit[2])
     }
 }
@@ -1152,6 +1190,7 @@ impl MeshPreview {
                         normal,
                         tangent,
                         surface: material.and_then(|m| m.surface.as_ref()).filter(|_| lit).map(|(map, packing)| (map.level(share), *packing)),
+                        glow: material.and_then(|m| m.glow.as_ref()).map(|g| (g.texture.level(share), g.mask.as_ref().map(|mask| mask.level(share)), g.colour)),
                     });
                 }
             }
@@ -1266,7 +1305,7 @@ mod tests {
     }
 
     fn flat(points: [[f32; 2]; 3], depth: f32, tint: [f32; 3]) -> ScreenTriangle<'static> {
-        ScreenTriangle { points, inv_depth: [1.0 / depth; 3], uv: [[0.0; 2]; 3], shade: [1.0; 3], tint, texture: None, cut_out: false, world: [[0.0; 3]; 3], normal: [[0.0, 0.0, -1.0]; 3], tangent: [[0.0; 4]; 3], surface: None }
+        ScreenTriangle { points, inv_depth: [1.0 / depth; 3], uv: [[0.0; 2]; 3], shade: [1.0; 3], tint, texture: None, cut_out: false, world: [[0.0; 3]; 3], normal: [[0.0, 0.0, -1.0]; 3], tangent: [[0.0; 4]; 3], surface: None, glow: None }
     }
 
     #[test]

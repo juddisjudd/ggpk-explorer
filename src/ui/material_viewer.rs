@@ -65,6 +65,63 @@ pub fn surface_texture(doc: &Value) -> Option<(String, SurfaceMap)> {
     })
 }
 
+/// What a material adds to its colour after lighting: a texture, the texture whose red masks it, and its colour times its intensity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Glow {
+    pub texture: String,
+    pub mask: Option<String>,
+    pub colour: [f32; 3],
+}
+
+/// The glow a material's graphs add, from the glow modules this preview reads.
+pub fn glow(doc: &Value) -> Option<Glow> {
+    let mut glow: Option<Glow> = None;
+    for instance in doc.get("graphinstances").and_then(|g| g.as_array()).into_iter().flatten() {
+        let graph = instance.get("parent").and_then(|p| p.as_str()).map(|p| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase()).unwrap_or_default();
+        let parameter = |name: &str| -> Option<&Value> {
+            let parameters = instance.get("custom_parameters")?.as_array()?.iter().find(|p| p.get("name").and_then(|n| n.as_str()) == Some(name))?;
+            parameters.get("parameters")?.as_array()?.first()
+        };
+        let path = |name: &str| parameter(name).and_then(|p| p.get("path")?.as_str()).map(links::normalize);
+        let number = |name: &str, default: f32| parameter(name).and_then(|p| p.get("value")?.as_f64()).map_or(default, |v| v as f32);
+        // A colour picked in sRGB is stored that way, and the graph works in light.
+        let colour = |name: &str| -> Option<[f32; 4]> {
+            let p = parameter(name)?;
+            let values: Vec<f32> = p.get("value")?.as_array()?.iter().filter_map(|v| v.as_f64()).map(|v| v as f32).collect();
+            let srgb = p.get("srgb").and_then(|s| s.as_bool()) == Some(true);
+            let light = |i: usize| values.get(i).map_or(1.0, |&v| if srgb { v.max(0.0).powf(2.2) } else { v });
+            Some([light(0), light(1), light(2), values.get(3).copied().unwrap_or(1.0)])
+        };
+        match graph.as_str() {
+            "glowadd.fxgraph" => {
+                if let Some(texture) = path("Glow_TEX") {
+                    let tint = colour("Glow_MULT3").unwrap_or([1.0; 4]);
+                    let strength = number("Glow_MULT1", 1.0);
+                    glow = Some(Glow { texture, mask: None, colour: [0, 1, 2].map(|i| tint[i] * strength) });
+                }
+            }
+            "glowadd_mask_prelight.fxgraph" => {
+                if let Some(texture) = path("00. Glow Texture") {
+                    let tint = colour("03. RGB Multiplier & Intensity").unwrap_or([1.0; 4]);
+                    let unmasked = parameter("04. Mask Glow Texture").and_then(|p| p.get("value")?.as_bool()) == Some(true);
+                    let mask = path("05. Masking Texture").filter(|_| !unmasked);
+                    let opacity = if mask.is_some() { number("06. Mask Opacity", 1.0) } else { 1.0 };
+                    glow = Some(Glow { texture, mask, colour: [0, 1, 2].map(|i| tint[i] * tint[3] * opacity) });
+                }
+            }
+            "rgbmult_emissive_hdr.fxgraph" => {
+                if let Some(glow) = glow.as_mut() {
+                    let tint = colour("00. Emissive Multiplier ( R G B )").unwrap_or([1.0; 4]);
+                    let strength = number("01. Final Intensity", 1.0);
+                    glow.colour = [0, 1, 2].map(|i| glow.colour[i] * tint[i] * strength);
+                }
+            }
+            _ => {}
+        }
+    }
+    glow.filter(|g| g.colour.iter().any(|&c| c > 0.0))
+}
+
 /// The file name of each graph the material is built from, in lower case.
 fn graph_names(doc: &Value) -> impl Iterator<Item = String> + '_ {
     let parents = doc.get("graphinstances").and_then(|g| g.as_array()).into_iter().flatten().filter_map(|inst| inst.get("parent")?.as_str());
@@ -222,6 +279,31 @@ impl MaterialViewer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_glow_module_adds_its_texture_times_colour_and_intensity() {
+        let doc = json!({ "graphinstances": [
+            { "parent": "Metadata/Materials/SpecGlossSpecMaskOpaqueBN.fxgraph", "custom_parameters": [{ "name": "AlbedoSpecMask_TEX", "parameters": [{ "path": "Art/Helm_colour.dds", "srgb": true }] }] },
+            { "parent": "Metadata/Materials/GlowAdd.fxgraph", "custom_parameters": [
+                { "name": "Glow_MULT1", "parameters": [{ "value": 8.0 }] },
+                { "name": "Glow_MULT3", "parameters": [{ "value": [0.5, 0.25, 1.0] }] },
+                { "name": "Glow_TEX", "parameters": [{ "path": "Art/Helm_glow.dds", "srgb": true }, { "value": "SamplerDynamicWrap" }] }
+            ] },
+            { "parent": "Metadata/Effects/Graphs/General/ColorCorrection/RGBMult_Emissive_HDR.fxgraph", "custom_parameters": [{ "name": "01. Final Intensity", "parameters": [{ "value": 0.5 }] }] }
+        ] });
+        assert_eq!(glow(&doc), Some(Glow { texture: "Art/Helm_glow.dds".into(), mask: None, colour: [2.0, 1.0, 4.0] }));
+    }
+
+    #[test]
+    fn a_masked_glow_keeps_its_mask_unless_told_not_to() {
+        let masked = json!({ "graphinstances": [{ "parent": "Metadata/Materials/GlowAdd_Mask_PreLight.fxgraph", "custom_parameters": [
+            { "name": "00. Glow Texture", "parameters": [{ "path": "Art/noise.dds", "srgb": true }] },
+            { "name": "03. RGB Multiplier & Intensity", "parameters": [{ "srgb": true, "value": [1.0, 0.0, 0.0, 15.0] }] },
+            { "name": "05. Masking Texture", "parameters": [{ "path": "Art/Rune_Glow.dds", "srgb": false }] }
+        ] }] });
+        assert_eq!(glow(&masked), Some(Glow { texture: "Art/noise.dds".into(), mask: Some("Art/Rune_Glow.dds".into()), colour: [15.0, 0.0, 0.0] }));
+        assert_eq!(glow(&json!({ "graphinstances": [{ "parent": "Metadata/Materials/DielectricSpecGlossBN.fxgraph" }] })), None);
+    }
 
     #[test]
     fn collects_unique_texture_paths() {

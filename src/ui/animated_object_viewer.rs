@@ -181,6 +181,9 @@ fn place(skeleton: &Skeleton, sockets: &[Socket], at: &str) -> Option<(Option<us
         return Some((Some(b), [0.0; 3]));
     }
     let (_, parent, offset) = sockets.iter().rev().find(|(s, _, _)| s.eq_ignore_ascii_case(at))?;
+    if parent.is_empty() {
+        return Some((None, *offset));
+    }
     Some((Some(bone(parent)?), *offset))
 }
 
@@ -743,6 +746,8 @@ mod tests {
         assert_eq!(place(&skeleton, &sockets, "r_weapon"), Some((Some(socket), [0.0, 0.0, -10.0])));
         assert_eq!(place(&skeleton, &sockets, "<root>"), Some((None, [0.0; 3])));
         assert_eq!(place(&skeleton, &sockets, "L_Weapon"), None);
+        let loose = vec![("aux_ground".to_string(), String::new(), [0.0, 20.0, 0.0])];
+        assert_eq!(place(&skeleton, &loose, "aux_ground"), Some((None, [0.0, 20.0, 0.0])));
     }
 
     #[test]
