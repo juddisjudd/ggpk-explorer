@@ -3,6 +3,7 @@ pub mod fxgraph;
 pub mod model;
 pub mod object_dsl;
 pub mod curves;
+pub mod effects;
 pub mod level;
 pub mod mat_table;
 pub mod arm;

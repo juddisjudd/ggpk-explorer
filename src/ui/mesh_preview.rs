@@ -10,6 +10,8 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
+mod gpu;
+
 const MAX_TRIS: usize = 300_000;
 const MAX_WIRE_TRIS: usize = 60_000;
 
@@ -358,8 +360,29 @@ pub struct MeshData {
     pub shapes: Vec<(String, usize, usize)>,
     /// The `.mat` each shape is drawn with, as a key into `Materials`, where the file names one.
     pub materials: Vec<Option<String>>,
+    /// One per position for a mesh bound to bones: up to four bone indices and their weights out of 255; empty otherwise.
+    pub skin: Vec<([u16; 4], [u8; 4])>,
     pub min: [f32; 3],
     pub max: [f32; 3],
+    /// Unique to this geometry, so a copy kept on the graphics card can be found again.
+    serial: u64,
+}
+
+/// A skinned mesh's vertices once its bones have moved.
+pub struct Posed {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub tangents: Vec<[f32; 4]>,
+}
+
+/// What moves a mesh in the preview: its vertices in a pose, the bones as joints and links, and a number that changes with the pose.
+pub struct Motion<'a> {
+    pub posed: Option<&'a Posed>,
+    pub joints: &'a [[f32; 3]],
+    pub links: &'a [(usize, usize)],
+    pub version: u64,
+    pub effects: Option<crate::ui::effects::Shown<'a>>,
+    pub bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 impl MeshData {
@@ -380,14 +403,135 @@ impl MeshData {
         self.uvs.resize(self.positions.len(), [0.0, 0.0]);
         self.normals.resize(self.positions.len(), [0.0; 3]);
         self.tangents.resize(self.positions.len(), [0.0; 4]);
+        if !self.skin.is_empty() {
+            self.skin.resize(self.positions.len(), ([0; 4], [255, 0, 0, 0]));
+        }
         self.materials.resize(self.shapes.len(), None);
+        self.serial = next_serial();
         self
+    }
+
+    pub fn is_skinned(&self) -> bool {
+        !self.skin.is_empty()
+    }
+
+    /// The highest bone a vertex names, for a check against the skeleton it is drawn with.
+    pub fn highest_bone(&self) -> Option<u16> {
+        self.skin.iter().flat_map(|(bones, weights)| bones.iter().zip(weights).filter(|(_, w)| **w > 0).map(|(b, _)| *b)).max()
+    }
+
+    /// Moves the mesh onto bones from `first` on, where it is bound to bones, and wholly onto `socket` where it is not.
+    pub fn ride(&mut self, first: usize, socket: usize) {
+        if self.is_skinned() {
+            self.skin.iter_mut().for_each(|(bones, _)| *bones = bones.map(|b| b + first as u16));
+        } else {
+            self.skin = vec![([socket as u16, 0, 0, 0], [255, 0, 0, 0]); self.positions.len()];
+        }
+    }
+
+    /// Adds another mesh's vertices, triangles and shapes after these; a mesh with no bones of its own rides on bone 0.
+    pub fn append(&mut self, other: MeshData) {
+        let (base, first) = (self.positions.len() as u32, self.triangle_count());
+        if self.is_skinned() || other.is_skinned() {
+            self.skin.resize(self.positions.len(), ([0; 4], [255, 0, 0, 0]));
+            match other.is_skinned() {
+                true => self.skin.extend(other.skin),
+                false => self.skin.extend(std::iter::repeat_n(([0; 4], [255, 0, 0, 0]), other.positions.len())),
+            }
+        }
+        self.positions.extend(other.positions);
+        self.uvs.extend(other.uvs);
+        self.normals.extend(other.normals);
+        self.tangents.extend(other.tangents);
+        self.indices.extend(other.indices.into_iter().map(|i| i + base));
+        self.shapes.extend(other.shapes.into_iter().map(|(name, start, count)| (name, start + first, count)));
+        self.materials.extend(other.materials);
+        let whole = std::mem::replace(self, empty());
+        *self = whole.finish();
+    }
+
+    /// Drops the triangles of every shape named in `names`, ignoring case; returns how many shapes went.
+    pub fn hide_shapes(&mut self, names: &[String]) -> usize {
+        let hidden: Vec<usize> = self.shapes.iter().enumerate().filter(|(_, (name, _, _))| names.iter().any(|n| n.eq_ignore_ascii_case(name))).map(|(i, _)| i).collect();
+        if hidden.is_empty() {
+            return 0;
+        }
+        let mut indices = Vec::with_capacity(self.indices.len());
+        let mut shapes = Vec::with_capacity(self.shapes.len() - hidden.len());
+        let mut materials = Vec::with_capacity(shapes.capacity());
+        for (i, (name, start, count)) in self.shapes.iter().enumerate() {
+            if hidden.contains(&i) {
+                continue;
+            }
+            shapes.push((name.clone(), indices.len() / 3, *count));
+            indices.extend_from_slice(&self.indices[start * 3..(start + count) * 3]);
+            materials.push(self.materials.get(i).cloned().flatten());
+        }
+        (self.indices, self.shapes, self.materials) = (indices, shapes, materials);
+        self.serial = next_serial();
+        hidden.len()
+    }
+
+    /// The vertices carried by `skinning`, one matrix per bone; an unskinned mesh comes back as it is.
+    pub fn posed(&self, skinning: &[crate::parsers::model::pose::Mat4]) -> Posed {
+        use crate::parsers::model::pose::{apply, turn};
+        if !self.is_skinned() || skinning.is_empty() {
+            return Posed { positions: self.positions.clone(), normals: self.normals.clone(), tangents: self.tangents.clone() };
+        }
+        let blend = |i: usize| -> [[f32; 4]; 4] {
+            let (bones, weights) = self.skin[i];
+            let total = weights.iter().map(|w| *w as f32).sum::<f32>();
+            if total <= 0.0 {
+                return skinning[0];
+            }
+            let mut m = [[0.0; 4]; 4];
+            for (bone, weight) in bones.iter().zip(weights).filter(|(_, w)| *w > 0) {
+                let share = weight as f32 / total;
+                let bone = skinning.get(*bone as usize).unwrap_or(&skinning[0]);
+                for (row, from) in m.iter_mut().zip(bone) {
+                    for (cell, value) in row.iter_mut().zip(from) {
+                        *cell += value * share;
+                    }
+                }
+            }
+            m
+        };
+        let move_one = |i: usize| {
+            let m = blend(i);
+            let normal = if self.normals[i] == [0.0; 3] { [0.0; 3] } else { norm(turn(&m, self.normals[i])) };
+            let t = self.tangents[i];
+            let tangent = if t[3] == 0.0 {
+                [0.0; 4]
+            } else {
+                let [x, y, z] = norm(turn(&m, [t[0], t[1], t[2]]));
+                [x, y, z, t[3]]
+            };
+            (apply(&m, self.positions[i]), normal, tangent)
+        };
+        // This runs every frame an animation plays; waking the whole thread pool for a small mesh costs more than it saves.
+        let moved: Vec<([f32; 3], [f32; 3], [f32; 4])> = if self.positions.len() > 60_000 {
+            (0..self.positions.len()).into_par_iter().map(move_one).collect()
+        } else {
+            (0..self.positions.len()).map(move_one).collect()
+        };
+        let mut posed = Posed { positions: Vec::with_capacity(moved.len()), normals: Vec::with_capacity(moved.len()), tangents: Vec::with_capacity(moved.len()) };
+        for (p, n, t) in moved {
+            posed.positions.push(p);
+            posed.normals.push(n);
+            posed.tangents.push(t);
+        }
+        posed
     }
 
     /// Gives each run of shapes its material, in the order a `.sm` lists them.
     pub fn set_materials<'a>(&mut self, runs: impl Iterator<Item = (Option<&'a str>, usize)>) {
         self.materials = runs.flat_map(|(material, shapes)| std::iter::repeat_n(material.and_then(material_key), shapes)).collect();
         self.materials.resize(self.shapes.len(), None);
+    }
+
+    /// Bones alone: a joint per bone and a line from each to its parent.
+    pub fn bones(joints: Vec<[f32; 3]>, lines: Vec<(usize, usize)>) -> Self {
+        MeshData { positions: joints, lines, ..empty() }.finish()
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -402,8 +546,13 @@ fn indices_of(buf: &IndexBuffer) -> Vec<u32> {
     }
 }
 
+fn next_serial() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn empty() -> MeshData {
-    MeshData { positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), tangents: Vec::new(), indices: Vec::new(), lines: Vec::new(), shapes: Vec::new(), materials: Vec::new(), min: [0.0; 3], max: [0.0; 3] }
+    MeshData { positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), tangents: Vec::new(), indices: Vec::new(), lines: Vec::new(), shapes: Vec::new(), materials: Vec::new(), skin: Vec::new(), min: [0.0; 3], max: [0.0; 3], serial: 0 }
 }
 
 /// The key a material's texture is cached under, for a path that names a `.mat`.
@@ -432,6 +581,10 @@ fn push_vertices(out: &mut MeshData, vertices: &[crate::parsers::model::dolm::Ve
     out.uvs.extend(vertices.iter().map(|v| v.tex_coord0.unwrap_or([0.0, 0.0])));
     out.normals.extend(vertices.iter().map(|v| direction([v.normal[0] as u8, v.normal[1] as u8, v.normal[2] as u8])));
     out.tangents.extend(vertices.iter().map(|v| tangent(v.tangent.map(|byte| byte as u8))));
+    if vertices.iter().any(|v| v.skin_bones.is_some()) {
+        out.skin.resize(out.positions.len() - vertices.len(), ([0; 4], [255, 0, 0, 0]));
+        out.skin.extend(vertices.iter().map(|v| (v.skin_bones.unwrap_or([0; 4]).map(u16::from), v.skin_weights.unwrap_or([255, 0, 0, 0]))));
+    }
 }
 
 /// Adds the most detailed LOD and returns its shapes as `(first triangle, triangle count)`.
@@ -586,6 +739,9 @@ pub struct MeshPreviewState {
     /// The key light's yaw and pitch, around the model like the camera's.
     light: [f32; 2],
     pub shape: Option<usize>,
+    pub bones: bool,
+    /// Draw with the graphics card when it can, rather than in software.
+    pub gpu: bool,
     /// The last picture drawn and the hash of everything it was drawn from.
     picture: Option<(u64, egui::TextureHandle)>,
     shadow: Option<(u64, Arc<ShadowMap>)>,
@@ -593,7 +749,7 @@ pub struct MeshPreviewState {
 
 impl Default for MeshPreviewState {
     fn default() -> Self {
-        Self { yaw: 0.6, pitch: 0.45, zoom: 1.0, pan: Vec2::ZERO, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, picture: None, shadow: None }
+        Self { yaw: 0.6, pitch: 0.45, zoom: 1.0, pan: Vec2::ZERO, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, picture: None, shadow: None }
     }
 }
 
@@ -602,6 +758,17 @@ fn shape_color(i: usize, dark: bool) -> Color32 {
     h ^= h >> 13;
     h = h.wrapping_mul(16777619);
     egui::ecolor::Hsva::new((h % 360) as f32 / 360.0, if dark { 0.35 } else { 0.45 }, if dark { 0.85 } else { 0.75 }, 1.0).into()
+}
+
+/// What a shape's texel is multiplied by, and how dark the plain light leaves its far side.
+fn surface_tint(textured: bool, lit: bool, plain: Color32) -> ([f32; 3], f32) {
+    // A texture carries its own shading, so the plain light darkens it less than it does a plain colour.
+    let channels = [plain.r(), plain.g(), plain.b()];
+    match (textured, lit) {
+        (true, _) => ([1.0; 3], 0.45),
+        (false, false) => (channels.map(|channel| channel as f32 / 255.0), 0.25),
+        (false, true) => (channels.map(|channel| LINEAR[channel as usize] / LINEAR[255]), 0.25),
+    }
 }
 
 struct Camera {
@@ -660,9 +827,57 @@ pub struct MeshPreview;
 
 impl MeshPreview {
     /// Materials that are not in `materials` yet are pushed to `wanted`.
+    /// Whether the picture is drawn by the graphics card, the only way effects are drawn.
+    pub fn draws_on_card(ctx: &egui::Context, state: &MeshPreviewState) -> bool {
+        state.gpu && gpu::problem(ctx).is_none()
+    }
+
+    /// The effects as triangles facing the camera, each run with its look and the textures its layers sample.
+    fn effect_scene(shown: &crate::ui::effects::Shown, cam: &Camera, materials: &Materials, wanted: &mut Vec<String>) -> gpu::EffectScene {
+        let pieces = crate::ui::effects::sim::triangles(shown.frame, shown.meshes, cam.right, cam.up, cam.fwd, cam.eye);
+        let draws = pieces
+            .runs
+            .iter()
+            .map(|run| {
+                let batch = &shown.frame.batches[run.batch];
+                let look = &shown.looks[batch.look];
+                let textures = look
+                    .layers
+                    .iter()
+                    .map(|layer| {
+                        let path = layer.texture.as_ref()?;
+                        match materials.get(path) {
+                            Some(known) => known.clone(),
+                            None => {
+                                if !wanted.contains(path) {
+                                    wanted.push(path.clone());
+                                }
+                                None
+                            }
+                        }
+                    })
+                    .collect();
+                gpu::EffectDraw { first: run.first, count: run.count, model: run.model, blend: batch.blend, look: look.clone(), cells: batch.cells, textures }
+            })
+            .collect();
+        gpu::EffectScene { vertices: pieces.vertices, instances: pieces.instances, models: shown.meshes.clone(), draws, time: shown.frame.time }
+    }
+
     pub fn show(ui: &mut egui::Ui, id: u64, mesh: &MeshData, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+        Self::show_posed(ui, id, mesh, None, state, materials, wanted);
+    }
+
+    /// The mesh as `motion` moves it, with its bones drawn over it when asked; the camera still frames the bind pose.
+    pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
         let dark = ui.visuals().dark_mode;
         let is_skeleton = mesh.indices.is_empty();
+        let (positions, normals, tangents) = match motion.and_then(|m| m.posed) {
+            Some(posed) => (&posed.positions[..], &posed.normals[..], &posed.tangents[..]),
+            None => (&mesh.positions[..], &mesh.normals[..], &mesh.tangents[..]),
+        };
+        let joints = motion.map_or(&mesh.positions[..], |m| m.joints);
+        let links = motion.map_or(&mesh.lines[..], |m| m.links);
+        let pose_version = motion.map_or(0, |m| m.version);
         ui.horizontal_wrapped(|ui| {
             if is_skeleton {
                 crate::ui::components::badge(ui, &format!("{} bones", mesh.positions.len()));
@@ -682,11 +897,24 @@ impl MeshPreview {
             if !is_skeleton {
                 ui.toggle_value(&mut state.lit, "Lit").on_hover_text("Light the model with its normal and gloss maps and cast a shadow; shift-drag moves the light");
             }
+            if !is_skeleton && !links.is_empty() {
+                ui.toggle_value(&mut state.bones, "Bones").on_hover_text("Draw the skeleton over the model");
+            }
+            if !is_skeleton {
+                match gpu::problem(ui.ctx()) {
+                    None => {
+                        ui.toggle_value(&mut state.gpu, "GPU").on_hover_text("Draw with the graphics card: smooth edges, a finer shadow and a lit floor. Turn off to draw in software");
+                    }
+                    Some(problem) => {
+                        ui.label(egui::RichText::new("Software").weak()).on_hover_text(format!("The graphics card cannot draw this view: {}.", problem));
+                    }
+                }
+            }
             ui.toggle_value(&mut state.z_up, "-Z up").on_hover_text("The game's own up axis; turn off for a model made Y-up");
             if ui.button("Reset view").clicked() {
-                let keep = (state.wireframe, state.cull, state.z_up, state.textured, state.lit, state.shape);
+                let keep = (state.wireframe, state.cull, state.z_up, state.textured, state.lit, state.shape, state.bones, state.gpu);
                 *state = MeshPreviewState::default();
-                (state.wireframe, state.cull, state.z_up, state.textured, state.lit, state.shape) = keep;
+                (state.wireframe, state.cull, state.z_up, state.textured, state.lit, state.shape, state.bones, state.gpu) = keep;
             }
             if mesh.shapes.len() > 1 {
                 egui::ComboBox::from_id_salt(("mesh_shape", id))
@@ -732,17 +960,29 @@ impl MeshPreview {
         painter.rect_filled(rect, 4.0, if dark { Color32::from_rgb(22, 22, 28) } else { Color32::from_rgb(240, 240, 246) });
 
         // Orbit around the bounding-box centre; radius scales with the model.
-        let centre = [(mesh.min[0] + mesh.max[0]) * 0.5, (mesh.min[1] + mesh.max[1]) * 0.5, (mesh.min[2] + mesh.max[2]) * 0.5];
-        let radius = (0..3).map(|k| mesh.max[k] - mesh.min[k]).fold(0.0_f32, f32::max).max(1.0) * 0.5;
-        let dist = radius * 2.6 * state.zoom;
+        let (low, high) = motion.and_then(|m| m.bounds).unwrap_or((mesh.min, mesh.max));
+        let centre = [(low[0] + high[0]) * 0.5, (low[1] + high[1]) * 0.5, (low[2] + high[2]) * 0.5];
+        let radius = (0..3).map(|k| high[k] - low[k]).fold(0.0_f32, f32::max).max(1.0) * 0.5;
+        // A moving model reaches out of the box its bind pose fills, so the camera stands further back from it.
+        let dist = radius * if motion.is_some() { 3.3 } else { 2.6 } * state.zoom;
         let cam = Camera::orbit(state, centre, dist, rect);
         let (fwd, right, up) = (cam.fwd, cam.right, cam.up);
 
-        let projected: Vec<Option<(Pos2, f32)>> = mesh.positions.iter().map(|p| cam.project(*p)).collect();
-
         let grid_c = if dark { Color32::from_rgb(45, 45, 54) } else { Color32::from_rgb(210, 210, 220) };
-        let floor = if state.z_up { mesh.max[2] } else { mesh.min[1] };
+        let floor = if state.z_up { high[2] } else { low[1] };
         let step = (radius * 2.0 / 8.0).max(1.0);
+        let bone_c = if dark { Color32::from_rgb(229, 192, 123) } else { Color32::from_rgb(170, 110, 0) };
+        let draw_bones = |painter: &egui::Painter, width: f32| {
+            let placed: Vec<Option<Pos2>> = joints.iter().map(|p| cam.project(*p).map(|(p, _)| p)).collect();
+            for (a, b) in links {
+                if let (Some(Some(p)), Some(Some(q))) = (placed.get(*a), placed.get(*b)) {
+                    painter.line_segment([*p, *q], Stroke::new(width, bone_c));
+                }
+            }
+            for p in placed.iter().flatten() {
+                painter.circle_filled(*p, width + 1.0, bone_c);
+            }
+        };
 
         if is_skeleton {
             // Bones are drawn as lines, not into a picture, so their ground is a patch of lines too.
@@ -759,15 +999,7 @@ impl MeshPreview {
                     }
                 }
             }
-            let bone_c = if dark { Color32::from_rgb(229, 192, 123) } else { Color32::from_rgb(170, 110, 0) };
-            for (a, b) in &mesh.lines {
-                if let (Some(Some((p, _))), Some(Some((q, _)))) = (projected.get(*a), projected.get(*b)) {
-                    painter.line_segment([*p, *q], Stroke::new(2.0_f32, bone_c));
-                }
-            }
-            for p in projected.iter().flatten() {
-                painter.circle_filled(p.0, 3.0, bone_c);
-            }
+            draw_bones(&painter, 2.0);
             Self::gizmo(&painter, rect, &cam);
             return;
         }
@@ -796,6 +1028,62 @@ impl MeshPreview {
             })
             .collect();
         let hidden = |tri: usize| shape_materials.get(shape_of(tri)).copied().flatten().is_some_and(|m| m.hidden);
+        if state.gpu {
+            let key = look(state.light[0], state.light[1], state.z_up).map(|axis| -axis);
+            let fill = norm([0, 1, 2].map(|i| -fwd[i] + right[i] * 0.6 + up[i] * 0.15));
+            let reach = (0..3).map(|k| (high[k] - low[k]).powi(2)).sum::<f32>().sqrt().max(1.0) * 0.55;
+            let shown = match state.shape.filter(|s| *s < mesh.shapes.len()) {
+                Some(s) => s..s + 1,
+                None => 0..mesh.shapes.len(),
+            };
+            let mut draws: Vec<gpu::Draw> = shown
+                .map(|i| {
+                    let (_, start, count) = &mesh.shapes[i];
+                    let material = mesh.materials.get(i).cloned().flatten().filter(|_| state.textured).and_then(|m| materials.get(&m).cloned().flatten());
+                    let (tint, darkest) = surface_tint(material.as_ref().is_some_and(|m| m.colour.is_some()), lit, shape_color(i, dark));
+                    gpu::Draw { first: start * 3, count: count * 3, hidden: material.as_ref().is_some_and(|m| m.hidden), material, tint, darkest }
+                })
+                .collect();
+            if mesh.shapes.is_empty() {
+                let (tint, darkest) = surface_tint(false, lit, shape_color(0, dark));
+                draws.push(gpu::Draw { first: 0, count: mesh.indices.len(), material: None, tint, darkest, hidden: false });
+            }
+            let world_up = if state.z_up { [0.0, 0.0, -1.0] } else { [0.0, 1.0, 0.0] };
+            let view = gpu::View {
+                mesh,
+                positions,
+                normals,
+                tangents,
+                pose: pose_version,
+                draws,
+                cam: &cam,
+                rect,
+                lit,
+                cull: state.cull,
+                wireframe: state.wireframe,
+                dark,
+                key,
+                fill,
+                up: world_up,
+                flat_light: light,
+                centre,
+                radius,
+                reach,
+                z_up: state.z_up,
+                floor,
+                step,
+                line: grid_c,
+                effects: motion.and_then(|m| m.effects.as_ref()).map(|shown| Self::effect_scene(shown, &cam, materials, wanted)),
+            };
+            if gpu::draw(&painter, view) {
+                if state.bones {
+                    draw_bones(&painter, 1.5);
+                }
+                Self::gizmo(&painter, rect, &cam);
+                return;
+            }
+        }
+        let projected: Vec<Option<(Pos2, f32)>> = positions.iter().map(|p| cam.project(*p)).collect();
         // Below 1.5 pixels a point, edges are drawn at twice the size and averaged down by the sampler.
         let scale = ui.ctx().pixels_per_point() * if ui.ctx().pixels_per_point() < 1.5 { 2.0 } else { 1.0 };
         let (width, height) = ((rect.width() * scale).round().clamp(1.0, 4096.0) as usize, (rect.height() * scale).round().clamp(1.0, 4096.0) as usize);
@@ -807,14 +1095,14 @@ impl MeshPreview {
             if let ([Some(Some(a)), Some(Some(b)), Some(Some(c))], false) = (corners.map(|i| projected.get(i)), hidden(tri)) {
                 let area = (b.0.x - a.0.x) * (c.0.y - a.0.y) - (b.0.y - a.0.y) * (c.0.x - a.0.x);
                 if !(state.cull && area > 0.0) {
-                    let world = corners.map(|i| mesh.positions[i]);
+                    let world = corners.map(|i| positions[i]);
                     let [pa, pb, pc] = world;
                     let (ab, ac) = ([pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]], [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]]);
                     let n = norm(cross(ab, ac));
                     // Winding does not say which side is out, so the face is taken to look at the camera, as every drawn one does.
                     let face = if dot(n, [cam.eye[0] - pa[0], cam.eye[1] - pa[1], cam.eye[2] - pa[2]]) < 0.0 { n.map(|axis| -axis) } else { n };
                     let normal = corners.map(|i| {
-                        let own = mesh.normals[i];
+                        let own = normals[i];
                         match dot(own, face) {
                             agreement if agreement > 0.2 => own,
                             agreement if agreement < -0.2 => own.map(|axis| -axis),
@@ -832,14 +1120,8 @@ impl MeshPreview {
                     let across = [0, 1, 2].map(|i| (ab[i] * dv[1] - ac[i] * dv[0]) / spread);
                     let down = [0, 1, 2].map(|i| (ac[i] * du[0] - ab[i] * du[1]) / spread);
                     let laid = if spread.abs() > 1e-12 { [across[0], across[1], across[2], dot(cross(face, across), down).signum()] } else { [0.0; 4] };
-                    let tangent = corners.map(|i| if mesh.tangents[i][3] != 0.0 { mesh.tangents[i] } else { laid });
-                    // A texture carries its own shading, so the plain light darkens it less than it does a plain colour.
-                    let plain = shape_color(shape, dark);
-                    let (tint, darkest) = match (colour, lit) {
-                        (Some(_), _) => ([1.0; 3], 0.45),
-                        (None, false) => ([plain.r(), plain.g(), plain.b()].map(|channel| channel as f32 / 255.0), 0.25),
-                        (None, true) => ([plain.r(), plain.g(), plain.b()].map(|channel| LINEAR[channel as usize] / LINEAR[255]), 0.25),
-                    };
+                    let tangent = corners.map(|i| if tangents[i][3] != 0.0 { tangents[i] } else { laid });
+                    let (tint, darkest) = surface_tint(colour.is_some(), lit, shape_color(shape, dark));
                     tris.push(ScreenTriangle {
                         points: [to_raster(a.0), to_raster(b.0), to_raster(c.0)],
                         inv_depth: [1.0 / a.1, 1.0 / b.1, 1.0 / c.1],
@@ -860,13 +1142,13 @@ impl MeshPreview {
 
         let lights = lit.then(|| {
             let key = look(state.light[0], state.light[1], state.z_up).map(|axis| -axis);
-            let reach = (0..3).map(|k| (mesh.max[k] - mesh.min[k]).powi(2)).sum::<f32>().sqrt().max(1.0) * 0.55;
+            let reach = (0..3).map(|k| (high[k] - low[k]).powi(2)).sum::<f32>().sqrt().max(1.0) * 0.55;
             // The shadow depends on the light and the shapes drawn, not on the camera, so orbiting reuses it.
             let mut hasher = std::hash::DefaultHasher::new();
-            std::hash::Hash::hash(&(state.light.map(f32::to_bits), state.z_up, state.shape, stride, shape_materials.iter().map(|m| m.is_some_and(|m| m.hidden)).collect::<Vec<_>>()), &mut hasher);
+            std::hash::Hash::hash(&(pose_version, state.light.map(f32::to_bits), state.z_up, state.shape, stride, shape_materials.iter().map(|m| m.is_some_and(|m| m.hidden)).collect::<Vec<_>>()), &mut hasher);
             let cast = std::hash::Hasher::finish(&hasher);
             if state.shadow.as_ref().is_none_or(|(drawn, _)| *drawn != cast) {
-                let casting = (tri_start..tri_end).step_by(stride).filter(|tri| !hidden(*tri)).map(|tri| [0, 1, 2].map(|corner| mesh.positions[mesh.indices[tri * 3 + corner] as usize]));
+                let casting = (tri_start..tri_end).step_by(stride).filter(|tri| !hidden(*tri)).map(|tri| [0, 1, 2].map(|corner| positions[mesh.indices[tri * 3 + corner] as usize]));
                 state.shadow = Some((cast, Arc::new(ShadowMap::new(casting, key, centre, reach))));
             }
             let fill = norm([0, 1, 2].map(|i| -fwd[i] + right[i] * 0.6 + up[i] * 0.15));
@@ -890,7 +1172,7 @@ impl MeshPreview {
         // The picture changes only when the view, the size, the light or the textures on hand do, so it is drawn once and kept.
         let mut hasher = std::hash::DefaultHasher::new();
         let view = [state.yaw, state.pitch, state.zoom, state.pan.x, state.pan.y, rect.width(), rect.height(), scale, state.light[0], state.light[1]];
-        std::hash::Hash::hash(&(view.map(f32::to_bits), state.cull, state.z_up, state.shape, lit, dark, tris.len()), &mut hasher);
+        std::hash::Hash::hash(&(view.map(f32::to_bits), pose_version, state.cull, state.z_up, state.shape, lit, dark, tris.len()), &mut hasher);
         std::hash::Hash::hash(&shape_materials.iter().map(|m| m.map_or(0, |m| m as *const Material as usize)).collect::<Vec<_>>(), &mut hasher);
         let key = std::hash::Hasher::finish(&hasher);
         if state.picture.as_ref().is_none_or(|(drawn, _)| *drawn != key) {
@@ -921,6 +1203,9 @@ impl MeshPreview {
             } else {
                 painter.text(rect.left_top() + Vec2::new(8.0, 28.0), egui::Align2::LEFT_TOP, format!("wireframe off: more than {} triangles", MAX_WIRE_TRIS), egui::FontId::proportional(11.0), Color32::from_rgb(245, 158, 11));
             }
+        }
+        if state.bones {
+            draw_bones(&painter, 1.5);
         }
         if stride > 1 {
             painter.text(rect.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, format!("showing every {}th triangle", stride), egui::FontId::proportional(11.0), Color32::from_rgb(245, 158, 11));

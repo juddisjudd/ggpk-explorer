@@ -68,6 +68,13 @@ pub struct ContentView {
     mesh_cache: HashMap<u64, Option<std::sync::Arc<crate::ui::mesh_preview::MeshData>>>,
     mesh_view_state: HashMap<u64, crate::ui::mesh_preview::MeshPreviewState>,
     skinned_mesh_cache: HashMap<u64, Result<std::sync::Arc<crate::ui::skinned_mesh_viewer::SkinnedMesh>, String>>,
+    /// Objects assembled from their skeleton and meshes, by path hash, newest last.
+    animated_objects: Vec<(u64, AnimatedSlot)>,
+    /// What monsters carry, read from the tables once for an index and game.
+    carried: std::sync::Arc<std::sync::Mutex<Option<CarriedItems>>>,
+    animation_state: HashMap<u64, crate::ui::animated_object_viewer::AnimationState>,
+    /// Objects with a model that the user switched to the inspector.
+    object_inspector: std::collections::HashSet<u64>,
     /// Models the user switched from the 3D preview to the structure summary.
     model_summary_view: std::collections::HashSet<u64>,
     pub dat_viewer: DatViewer,
@@ -184,10 +191,14 @@ impl Default for ContentView {
             room_viewer_state: HashMap::new(),
             structured_json: HashMap::new(),
             thumbs: Background::new(96),
-            mesh_textures: Background::new(24),
+            mesh_textures: Background::new(48),
             mesh_cache: HashMap::new(),
             mesh_view_state: HashMap::new(),
             skinned_mesh_cache: HashMap::new(),
+            animated_objects: Vec::new(),
+            carried: Default::default(),
+            animation_state: HashMap::new(),
+            object_inspector: std::collections::HashSet::new(),
             model_summary_view: std::collections::HashSet::new(),
             dat_viewer: DatViewer::default(),
             audio_device: None,
@@ -638,9 +649,23 @@ impl ContentView {
                                      }
                                      match (&mesh, summary_view) {
                                          (Some(mesh), false) => {
-                                             let state = self.mesh_view_state.entry(hash).or_default();
                                              let mut wanted = Vec::new();
-                                             crate::ui::mesh_preview::MeshPreview::show(ui, hash, mesh, state, &self.mesh_textures.cache, &mut wanted);
+                                             if let crate::parsers::model::ModelFile::Ast(ast) = &*model {
+                                                 if !self.animated_objects.iter().any(|(h, _)| *h == hash) {
+                                                     let object = crate::ui::animated_object_viewer::AnimatedObject::from_skeleton(&file_info.path, ast);
+                                                     self.keep_animated_object(hash, AnimatedSlot::Ready(Some(std::sync::Arc::new(object))));
+                                                 }
+                                                 if let (_, Some(object)) = self.animated_object(ui.ctx(), hash) {
+                                                     let anim = self.animation_state.entry(hash).or_default();
+                                                     let state = self.mesh_view_state.entry(hash).or_default();
+                                                     if let Some(p) = crate::ui::animated_object_viewer::AnimatedObjectViewer::show(ui, hash, &object, anim, state, &self.mesh_textures.cache, &mut wanted) {
+                                                         self.open_path(index, &p);
+                                                     }
+                                                 }
+                                             } else {
+                                                 let state = self.mesh_view_state.entry(hash).or_default();
+                                                 crate::ui::mesh_preview::MeshPreview::show(ui, hash, mesh, state, &self.mesh_textures.cache, &mut wanted);
+                                             }
                                              self.ensure_mesh_textures(reader.clone(), index, wanted);
                                          }
                                          _ => crate::ui::model_viewer::ModelViewer::show(ui, &file_info.path, &model, &summary),
@@ -958,14 +983,45 @@ impl ContentView {
                                       } else if crate::parsers::object_dsl::is_object_path(&file_info.path) {
                                            match self.decoded_text(hash) {
                                                 Some(text) => {
+                                                    let lower = file_info.path.to_ascii_lowercase();
+                                                    if lower.ends_with(".ao") || lower.ends_with(".aoc") {
+                                                        self.ensure_animated_object(hash, &file_info.path, reader.clone(), index, is_poe2);
+                                                    }
+                                                    let (looking, model) = self.animated_object(ui.ctx(), hash);
                                                     let mut raw = self.raw_text_view.contains(&hash);
+                                                    let mut inspect = model.is_none() || self.object_inspector.contains(&hash);
                                                     ui.horizontal(|ui| {
-                                                        if ui.toggle_value(&mut raw, "Raw").on_hover_text("Show the file text instead of the inspector").changed() {
-                                                            if raw { self.raw_text_view.insert(hash); } else { self.raw_text_view.remove(&hash); }
+                                                        if model.is_some() {
+                                                            if ui.selectable_label(!raw && !inspect, "Model").on_hover_text("The object's skeleton, meshes and animations").clicked() {
+                                                                (raw, inspect) = (false, false);
+                                                            }
+                                                            if ui.selectable_label(!raw && inspect, "Inspector").on_hover_text("The object's components").clicked() {
+                                                                (raw, inspect) = (false, true);
+                                                            }
+                                                            if ui.selectable_label(raw, "Raw").on_hover_text("The file text").clicked() {
+                                                                raw = true;
+                                                            }
+                                                        } else {
+                                                            ui.toggle_value(&mut raw, "Raw").on_hover_text("Show the file text instead of the inspector");
+                                                        }
+                                                        if looking {
+                                                            ui.spinner();
+                                                            ui.label(egui::RichText::new("Looking for a model").weak());
                                                         }
                                                     });
+                                                    if raw { self.raw_text_view.insert(hash); } else { self.raw_text_view.remove(&hash); }
+                                                    if model.is_some() {
+                                                        if inspect { self.object_inspector.insert(hash); } else { self.object_inspector.remove(&hash); }
+                                                    }
                                                     let opened = if raw {
                                                         self.show_linked_text(ui, hash, &text)
+                                                    } else if let (Some(model), false) = (&model, inspect) {
+                                                        let anim = self.animation_state.entry(hash).or_default();
+                                                        let state = self.mesh_view_state.entry(hash).or_default();
+                                                        let mut wanted = Vec::new();
+                                                        let opened = crate::ui::animated_object_viewer::AnimatedObjectViewer::show(ui, hash, model, anim, state, &self.mesh_textures.cache, &mut wanted);
+                                                        self.ensure_mesh_textures(reader.clone(), index, wanted);
+                                                        opened
                                                     } else {
                                                         let doc = self.object_cache.entry(hash).or_insert_with(|| std::sync::Arc::new(crate::parsers::object_dsl::parse(&text))).clone();
                                                         let index_arc = index.clone();
@@ -2236,6 +2292,62 @@ impl ContentView {
         });
     }
 
+    /// Starts assembling the object at `path` from its skeleton and meshes off the UI thread, once.
+    fn ensure_animated_object(&mut self, hash: u64, path: &str, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>, is_poe2: bool) {
+        if self.animated_objects.iter().any(|(h, _)| *h == hash) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (index, steam, path) = (index.clone(), self.steam_loader.clone(), path.to_string());
+        let (schema, carried) = (self.dat_viewer.schema.clone(), self.carried.clone());
+        std::thread::spawn(move || {
+            let fetch = |p: &str| -> Option<Vec<u8>> {
+                let fi = find_file_info_by_path(&index, p)?;
+                extract_bundle_file_sync(fi, &index, reader.as_deref(), steam.as_ref())
+            };
+            let items = schema.as_ref().and_then(|schema| {
+                let key = (std::sync::Arc::as_ptr(&index) as usize, is_poe2);
+                let mut known = carried.lock().ok()?;
+                if known.as_ref().is_none_or(|(k, _)| *k != key) {
+                    *known = Some((key, std::sync::Arc::new(crate::ui::animated_object_viewer::carried_items(&fetch, schema, is_poe2))));
+                }
+                known.as_ref().map(|(_, items)| items.clone())
+            });
+            let mine = items.as_ref().and_then(|items| items.get(&path.to_ascii_lowercase()));
+            let mut loader = |p: &str| fetch(p);
+            let _ = tx.send(crate::ui::animated_object_viewer::AnimatedObject::load_carrying(&path, mine, &mut loader).map(std::sync::Arc::new));
+        });
+        self.keep_animated_object(hash, AnimatedSlot::Loading(rx));
+    }
+
+    fn keep_animated_object(&mut self, hash: u64, slot: AnimatedSlot) {
+        self.animated_objects.push((hash, slot));
+        // A model holds its whole mesh in memory, so only the last few opened are kept.
+        while self.animated_objects.len() > 6 {
+            let (old, _) = self.animated_objects.remove(0);
+            self.animation_state.remove(&old);
+        }
+    }
+
+    /// Whether the object is still being assembled, and the model once it is; `None` for an object that names no model.
+    fn animated_object(&mut self, ctx: &egui::Context, hash: u64) -> (bool, Option<std::sync::Arc<crate::ui::animated_object_viewer::AnimatedObject>>) {
+        let Some((_, slot)) = self.animated_objects.iter_mut().find(|(h, _)| *h == hash) else { return (false, None) };
+        if let AnimatedSlot::Loading(rx) = slot {
+            match rx.try_recv() {
+                Ok(object) => *slot = AnimatedSlot::Ready(object),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => *slot = AnimatedSlot::Ready(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    return (true, None);
+                }
+            }
+        }
+        match slot {
+            AnimatedSlot::Ready(object) => (false, object.clone()),
+            AnimatedSlot::Loading(_) => (true, None),
+        }
+    }
+
     /// Opens a game file named inside another file (a link click in any viewer).
     /// `.dds` names get the same fallbacks the texture loader uses.
     pub(crate) fn open_path(&mut self, index: &crate::bundles::index::Index, path: &str) {
@@ -2728,7 +2840,14 @@ fn json_body(text: &str) -> Option<(String, serde_json::Value)> {
     Some((header.join(" · "), value))
 }
 
+/// What monsters carry, with the index (by address) and game it was read for.
+type CarriedItems = ((usize, bool), std::sync::Arc<HashMap<String, crate::ui::animated_object_viewer::Carried>>);
 type Batch<D> = Vec<(String, Option<D>)>;
+
+enum AnimatedSlot {
+    Loading(std::sync::mpsc::Receiver<Option<std::sync::Arc<crate::ui::animated_object_viewer::AnimatedObject>>>),
+    Ready(Option<std::sync::Arc<crate::ui::animated_object_viewer::AnimatedObject>>),
+}
 
 /// What a worker thread decodes one batch at a time, kept by path (`None` = it could not be decoded), the oldest dropped past `limit`.
 struct Background<D, T> {
@@ -2806,6 +2925,11 @@ fn fetch_mesh_textures(
     materials
         .into_iter()
         .map(|material| {
+            // Effects ask for their textures by name, with no material around them.
+            if material.to_ascii_lowercase().ends_with(".dds") {
+                let colour = decode(&material).map(|image| MeshTexture::new(&image));
+                return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, hidden: false }));
+            }
             let doc = find_file_info_by_path(index, &material)
                 .and_then(|info| extract_bundle_file_sync(info, index, reader, steam_loader))
                 .and_then(|bytes| json_body(&crate::parsers::utils::decode_text_lossy(&bytes)));

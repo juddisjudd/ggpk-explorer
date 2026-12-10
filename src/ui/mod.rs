@@ -37,6 +37,8 @@ pub mod material_viewer;
 pub mod timeline_viewer;
 pub mod mesh_preview;
 pub mod skinned_mesh_viewer;
+pub mod animated_object_viewer;
+pub mod effects;
 
 fn load_icon() -> eframe::egui::IconData {
     let (icon_rgba, icon_width, icon_height) = {

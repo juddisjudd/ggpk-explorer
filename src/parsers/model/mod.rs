@@ -6,6 +6,7 @@ pub mod ast;
 pub mod cursor;
 pub mod dolm;
 pub mod fmt;
+pub mod pose;
 pub mod smd;
 pub mod tgm;
 

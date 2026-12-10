@@ -1,0 +1,521 @@
+//! What an effect material looks like, read from the graph modules it is built from.
+
+use crate::parsers::effects::curve::{ColourCurve, Curve};
+use crate::ui::object_viewer::Loader;
+use serde_json::Value;
+use std::collections::HashMap;
+
+pub const MAX_LAYERS: usize = 4;
+pub const RAMP: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blend {
+    Alpha,
+    Additive,
+    /// Half way: the colour adds while the alpha still darkens what is behind.
+    Premultiplied,
+}
+
+/// A layer target past the graphs' own (albedo 0, alpha 1, glow 2): a colour texture, its colour into albedo and its alpha into alpha.
+pub const BOTH: u8 = 3;
+
+/// One mask or texture the material samples, and what it does with the value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    /// A `.dds` path; `None` for a mask made from the texture coordinates.
+    pub texture: Option<String>,
+    pub srgb: bool,
+    /// For a coordinate mask: 1 along U, 2 along V, 3 out from the middle.
+    pub shape: u8,
+    /// The texture's channel: 0 colour, 1 red, 2 green, 3 blue, 4 alpha, 5 colour times alpha.
+    pub channel: u8,
+    pub target: u8,
+    /// Add, subtract, multiply, override, max, min, erosion, threshold.
+    pub op: u8,
+    pub scalar: f32,
+    pub tiling: [f32; 2],
+    pub scroll: [f32; 2],
+    /// How far each particle's coordinates are shifted at random, either way.
+    pub jitter: [f32; 2],
+    pub rotation: [f32; 2],
+    pub frames: [f32; 2],
+    pub remap: [f32; 8],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Look {
+    pub layers: Vec<Layer>,
+    pub blend: Blend,
+    /// Colour read from the alpha built so far, through this ramp, as most effect materials colour a grey mask.
+    pub ramp: Option<[[f32; 3]; RAMP]>,
+    pub ramp_from_alpha: bool,
+    pub alpha_life: Option<Curve>,
+    /// How much the alpha curve eats into the mask rather than fading it evenly.
+    pub erosion: f32,
+    pub alpha_scale: f32,
+    pub brightness_life: Option<Curve>,
+    pub colour_life: Option<ColourCurve>,
+    pub size_life: Vec<Curve>,
+    pub size_range: [f32; 2],
+    pub size_xyz: Option<[Curve; 3]>,
+    pub roll: [f32; 2],
+    pub lift: [f32; 3],
+    /// The edge of a trail fades, from its width mask.
+    pub soft_edge: bool,
+    /// A flipbook that plays once over each particle's life, its cells across and down.
+    pub flipbook: Option<[f32; 2]>,
+    /// What the colour is multiplied by.
+    pub tint: [f32; 3],
+    /// Alpha is also taken from how bright the colour is.
+    pub luminance_alpha: bool,
+    /// A trail's texture runs with distance travelled rather than along its length.
+    pub standing: bool,
+    /// Graph modules this view does not reproduce, by name.
+    pub skipped: Vec<String>,
+    /// The material only bends the picture behind it, which this view cannot do, so it is not drawn.
+    pub bends: bool,
+    /// The particles are joined in order into one ribbon, rather than drawn one by one.
+    pub chains: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            layers: Vec::new(),
+            blend: Blend::Alpha,
+            ramp: None,
+            ramp_from_alpha: false,
+            alpha_life: None,
+            erosion: 0.0,
+            alpha_scale: 1.0,
+            brightness_life: None,
+            colour_life: None,
+            size_life: Vec::new(),
+            size_range: [1.0, 1.0],
+            size_xyz: None,
+            roll: [0.0, 0.0],
+            lift: [0.0; 3],
+            soft_edge: false,
+            flipbook: None,
+            tint: [1.0; 3],
+            luminance_alpha: false,
+            standing: false,
+            skipped: Vec::new(),
+            bends: false,
+            chains: false,
+        }
+    }
+}
+
+/// One graph module in a material, its parameters laid over the module's own.
+pub struct Instance {
+    pub name: String,
+    params: HashMap<String, Value>,
+}
+
+fn as_f32(v: &Value) -> Option<f32> {
+    v.as_f64().map(|n| n as f32).or_else(|| v.as_bool().map(|b| b as u8 as f32))
+}
+
+impl Instance {
+    fn value(&self, name: &str) -> Option<&Value> {
+        self.params.get(name).and_then(|p| p.get("value"))
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.params.contains_key(name)
+    }
+
+    pub fn uint(&self, name: &str) -> u32 {
+        self.value(name).and_then(as_f32).map_or(0, |n| n.max(0.0) as u32)
+    }
+
+    pub fn float(&self, name: &str) -> f32 {
+        self.value(name).and_then(|v| as_f32(v).or_else(|| v.get(0).and_then(as_f32))).unwrap_or(0.0)
+    }
+
+    /// A value given as `[least, most]`, or one number for both.
+    pub fn range(&self, name: &str) -> [f32; 2] {
+        match self.value(name) {
+            Some(Value::Array(a)) => [a.first().and_then(as_f32).unwrap_or(0.0), a.get(1).and_then(as_f32).unwrap_or(0.0)],
+            Some(v) => [as_f32(v).unwrap_or(0.0); 2],
+            None => [0.0; 2],
+        }
+    }
+
+    pub fn floats<const N: usize>(&self, name: &str) -> [f32; N] {
+        let list = self.value(name).and_then(Value::as_array);
+        std::array::from_fn(|i| list.and_then(|a| a.get(i)).and_then(as_f32).unwrap_or(0.0))
+    }
+
+    /// Pairs of `[least, most]` for x and then y, as a four-number parameter keeps them; each pair's middle.
+    pub fn pairs_mid(&self, name: &str) -> [f32; 2] {
+        let v = self.floats::<4>(name);
+        [(v[0] + v[1]) * 0.5, (v[2] + v[3]) * 0.5]
+    }
+
+    pub fn curve(&self, name: &str) -> Option<Curve> {
+        Curve::from_json(self.params.get(name)?)
+    }
+
+    pub fn colour(&self, name: &str) -> Option<ColourCurve> {
+        ColourCurve::from_json(self.params.get(name)?)
+    }
+
+    pub fn texture(&self, name: &str) -> Option<String> {
+        let path = self.params.get(name)?.get("path")?.as_str()?;
+        (!path.is_empty()).then(|| path.to_string())
+    }
+}
+
+/// Each graph module's own parameter values, read once per load.
+#[derive(Default)]
+pub struct Graphs {
+    defaults: HashMap<String, HashMap<String, Value>>,
+}
+
+pub fn read_json(path: &str, loader: &mut Loader<'_>) -> Option<Value> {
+    let text = crate::parsers::utils::decode_text_lossy(&loader(path)?);
+    let (_, body) = crate::parsers::utils::split_json_body(&text)?;
+    serde_json::from_str(body).ok()
+}
+
+impl Graphs {
+    fn defaults(&mut self, graph: &str, loader: &mut Loader<'_>) -> &HashMap<String, Value> {
+        self.defaults.entry(graph.to_ascii_lowercase()).or_insert_with(|| {
+            let doc = read_json(graph, loader);
+            let nodes = doc.as_ref().and_then(|d| d.get("nodes")).and_then(Value::as_array);
+            nodes.into_iter().flatten().filter_map(|n| Some((n.get("custom_parameter")?.as_str()?.to_string(), n.pointer("/parameters/0")?.clone()))).collect()
+        })
+    }
+
+    /// A material's graph modules in order, each with its parameters resolved.
+    pub fn instances(&mut self, material: &Value, loader: &mut Loader<'_>) -> Vec<Instance> {
+        let list = material.get("graphinstances").and_then(Value::as_array);
+        list.into_iter()
+            .flatten()
+            .filter_map(|g| {
+                let parent = g.get("parent")?.as_str()?;
+                let mut params = self.defaults(parent, loader).clone();
+                for custom in g.get("custom_parameters").and_then(Value::as_array).into_iter().flatten() {
+                    let (Some(name), Some(own)) = (custom.get("name").and_then(Value::as_str), custom.pointer("/parameters/0")) else { continue };
+                    // A parameter written as `{}` was left at zero, except a curve, which the file then does not carry.
+                    let curve_default = params.get(name).is_some_and(|d| d.get("points").is_some() || d.get("A").is_some());
+                    if own.as_object().is_some_and(|o| o.is_empty()) && curve_default {
+                        continue;
+                    }
+                    params.insert(name.to_string(), own.clone());
+                }
+                let name = parent.rsplit('/').next().unwrap_or(parent).trim_end_matches(".fxgraph").to_ascii_lowercase();
+                Some(Instance { name, params })
+            })
+            .collect()
+    }
+}
+
+fn sampled(curve: Option<Curve>) -> [f32; 8] {
+    std::array::from_fn(|i| curve.as_ref().map_or(i as f32 / 7.0, |c| c.at(i as f32 / 7.0)))
+}
+
+fn luminance(c: [f32; 3]) -> f32 {
+    c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11
+}
+
+/// Graph modules that change nothing this view draws.
+const QUIET: &[&str] = &[
+    "disablezwrites",
+    "disablelighting",
+    "softalphaparticle",
+    "cameradepthbias",
+    "zbias",
+    "renderorder_01",
+    "renderorder_02",
+    "groupseed",
+    "indirectlightmult",
+    "tweak_gloss",
+    "tweak_speccolour",
+    "disablealphatesting",
+    "addvertexcolouralpha",
+    "lifetimedata_to_vertexcolor",
+    "data_timedata_to_vtxc",
+    "contactprojectivedecal",
+    "heightterrainproject",
+    "mask_contactstatic",
+    "utility_muddleflowtex",
+    "fxlit_init",
+    "hdr",
+    "nolighting",
+    "renderorder_03",
+    "sss_fromalbedo",
+    "environmentcolor_overridesss",
+    "addgrittyness_albedo",
+    "postfx_trailphase_blur",
+    "trail_uvselect",
+    "shimmer",
+    "6ptlighting",
+    "darkentex",
+    "darkentex_byalpha",
+    "darkentex_prelight",
+    "muddletex_byalpha",
+    "alpha_traildistance_mask",
+    "alpha_trailgradient_mask",
+    "scalexyz_velocity",
+    "custom_chaintotrail",
+    "chaintotrail",
+    "custom_mainuv_actorscale",
+];
+
+fn bending_texture(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    ["distort", "shimmer", "refract"].iter().any(|w| path.contains(w))
+}
+
+impl Look {
+    /// The look of a material from its graph modules, in the order the material lists them.
+    pub fn from_instances(instances: &[Instance]) -> Self {
+        let mut look = Look::default();
+        let mut layers = Vec::new();
+        let mut warps = false;
+        for g in instances {
+            match g.name.as_str() {
+                "forceadditive" => look.blend = Blend::Additive,
+                "forceaddablend" => look.blend = Blend::Premultiplied,
+                "forcealpha" | "forcedownscaledalphablend" | "forcenozwritealphablend" => look.blend = Blend::Alpha,
+                "basiccolour" | "dielectricspecgloss" => {
+                    let texture = g.texture("base_color_texture").or_else(|| g.texture("AlbedoTransparency_TEX"));
+                    if let Some(texture) = texture {
+                        layers.push(Layer { texture: Some(texture), srgb: true, shape: 0, channel: 0, target: BOTH, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) });
+                    }
+                }
+                "mask_texturestatic" | "mask_texturestatic_atlas" | "mask_dispersedtexturestatic" => {
+                    let Some(texture) = g.texture("Texture") else { continue };
+                    let multiplier = if g.has("UV Tiling Multiplier") { g.range("UV Tiling Multiplier") } else { [1.0, 1.0] };
+                    let tiling = g.pairs_mid("UV Tiling");
+                    let offset = g.floats::<4>("UV Offset");
+                    let frames = if g.has("Number of Frames") { g.floats::<2>("Number of Frames").map(|f| f.max(1.0)) } else { [1.0; 2] };
+                    layers.push(Layer {
+                        texture: Some(texture),
+                        srgb: false,
+                        shape: 0,
+                        channel: g.uint("Texture Channel") as u8,
+                        target: g.uint("Channel to Affect") as u8,
+                        op: g.uint("Operation on Channel") as u8,
+                        scalar: g.float("Operations Scalar"),
+                        tiling: [tiling[0] * (multiplier[0] + multiplier[1]) * 0.5, tiling[1] * (multiplier[0] + multiplier[1]) * 0.5],
+                        scroll: g.pairs_mid("UV Scrolling"),
+                        jitter: [(offset[1] - offset[0]).abs() * 0.5, (offset[3] - offset[2]).abs() * 0.5],
+                        rotation: g.range("UV Rotation"),
+                        frames,
+                        remap: sampled(g.curve("Texture Remap")),
+                    });
+                }
+                "mask_uvs_static" | "mask_animated_particle" => {
+                    let scale = g.floats::<2>("Scale Adjustment");
+                    layers.push(Layer {
+                        texture: None,
+                        srgb: false,
+                        shape: 1 + g.uint("Mask Type").min(2) as u8,
+                        channel: 1,
+                        target: g.uint("Channel to Affect") as u8,
+                        op: g.uint("Operation on Channel") as u8,
+                        scalar: g.float("Operations Scalar"),
+                        tiling: [if scale[0] == 0.0 { 1.0 } else { scale[0] }, if scale[1] == 0.0 { 1.0 } else { scale[1] }],
+                        scroll: [0.0; 2],
+                        jitter: [0.0; 2],
+                        rotation: [0.0; 2],
+                        frames: [1.0; 2],
+                        remap: sampled(g.curve("Mask Shape")),
+                    });
+                }
+                "trail_sampler" | "alpha_texture_mask" => {
+                    let Some(texture) = g.texture("00. Mask Texture ( GRAYSCALE )") else { continue };
+                    look.standing = matches!(g.uint("- UV Selection"), 3 | 4);
+                    let turn = g.float("- Rotate UV") * std::f32::consts::PI;
+                    layers.push(Layer {
+                        texture: Some(texture),
+                        srgb: false,
+                        shape: 0,
+                        channel: 1,
+                        target: if g.name == "trail_sampler" { BOTH } else { 1 },
+                        op: if g.name == "trail_sampler" { 3 } else { 2 },
+                        scalar: 0.0,
+                        tiling: if g.has("02. Texture Tile") { g.floats::<2>("02. Texture Tile") } else { [1.0; 2] },
+                        scroll: g.floats::<2>("03. Texture Scrolling"),
+                        jitter: [0.0; 2],
+                        rotation: [turn, turn],
+                        frames: [1.0; 2],
+                        remap: sampled(None),
+                    });
+                }
+                "6ptinputs_flipbook" => {
+                    let Some(texture) = g.texture("6pt MDC1 + Albedo").or_else(|| g.texture("6pt MDC1 + Emissive")) else { continue };
+                    let frames = g.floats::<2>("FlipbookSize(X,Y)").map(|f| if f < 1.0 { 6.0 } else { f });
+                    look.flipbook = Some(frames);
+                    let albedo = g.floats::<3>("Albedo Color");
+                    if albedo != [0.0; 3] {
+                        look.tint = std::array::from_fn(|i| look.tint[i] * albedo[i]);
+                    }
+                    layers.push(Layer { texture: Some(texture), srgb: false, shape: 0, channel: 0, target: BOTH, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames, remap: sampled(None) });
+                }
+                "col_rgb_mult" | "rgbmult_albedo_hdr" | "rgbmult_albedo_hdr_prelight" => {
+                    let (colour, intensity) = if g.name == "col_rgb_mult" { ("Col_RGB_Mult", "Multiplier") } else { ("00. Albedo Multiplier ( R G B )", "01. Final Intensity") };
+                    let c = g.floats::<3>(colour);
+                    let c = if c == [0.0; 3] { [1.0; 3] } else { c };
+                    let k = if g.float(intensity) == 0.0 { 1.0 } else { g.float(intensity) };
+                    look.tint = std::array::from_fn(|i| look.tint[i] * c[i] * k);
+                }
+                "vibrance_albedo" | "vibrance_albedo_prelightfinal" => {
+                    let hue = g.floats::<3>("- Hue");
+                    let hue = if hue == [0.0; 3] { [1.0; 3] } else { hue };
+                    let boost = g.floats::<3>("- RGB Channel Boost");
+                    let boost = if boost == [0.0; 3] { [1.0; 3] } else { boost };
+                    let k = if g.float("- Intensity") == 0.0 { 1.0 } else { g.float("- Intensity") };
+                    look.tint = std::array::from_fn(|i| look.tint[i] * hue[i] * boost[i] * k);
+                }
+                "luminancealpha" => look.luminance_alpha = true,
+                "alpha_trailphase_mask" => {
+                    look.alpha_life = g.curve("00. Alpha Curve");
+                    look.erosion = g.float("01. Erosion Intensity");
+                }
+                "alpha_lifetime_mask_texturing" => {
+                    look.alpha_life = g.curve("Alpha Mask Curve");
+                    look.erosion = g.float("Erosion Intensity");
+                }
+                "vtx_trailphase_scale" => look.size_life.extend(g.curve("00. Scale Curve")),
+                "alpha_trailwidth_mask" => look.soft_edge = true,
+                "color_lifetime_albedomulti_texturing" | "color_lifetime_albedomulti_prelighting" => look.brightness_life = g.curve("Albedo Multiplier Curve"),
+                "color_lifetime_emissivemulti_texturing" => look.brightness_life = g.curve("Emissive Multiplier Curve"),
+                "colour" => look.colour_life = g.colour("Colour"),
+                "alpha_multiply" => look.alpha_scale *= g.float("- Intensity"),
+                "channeltochannel" => {
+                    if g.uint("From Channel") == 1 && matches!(g.uint("To Channel"), 0 | 2) {
+                        let adjust = g.curve("Adjustment Curve");
+                        look.ramp_from_alpha = true;
+                        look.ramp = Some(std::array::from_fn(|i| [adjust.as_ref().map_or(i as f32 / (RAMP - 1) as f32, |c| c.at(i as f32 / (RAMP - 1) as f32)); 3]));
+                    } else {
+                        look.skipped.push(g.name.clone());
+                    }
+                }
+                "channel_lookupcolor" => {
+                    let Some(colours) = g.colour("Color Look Up RGB") else { continue };
+                    let multiplier = if g.has("Final Color Multiplier") { g.float("Final Color Multiplier") } else { 1.0 };
+                    look.recolour(|x| {
+                        let c = colours.at(x);
+                        [c[0] * multiplier, c[1] * multiplier, c[2] * multiplier]
+                    });
+                }
+                "channel_vibrance" | "particle_channel_vibrance" => {
+                    let adjust = g.curve("Adjustment Curve");
+                    let tint = g.floats::<3>("Vibrance RGB Multiplier");
+                    let tint = if tint == [1.0; 3] || tint == [0.0; 3] { g.floats::<3>("Vibrance Color") } else { tint };
+                    look.recolour(|x| {
+                        let k = adjust.as_ref().map_or(x, |c| c.at(x));
+                        tint.map(|t| t * k)
+                    });
+                }
+                "scale" => look.size_life.extend(g.curve("Scale")),
+                "scale_overlife" => {
+                    look.size_range = if g.has("Scale") { g.range("Scale") } else { [1.0; 2] };
+                    if let Some(curve) = g.curve("Over-Life Multiplier") {
+                        look.size_life.push(curve);
+                    }
+                }
+                "scalexyz" => look.size_xyz = Some(["Scale X", "Scale Y", "Scale Z"].map(|n| g.curve(n).unwrap_or_else(|| Curve::constant(1.0)))),
+                "scale_xyz_overlife" => {
+                    let axis = |scale: &str, life: &str| {
+                        let r = if g.has(scale) { g.range(scale) } else { [1.0; 2] };
+                        let mut c = g.curve(life).unwrap_or_else(|| Curve::constant(1.0));
+                        c.keys.iter_mut().for_each(|k| k.value *= (r[0] + r[1]) * 0.5);
+                        c
+                    };
+                    look.size_xyz = Some([axis("X Scale", "Over-Life Multiplier ( X )"), axis("Y Scale", "Over-Life Multiplier ( Y )"), axis("Z Scale", "Over-Life Multiplier ( Z )")]);
+                }
+                "offsetlocal" | "translate_local" => {
+                    look.lift = ["Offset X", "Offset Y", "Offset Z"].map(|n| {
+                        let r = g.range(n);
+                        (r[0] + r[1]) * 0.5
+                    });
+                    if g.has("Rotate Z") {
+                        look.roll = g.range("Rotate Z");
+                    }
+                }
+                "rotate_local" => look.roll = g.range("Rotate Z"),
+                "chaintotrail" | "custom_chaintotrail" => look.chains = true,
+                name if name.contains("shimmer") || name.contains("distort") || name.contains("refract") => warps = true,
+                name if QUIET.contains(&name) => {}
+                name => look.skipped.push(name.to_string()),
+            }
+        }
+        look.bends = warps || layers.iter().any(|l: &Layer| l.texture.as_deref().is_some_and(bending_texture));
+        look.layers = layers.into_iter().take(MAX_LAYERS).collect();
+        look
+    }
+
+    /// Passes the colour built so far through `map`, which takes its brightness.
+    fn recolour(&mut self, map: impl Fn(f32) -> [f32; 3]) {
+        let base = self.ramp.unwrap_or_else(|| std::array::from_fn(|i| [i as f32 / (RAMP - 1) as f32; 3]));
+        self.ramp = Some(base.map(|c| map(luminance(c).clamp(0.0, 1.0))));
+    }
+
+    /// The look of a material file; `None` when it cannot be read.
+    pub fn read(path: &str, graphs: &mut Graphs, loader: &mut Loader<'_>) -> Option<Self> {
+        let doc = read_json(path, loader)?;
+        let mut look = Self::from_instances(&graphs.instances(&doc, loader));
+        if look.layers.is_empty() {
+            if let Some(texture) = crate::ui::material_viewer::colour_texture(&doc) {
+                look.bends |= bending_texture(&texture);
+                look.layers.push(Layer { texture: Some(texture), srgb: true, shape: 0, channel: 0, target: BOTH, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) });
+            }
+        }
+        Some(look)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn instance(name: &str, params: &str) -> Instance {
+        Instance { name: name.to_string(), params: serde_json::from_str(params).unwrap() }
+    }
+
+    #[test]
+    fn a_grey_mask_coloured_through_a_ramp() {
+        let look = Look::from_instances(&[
+            instance("forceaddablend", "{}"),
+            instance(
+                "mask_texturestatic",
+                r#"{"Texture": {"path": "Art/n.dds"}, "Channel to Affect": {"value": 1}, "Operation on Channel": {"value": 2}, "Texture Channel": {"value": 1},
+                   "UV Tiling": {"value": [1.0, 1.0, 1.4, 1.4]}, "UV Scrolling": {"value": [0.0, 0.0, -0.9, -0.5]}, "UV Offset": {"value": [-10.0, 10.0, -10.0, 10.0]}}"#,
+            ),
+            instance("channeltochannel", r#"{"From Channel": {"value": 1}}"#),
+            instance("channel_vibrance", r#"{"Vibrance Color": {"value": [1.0, 0.74, 0.5]}, "Vibrance RGB Multiplier": {"value": [10.0, 7.1, 5.0]}}"#),
+            instance("softalphaparticle", "{}"),
+            instance("warp_tunnel", "{}"),
+        ]);
+        assert_eq!(look.blend, Blend::Premultiplied);
+        let layer = &look.layers[0];
+        assert_eq!((layer.channel, layer.target, layer.op), (1, 1, 2));
+        assert_eq!(layer.tiling, [1.0, 1.4]);
+        assert_eq!(layer.scroll, [0.0, -0.7]);
+        assert_eq!(layer.jitter, [10.0, 10.0]);
+        assert!(look.ramp_from_alpha);
+        let ramp = look.ramp.unwrap();
+        assert!((ramp[RAMP - 1][0] - 10.0).abs() < 1e-3 && (ramp[RAMP - 1][2] - 5.0).abs() < 1e-3);
+        assert_eq!(ramp[0], [0.0; 3]);
+        assert_eq!(look.skipped, vec!["warp_tunnel".to_string()]);
+    }
+
+    #[test]
+    fn scale_modules_multiply_and_a_colour_texture_fills_both_channels() {
+        let look = Look::from_instances(&[
+            instance("basiccolour", r#"{"base_color_texture": {"path": "Art/fire_2X2.dds"}}"#),
+            instance("scale", r#"{"Scale": {"points": [{"time": 0.0, "type": "Linear", "value": 0.0}, {"time": 1.0, "type": "Linear", "value": 5.4}]}}"#),
+            instance("scale_overlife", r#"{"Scale": {"value": [2.0, 4.0]}, "Over-Life Multiplier": {"A": {"points": [{"time": 0.0, "type": "Linear", "value": 1.0}]}}}"#),
+        ]);
+        assert_eq!(look.layers[0].target, BOTH);
+        assert!(look.layers[0].srgb);
+        assert_eq!(look.size_life.len(), 2);
+        assert_eq!(look.size_range, [2.0, 4.0]);
+    }
+}

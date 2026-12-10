@@ -7,7 +7,13 @@ use super::steam::{SteamBundleLoader, LOOSE_FILE_SENTINEL};
 use crate::ggpk::reader::GgpkReader;
 
 pub fn find_file_info_by_path<'a>(index: &'a Index, path: &str) -> Option<&'a FileInfo> {
-    index.files.values().find(|f| f.path.eq_ignore_ascii_case(path))
+    let lower = path.to_ascii_lowercase();
+    let hashes = [super::index::murmur_hash64a(lower.as_bytes()), super::index::murmur_hash64a(path.as_bytes()), super::index::fnv1a64(lower.as_bytes()), super::index::fnv1a64(path.as_bytes())];
+    hashes
+        .iter()
+        .filter_map(|hash| index.files.get(hash))
+        .find(|f| f.path.eq_ignore_ascii_case(path))
+        .or_else(|| index.files.values().find(|f| f.path.eq_ignore_ascii_case(path)))
 }
 
 /// Synchronously extracts one file from the bundle system without going through the cache.
