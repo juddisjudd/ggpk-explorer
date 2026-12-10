@@ -20,12 +20,13 @@ A Path of Exile asset explorer for the standalone (GGPK) and Steam (Bundles2) in
 - **CDN Fallback**: Bundles not found locally are fetched automatically from the official CDN. You can also read a patch you do not have installed.
 - **Session Memory**: The last-used data source (GGPK path or Steam directory) is remembered and reopened on launch.
 - **Patch-aware caches**: The index and tree caches record which patch they were built for, and any run clears them once the game updates. A patch rewrites bundle contents under unchanged names, so a cache kept across one reads back wrong data rather than merely stale data.
+- **Both games**: PoE 1 and PoE 2 each keep their own install paths and caches. The **PoE 1 / PoE 2** switch in the title bar opens the other game's saved install.
 
-### File Tree & Search
-- Hierarchical tree view of the full bundle/GGPK structure.
-- **Command Palette**: Keyboard-driven search across all file paths.
-- Category filtering (Texture, Audio, Text, Data, Video, etc.).
-- Background-threaded search with "Load More" for large result sets.
+### Finding Files
+- **Tree**: The full bundle or GGPK structure. Its filter box takes words, `*.ext`, `folder/`, and `!word` to leave matches out.
+- **File kinds**: Every file belongs to one of nine kinds (data tables, game objects, materials and effects, textures, models, rooms and terrain, audio, video, text), each with its own colour. Click a kind on the Home page to show only those files in the tree.
+- **Command palette** (Ctrl+K): Jump to any file in the index. File names rank above folders, and files you opened this session come first. When nothing matches as typed, one wrong letter per word is forgiven.
+- **Search page** (Ctrl+Shift+F): Find text inside the game's files, as UTF-8 and UTF-16. Limit the search to folders or file types. Click a match to open its file at that line; a match in a table opens the table filtered to it.
 
 ### Viewers
 Every file reference inside any viewer is a link that opens that file: a `.dds` in a material, an `.ao` in an object definition, an `.et` in a dungeon graph.
@@ -38,10 +39,11 @@ Every file reference inside any viewer is a link that opens that file: a `.dds` 
 - **FMOD Banks**: `.bank` files (`FMOD/` folder) open with a full stream listing. Play any stream in-app, save individual streams as WAV, or export the whole bank at once.
 - **Video (BK2)**: Header metadata display (codec, resolution, FPS, duration, audio tracks). Playback via RAD Video Tools `binkplay.exe`, `ffplay`, or your system default.
 - **CSD (stat descriptions)**: Searchable table of every description line (stat ids, value condition, text with placeholders highlighted, value functions), language switch, `include` links, and a detail panel that renders the line for values you type in.
-- **Object definitions** (`.ao`, `.ot`, `.it`, `.act`, `.epk`): Components as collapsible sections with key/value grids, the `extends` chain resolved as links, and an **Inherited** toggle that merges every ancestor's components into the view.
+- **Object definitions** (`.ao`, `.ot`, `.it`, `.act`, `.epk`): Components as collapsible sections with key/value grids, the `extends` chain resolved as links, and an **Inherited** toggle that merges every ancestor's components into the view. An `.ao` with a model opens on its model; the components are on its **Inspector** tab.
+- **Animated objects** (`.ao`): A monster or object opens on its model: its skeleton, skins and fixed meshes, the objects it hangs on itself, and the weapons, back item and helmet its monster variety gives it. Pick a clip, then play it at any speed or scrub through it. Its particles and trails play on its bones and on what it holds, including particles drawn as models; a list says which effect files were drawn and why any were left out. A bare `.ast` plays on its bones.
 - **Materials** (`.mat`): The textures a material samples as thumbnails, its fxgraph instances with their parameters (curves plotted, colours as swatches), and the full document.
 - **Timelines** (`.atl`): Each animation's events on a time strip and in a table, with the effect packs and sounds they trigger as links.
-- **Particles & trails** (`.pet`, `.trl`): Every keyframe and sampled curve plotted per emitter or trail block.
+- **Particles & trails** (`.pet`, `.trl`): Every keyframe and sampled curve plotted per emitter or trail block. On an animated object they also play on the model.
 - **Dungeon graphs** (`.dgr`): The room grid drawn with its nodes and connections; click a node for its details and room sets.
 - **Rooms** (`.arm`): The slot grid with ground types, doodads, decals, zones and points of interest; click a doodad or decal to open its file, or a slot for its edge and ground files.
 - **Skinned meshes** (`.sm`): The `.smd` it wraps in the 3D preview, drawn with the material for each run of shapes (click a shape to isolate it), beside the bounding box and the bone groups.
@@ -49,9 +51,12 @@ Every file reference inside any viewer is a link that opens that file: a `.dds` 
 - **JSON**: Interactive, collapsible tree viewer (`.json`, `.hideout`, `.env`, JSON-bodied `.pet`) with file links, colour swatches and inline plots for `points` curves.
 - **Shaders**: Syntax-highlighted view for `.hlsl`, `.fx`, `.vshader`, `.pshader`.
 - **Text / Config**: Every other PoE text format (`.tst`, `.rs`, `.mtd`, `.tsi`, `.amd`, `.ui`, …) in a filterable view with file references as links and a Raw toggle for the plain editor; UTF-16 with or without a BOM.
-- **Models**: `.fmt` / `.tgm` meshes and `.smd` skinned meshes in a 3D preview (orbit, zoom, pan, wireframe, per-shape selection), drawn the right way up with each shape's colour texture where its material is known. The **Lit** view adds the material's normal, gloss and occlusion maps, a key light you move with shift-drag, and a shadow on the model and on a ground that runs to the horizon. `.ast` skeletons show as bone lines. There is also a structured summary with geometry stats and full JSON export.
+- **Models**: `.fmt` / `.tgm` meshes and `.smd` skinned meshes in a 3D preview (orbit, zoom, pan, wireframe, per-shape selection), drawn the right way up with each shape's colour texture where its material is known. The preview draws with OpenGL 3.3 when the computer has it and in software when it does not; the **GPU** toggle switches by hand. The **Lit** view adds the material's normal, gloss and occlusion maps, a key light you move with shift-drag, and a shadow on the model and on a ground that runs to the horizon. `.ast` skeletons show as bone lines. There is also a structured summary with geometry stats and full JSON export.
 - **DDS headers**: PoE 2 `.dds.header` streaming stubs render as thumbnails.
-- **Hex Viewer**: Adaptive layout for raw binary inspection of any file.
+- **Files with no viewer**: A short note says why the file cannot be shown. **Show bytes** opens it in the hex viewer.
+
+### Patch Day
+When you open an install on a patch the app has not checked yet, it checks every DAT table against the schema. It keeps a copy of the patch's tables, re-fits the tables the patch moved using the last patch it kept, and reads the game client's own table layouts to find where the client disagrees with the schema. The Home page and the status bar show the result. The **Patch** page lists what moved, what was re-fitted, what is still broken and where the client disagrees, each table with a link into the table viewer. At start the app also asks the game's own patch server which patch is live, and checks a new patch before your install is on it.
 
 ### Comparing Patches
 The **Diff** button records a snapshot of the current bundle index and compares any saved snapshot against the live one. It lists the files a patch added, removed, resized, and repacked. The app snapshots on its own when it notices a new patch, so you can still diff across an update you did not plan for.
@@ -78,18 +83,24 @@ The same binary runs without the GUI:
 | `ggpk-explorer export-tree -o pob-tree` | Write Path of Building's passive tree folders (`src/TreeData`). |
 | `ggpk-explorer export-atlas --poe1 --cdn --flat -o atlas` | Write PoE 1's atlas tree as GGG's atlastree-export does. |
 | `ggpk-explorer export-tables -o tables --format both` | Write every DAT table whole as JSON and CSV, each foreign key named by the key of the row it points at. |
+| `ggpk-explorer export-locales -o locales` | Write a translation pack for each game language: names, descriptions and flavour text from the translated tables, and the templates of stat lines and client strings. |
+| `ggpk-explorer patch-check --write` | Keep this patch's tables, re-fit the ones it moved, and save the new layouts. |
 | `ggpk-explorer refit --old 4.5.4.11 --write` | Rebuild the table layouts a patch broke, using the patch before it. |
 | `ggpk-explorer lint` | Check the schema's foreign keys and enum indices against the game files. |
 
 `lint --schema <file>` checks a candidate schema, which is the way to test a dat-schema change before proposing it. `refit` runs without an install too: `--cdn <patch>` reads the new patch from the CDN, and since the CDN only serves recent patches, `--save <dir>` keeps a patch's tables for `--old-dir <dir>` to refit the next one against. `--strict` fails unless every table re-fits with every column placed, and `GGPK_EXPLORER_OVERRIDES=<file>` keeps the result out of the app's own overrides. `export-data --ls <prefix>` lists indexed paths and `--cat <path>` prints one file (text decoded, binary byte for byte), which is the quickest way to check a format by hand. `export <path> --parsed json` writes every file that has a parser as JSON. In `export-tables`, a foreign key is `{"TableName", "Id"}` when the target table has a unique key and `{"TableName", "RowIndex"}` when it does not; the shape matches poe_data_tools' `dump-tables`. Pass `--help` to any subcommand for its full options.
 
 ### UI
+- **Home** page with the open patch's health, file search, the exports and the patch diff.
 - Collapsible sidebar, resizable panels.
-- Dark, VSCode-like theme.
-- Multilingual font fallback for CJK (Chinese, Japanese, Korean) and Thai characters.
-- Settings window: configure data source paths, schema updates, CDN patch version, cache management, and whether the ~2.8M `shadercache*/` entries are hidden (default: hidden).
+- Dark and light themes, or follow the system setting.
+- Font fallback for CJK (Chinese, Japanese, Korean) and Thai characters, on Windows.
+- **Settings** page: a card per game with its install paths, patch and cache, plus schema updates, network options, and whether the ~2.8M `shadercache*/` entries are hidden (default: hidden).
 
 ## Requirements
+
+### Graphics
+The 3D preview and the effects draw with OpenGL 3.3. Without it, models draw in software and effects do not show.
 
 ### Playback (optional)
 `.bk2` video playback requires an external player. The app checks in this order:
