@@ -1,7 +1,7 @@
 //! The preview drawn by the graphics card inside egui's OpenGL painter, with the software picture's camera, lights and materials.
 
 use super::{Camera, Material, MeshData, MeshTexture};
-use crate::ui::effects::look::{Blend, Look};
+use crate::ui::effects::look::{Blend, Look, MAX_LAYERS, MAX_TEXTURES};
 use crate::ui::effects::sim::{INSTANCE, VERTEX};
 use crate::ui::effects::ParticleMesh;
 use crate::ui::material_viewer::SurfaceMap;
@@ -548,7 +548,7 @@ void main() {
 }
 "#;
 
-// Each layer is a texture or a mask from the card's coordinates, remapped by a sampled curve and written into albedo, alpha or glow.
+// Each layer is a texture, a mask from the card's coordinates, a channel built so far or a number per particle, remapped by a sampled curve and written into albedo, alpha or glow.
 const EFFECT_FRAGMENT: &str = r#"
 in vec2 v_uv;
 in vec4 v_colour;
@@ -558,12 +558,12 @@ uniform sampler2D u_tex1;
 uniform sampler2D u_tex2;
 uniform sampler2D u_tex3;
 uniform int u_layers;
-uniform vec4 u_kind[4];
-uniform vec4 u_how[4];
-uniform vec4 u_uv[4];
-uniform vec4 u_turn[4];
-uniform vec2 u_cells[4];
-uniform float u_remap[32];
+uniform vec4 u_kind[8];
+uniform vec4 u_how[8];
+uniform vec4 u_uv[8];
+uniform vec4 u_turn[8];
+uniform vec2 u_cells[8];
+uniform float u_remap[64];
 uniform vec3 u_ramp[16];
 uniform int u_ramp_mode;
 uniform float u_erosion;
@@ -573,6 +573,7 @@ uniform int u_blend;
 uniform float u_time;
 uniform vec2 u_sprite_cells;
 uniform int u_luminance_alpha;
+uniform vec3 u_alpha_step;
 out vec4 o_colour;
 
 vec4 sample_layer(int i, vec2 uv, vec2 dx, vec2 dy) {
@@ -604,14 +605,23 @@ vec3 apply3(int op, vec3 x, vec3 v, float s) {
     return vec3(apply(op, x.r, v.r, s), apply(op, x.g, v.g, s), apply(op, x.b, v.b, s));
 }
 
+// The game's SmoothStep node: a power curve through the centre, steeper as steepness nears 1.
+float smooth_step(float x, float centre, float steepness) {
+    float c = clamp(centre, 1e-4, 1.0 - 1e-4);
+    float power = clamp(2.0 / max(1e-3, 1.0 - steepness) - 1.0, -1e5, 1e5);
+    float y = 1.0 - c - pow(clamp((1.0 - max(c, x)) / (1.0 - c), 0.0, 1.0), power) * (1.0 - c) + pow(clamp(min(c, x) / c, 0.0, 1.0), power) * c;
+    return isnan(y) ? c : clamp(y, 0.0, 1.0);
+}
+
 void main() {
     float seed = v_extra.y;
     float seed2 = fract(seed * 13.731 + 0.27);
+    float seed3 = fract(seed * 7.129 + 0.61);
     float dot_mask = clamp(1.0 - length(v_uv - 0.5) * 2.0, 0.0, 1.0);
     vec3 albedo = vec3(1.0);
     vec3 glow = vec3(0.0);
     float alpha = u_layers == 0 ? dot_mask * dot_mask : 1.0;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 8; i++) {
         if (i >= u_layers) break;
         vec4 kind = u_kind[i];
         vec4 how = u_how[i];
@@ -631,12 +641,18 @@ void main() {
                 dx /= cells;
                 dy /= cells;
             }
-            vec4 t = sample_layer(i, uv, dx, dy);
+            vec4 t = sample_layer(int(how.w + 0.5), uv, dx, dy);
             if (how.z > 0.5) t.rgb = pow(t.rgb, vec3(2.2));
             int channel = int(kind.z + 0.5);
             vec3 c = channel == 0 ? t.rgb : channel == 1 ? vec3(t.r) : channel == 2 ? vec3(t.g) : channel == 3 ? vec3(t.b) : channel == 4 ? vec3(t.a) : t.rgb * t.a;
             value = vec4(remap(i, c.r), remap(i, c.g), remap(i, c.b), t.a);
             if (channel != 0) value.a = value.r;
+        } else if (shape == 8) {
+            value = vec4(mix(u_remap[i * 8], u_remap[i * 8 + 1], seed3));
+        } else if (shape >= 5) {
+            // The particle's colour carries the albedo curve over its life, which the game applies before channels are copied.
+            vec3 source = shape == 5 ? albedo * v_colour.rgb : shape == 6 ? vec3(alpha) : glow;
+            value = vec4(remap(i, source.r), remap(i, source.g), remap(i, source.b), remap(i, source.r));
         } else {
             float x = shape == 1 ? v_uv.x : shape == 2 ? v_uv.y : shape == 3 ? clamp(length(v_uv - 0.5) * 2.0, 0.0, 1.0) : -1.0;
             value = x < 0.0 ? vec4(dot_mask) : vec4(remap(i, x));
@@ -666,6 +682,7 @@ void main() {
         int j = int(min(floor(p), 14.0));
         colour = mix(u_ramp[j], u_ramp[j + 1], p - float(j));
     }
+    if (u_alpha_step.x > 0.5) alpha = smooth_step(alpha, u_alpha_step.y, u_alpha_step.z);
     colour *= v_colour.rgb;
     alpha *= clamp(v_colour.a * u_alpha_scale, 0.0, 1.0);
     if (alpha < 0.002) discard;
@@ -707,8 +724,8 @@ void main() {
 }
 "#;
 
-const EFFECT_UNIFORMS: [&str; 22] = [
-    "u_clip", "u_model", "u_tex0", "u_tex1", "u_tex2", "u_tex3", "u_layers", "u_kind", "u_how", "u_uv", "u_turn", "u_cells", "u_remap", "u_ramp", "u_ramp_mode", "u_erosion", "u_alpha_scale", "u_soft_edge", "u_blend", "u_time", "u_sprite_cells", "u_luminance_alpha",
+const EFFECT_UNIFORMS: [&str; 23] = [
+    "u_clip", "u_model", "u_tex0", "u_tex1", "u_tex2", "u_tex3", "u_layers", "u_kind", "u_how", "u_uv", "u_turn", "u_cells", "u_remap", "u_ramp", "u_ramp_mode", "u_erosion", "u_alpha_scale", "u_soft_edge", "u_blend", "u_time", "u_sprite_cells", "u_luminance_alpha", "u_alpha_step",
 ];
 
 unsafe fn compile(gl: &glow::Context, header: &str, vertex: &str, fragment: &str, uniforms: &[&'static str]) -> Result<Program, String> {
@@ -972,7 +989,7 @@ impl Renderer {
     }
 
     /// Sends the effects' vertices, and any texture the card has not seen, returning each draw's textures by layer.
-    unsafe fn effect_inputs(&mut self, gl: &glow::Context, scene: &Scene) -> Result<Vec<[Option<glow::Texture>; 4]>, String> {
+    unsafe fn effect_inputs(&mut self, gl: &glow::Context, scene: &Scene) -> Result<Vec<[Option<glow::Texture>; MAX_LAYERS]>, String> {
         let Some(effects) = scene.effects.as_ref().filter(|e| !e.vertices.is_empty() || !e.instances.is_empty()) else { return Ok(Vec::new()) };
         if !effects.instances.is_empty() {
             self.effect_models(gl, effects)?;
@@ -995,7 +1012,7 @@ impl Renderer {
         }
         let mut out = Vec::with_capacity(effects.draws.len());
         for draw in &effects.draws {
-            let mut units = [None; 4];
+            let mut units = [None; MAX_LAYERS];
             for (unit, material) in units.iter_mut().zip(&draw.textures) {
                 let Some(material) = material.as_ref().filter(|m| m.colour.is_some()) else { continue };
                 if let Some((_, known)) = self.effect_textures.iter().find(|(m, _)| Arc::ptr_eq(m, material)) {
@@ -1055,7 +1072,7 @@ impl Renderer {
         Ok(())
     }
 
-    unsafe fn draw_effects(&self, gl: &glow::Context, program: &Program, scene: &Scene, effects: &EffectScene, cards: Option<glow::VertexArray>, textures: &[[Option<glow::Texture>; 4]]) {
+    unsafe fn draw_effects(&self, gl: &glow::Context, program: &Program, scene: &Scene, effects: &EffectScene, cards: Option<glow::VertexArray>, textures: &[[Option<glow::Texture>; MAX_LAYERS]]) {
         gl.use_program(Some(program.id));
         gl.uniform_matrix_4_f32_slice(program.at("u_clip"), false, &scene.clip);
         gl.uniform_1_f32(program.at("u_time"), effects.time);
@@ -1068,21 +1085,25 @@ impl Renderer {
         gl.enable(glow::BLEND);
         for (draw, units) in effects.draws.iter().zip(textures) {
             let look = &draw.look;
-            let (mut kind, mut how, mut uv, mut turn, mut cells, mut remap) = ([0.0_f32; 16], [0.0_f32; 16], [0.0_f32; 16], [0.0_f32; 16], [1.0_f32; 8], [0.0_f32; 32]);
-            for (i, layer) in look.layers.iter().enumerate().take(4) {
-                let loaded = units[i].is_some();
+            let (mut kind, mut how, mut uv, mut turn, mut cells, mut remap) = ([0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [1.0_f32; MAX_LAYERS * 2], [0.0_f32; MAX_LAYERS * 8]);
+            let mut unit = 0;
+            for (i, layer) in look.layers.iter().enumerate().take(MAX_LAYERS) {
+                let loaded = units[i].is_some() && unit < MAX_TEXTURES;
                 // A texture still on its way, or one that could not be read, is drawn as a soft dot.
                 let shape = if layer.texture.is_some() && !loaded { 4.0 } else { layer.shape as f32 };
                 kind[i * 4..i * 4 + 4].copy_from_slice(&[loaded as u8 as f32, shape, layer.channel as f32, layer.target as f32]);
-                how[i * 4..i * 4 + 4].copy_from_slice(&[layer.op as f32, layer.scalar, layer.srgb as u8 as f32, 0.0]);
+                how[i * 4..i * 4 + 4].copy_from_slice(&[layer.op as f32, layer.scalar, layer.srgb as u8 as f32, unit as f32]);
                 uv[i * 4..i * 4 + 4].copy_from_slice(&[layer.tiling[0], layer.tiling[1], layer.scroll[0], layer.scroll[1]]);
                 turn[i * 4..i * 4 + 4].copy_from_slice(&[layer.jitter[0], layer.jitter[1], layer.rotation[0], layer.rotation[1]]);
                 cells[i * 2..i * 2 + 2].copy_from_slice(&layer.frames);
                 remap[i * 8..i * 8 + 8].copy_from_slice(&layer.remap);
-                gl.active_texture(glow::TEXTURE3 + i as u32);
-                gl.bind_texture(glow::TEXTURE_2D, units[i]);
+                if loaded {
+                    gl.active_texture(glow::TEXTURE3 + unit as u32);
+                    gl.bind_texture(glow::TEXTURE_2D, units[i]);
+                    unit += 1;
+                }
             }
-            gl.uniform_1_i32(program.at("u_layers"), look.layers.len().min(4) as i32);
+            gl.uniform_1_i32(program.at("u_layers"), look.layers.len().min(MAX_LAYERS) as i32);
             gl.uniform_4_f32_slice(program.at("u_kind"), &kind);
             gl.uniform_4_f32_slice(program.at("u_how"), &how);
             gl.uniform_4_f32_slice(program.at("u_uv"), &uv);
@@ -1102,6 +1123,8 @@ impl Renderer {
             gl.uniform_1_f32(program.at("u_alpha_scale"), look.alpha_scale);
             gl.uniform_1_i32(program.at("u_soft_edge"), look.soft_edge as i32);
             gl.uniform_1_i32(program.at("u_luminance_alpha"), look.luminance_alpha as i32);
+            let step = look.alpha_step.map_or([0.0; 3], |[centre, steepness]| [1.0, centre, steepness]);
+            gl.uniform_3_f32(program.at("u_alpha_step"), step[0], step[1], step[2]);
             gl.uniform_2_f32(program.at("u_sprite_cells"), draw.cells[0], draw.cells[1]);
             let (mode, source, dest) = match draw.blend {
                 Blend::Alpha => (0, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA),

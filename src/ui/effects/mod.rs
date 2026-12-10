@@ -498,14 +498,16 @@ impl Effects {
                         }
                     }
                     let mut skipped: Vec<String> = parts.iter().filter_map(|p| if let Part::Skipped(why) = p { Some(why.clone()) } else { None }).collect();
-                    let bends = |at: &usize| library.looks[*at].bends;
-                    let warped = parts.iter().filter(|p| match p {
-                        Part::Emitter(e) => !e.looks.is_empty() && e.looks.iter().all(bends),
-                        Part::Trail(t) => t.look.as_ref().is_some_and(bends),
-                        Part::Skipped(_) => false,
-                    });
-                    if warped.count() > 0 {
-                        skipped.push("a heat haze that bends the picture behind it".to_string());
+                    for part in &parts {
+                        let looks = match part {
+                            Part::Emitter(e) => &e.looks[..],
+                            Part::Trail(t) => t.look.as_slice(),
+                            Part::Skipped(_) => &[],
+                        };
+                        let reasons: Vec<&str> = looks.iter().filter_map(|&at| library.looks[at].left_out).collect();
+                        if !looks.is_empty() && reasons.len() == looks.len() && !skipped.iter().any(|s| s == reasons[0]) {
+                            skipped.push(reasons[0].to_string());
+                        }
                     }
                     if !skipped.is_empty() {
                         note.problem = Some(format!("has parts this view leaves out: {}", skipped.join("; ")));

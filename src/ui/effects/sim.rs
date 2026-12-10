@@ -443,7 +443,7 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
             let size_luck = dice.roll();
             let look_roll = dice.roll();
             let mesh = e.mesh.map(|m| (m, if e.tumble { dice.turning() } else { STILL }));
-            for &look_at in e.looks.iter().filter(|&&at| !effects.looks[at].bends) {
+            for &look_at in e.looks.iter().filter(|&&at| effects.looks[at].left_out.is_none()) {
                 let look = &effects.looks[look_at];
                 let scale_xy = life_scale(look, f, size_luck);
                 let (life_colour, fade) = shade(look, f);
@@ -471,7 +471,7 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
         }
     }
     for t in &effects.trails {
-        let Some(look_at) = t.look.filter(|&at| !effects.looks[at].bends) else { continue };
+        let Some(look_at) = t.look.filter(|&at| effects.looks[at].left_out.is_none()) else { continue };
         keep = keep.max(t.duration as f64);
         for (start, end) in windows(&t.when, 0.5, false, clock, clip_name) {
             let (from, to) = ((now - t.duration as f64).max(start), now.min(end.unwrap_or(f64::MAX)));

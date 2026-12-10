@@ -5,7 +5,8 @@ use crate::ui::object_viewer::Loader;
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub const MAX_LAYERS: usize = 4;
+pub const MAX_LAYERS: usize = 8;
+pub const MAX_TEXTURES: usize = 4;
 pub const RAMP: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,10 @@ pub enum Blend {
 
 /// A layer target past the graphs' own (albedo 0, alpha 1, glow 2): a colour texture, its colour into albedo and its alpha into alpha.
 pub const BOTH: u8 = 3;
+/// The shape of a layer that reads albedo, alpha or glow as built so far, plus that channel.
+pub const FROM: u8 = 5;
+/// The shape of a layer that is one number per particle, picked between its first two remap values.
+pub const PICKED: u8 = 8;
 
 /// One mask or texture the material samples, and what it does with the value.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,7 +30,7 @@ pub struct Layer {
     /// A `.dds` path; `None` for a mask made from the texture coordinates.
     pub texture: Option<String>,
     pub srgb: bool,
-    /// For a coordinate mask: 1 along U, 2 along V, 3 out from the middle.
+    /// For a coordinate mask: 1 along U, 2 along V, 3 out from the middle; else `FROM` or `PICKED`.
     pub shape: u8,
     /// The texture's channel: 0 colour, 1 red, 2 green, 3 blue, 4 alpha, 5 colour times alpha.
     pub channel: u8,
@@ -40,6 +45,13 @@ pub struct Layer {
     pub rotation: [f32; 2],
     pub frames: [f32; 2],
     pub remap: [f32; 8],
+}
+
+impl Layer {
+    /// A layer that overrides albedo with what it reads, untiled and unremapped, to fill in.
+    fn plain() -> Self {
+        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,10 +82,12 @@ pub struct Look {
     pub luminance_alpha: bool,
     /// A trail's texture runs with distance travelled rather than along its length.
     pub standing: bool,
+    /// The alpha's last step, the game's smoothstep around a centre with a steepness.
+    pub alpha_step: Option<[f32; 2]>,
     /// Graph modules this view does not reproduce, by name.
     pub skipped: Vec<String>,
-    /// The material only bends the picture behind it, which this view cannot do, so it is not drawn.
-    pub bends: bool,
+    /// Why the material is not drawn: it makes something this view cannot.
+    pub left_out: Option<&'static str>,
     /// The particles are joined in order into one ribbon, rather than drawn one by one.
     pub chains: bool,
 }
@@ -100,8 +114,9 @@ impl Default for Look {
             tint: [1.0; 3],
             luminance_alpha: false,
             standing: false,
+            alpha_step: None,
             skipped: Vec::new(),
-            bends: false,
+            left_out: None,
             chains: false,
         }
     }
@@ -111,6 +126,8 @@ impl Default for Look {
 pub struct Instance {
     pub name: String,
     params: HashMap<String, Value>,
+    /// The blend the module's graph forces on the material.
+    blend: Option<String>,
 }
 
 fn as_f32(v: &Value) -> Option<f32> {
@@ -168,10 +185,16 @@ impl Instance {
     }
 }
 
+#[derive(Default)]
+struct Graph {
+    params: HashMap<String, Value>,
+    blend: Option<String>,
+}
+
 /// Each graph module's own parameter values, read once per load.
 #[derive(Default)]
 pub struct Graphs {
-    defaults: HashMap<String, HashMap<String, Value>>,
+    defaults: HashMap<String, Graph>,
 }
 
 pub fn read_json(path: &str, loader: &mut Loader<'_>) -> Option<Value> {
@@ -181,11 +204,13 @@ pub fn read_json(path: &str, loader: &mut Loader<'_>) -> Option<Value> {
 }
 
 impl Graphs {
-    fn defaults(&mut self, graph: &str, loader: &mut Loader<'_>) -> &HashMap<String, Value> {
+    fn defaults(&mut self, graph: &str, loader: &mut Loader<'_>) -> &Graph {
         self.defaults.entry(graph.to_ascii_lowercase()).or_insert_with(|| {
             let doc = read_json(graph, loader);
             let nodes = doc.as_ref().and_then(|d| d.get("nodes")).and_then(Value::as_array);
-            nodes.into_iter().flatten().filter_map(|n| Some((n.get("custom_parameter")?.as_str()?.to_string(), n.pointer("/parameters/0")?.clone()))).collect()
+            let params = nodes.into_iter().flatten().filter_map(|n| Some((n.get("custom_parameter")?.as_str()?.to_string(), n.pointer("/parameters/0")?.clone()))).collect();
+            let blend = doc.as_ref().and_then(|d| d.get("overriden_blend_mode")).and_then(Value::as_str).map(str::to_string);
+            Graph { params, blend }
         })
     }
 
@@ -196,7 +221,8 @@ impl Graphs {
             .flatten()
             .filter_map(|g| {
                 let parent = g.get("parent")?.as_str()?;
-                let mut params = self.defaults(parent, loader).clone();
+                let graph = self.defaults(parent, loader);
+                let (mut params, blend) = (graph.params.clone(), graph.blend.clone());
                 for custom in g.get("custom_parameters").and_then(Value::as_array).into_iter().flatten() {
                     let (Some(name), Some(own)) = (custom.get("name").and_then(Value::as_str), custom.pointer("/parameters/0")) else { continue };
                     // A parameter written as `{}` was left at zero, except a curve, which the file then does not carry.
@@ -207,7 +233,7 @@ impl Graphs {
                     params.insert(name.to_string(), own.clone());
                 }
                 let name = parent.rsplit('/').next().unwrap_or(parent).trim_end_matches(".fxgraph").to_ascii_lowercase();
-                Some(Instance { name, params })
+                Some(Instance { name, params, blend })
             })
             .collect()
     }
@@ -270,25 +296,62 @@ fn bending_texture(path: &str) -> bool {
     ["distort", "shimmer", "refract"].iter().any(|w| path.contains(w))
 }
 
+pub const BENDS: &str = "a haze or blur that bends the picture behind it";
+pub const SHADOW_ONLY: &str = "a shadow cast with nothing drawn";
+pub const LIQUID: &str = "liquid the game shapes from a field as it plays";
+
+/// A graph's albedo, alpha and glow by number; the rest are channels this view does not draw.
+fn drawn(channel: u32) -> Option<u8> {
+    (channel <= 2).then_some(channel as u8)
+}
+
 impl Look {
     /// The look of a material from its graph modules, in the order the material lists them.
     pub fn from_instances(instances: &[Instance]) -> Self {
         let mut look = Look::default();
         let mut layers = Vec::new();
-        let mut warps = false;
-        for g in instances {
+        let (mut warps, mut shadow_only, mut liquid) = (false, false, false);
+        for (at, g) in instances.iter().enumerate() {
+            // Saturation and hue shifts, which this view does not draw.
+            if g.name.starts_with("mask_") && g.uint("Operation on Channel") > 7 {
+                look.skipped.push(g.name.clone());
+                continue;
+            }
+            let forced = match g.blend.as_deref() {
+                Some("Shimmer") => {
+                    warps = true;
+                    true
+                }
+                Some(mode) if mode.contains("ShadowOnly") => {
+                    shadow_only = true;
+                    true
+                }
+                Some("Additive") => {
+                    look.blend = Blend::Additive;
+                    true
+                }
+                Some("Addablend" | "DownScaledAddablend" | "PremultipliedAlphaBlend") => {
+                    look.blend = Blend::Premultiplied;
+                    true
+                }
+                Some("AlphaBlend" | "NoZWriteAlphaBlend" | "DownScaledAlphaBlend" | "ForegroundAlphaBlend" | "AlphaBlendNoGI") => {
+                    look.blend = Blend::Alpha;
+                    true
+                }
+                _ => false,
+            };
             match g.name.as_str() {
                 "forceadditive" => look.blend = Blend::Additive,
                 "forceaddablend" => look.blend = Blend::Premultiplied,
                 "forcealpha" | "forcedownscaledalphablend" | "forcenozwritealphablend" => look.blend = Blend::Alpha,
-                "basiccolour" | "dielectricspecgloss" => {
+                "basiccolour" | "basiccolourlod" | "dielectricspecgloss" => {
                     let texture = g.texture("base_color_texture").or_else(|| g.texture("AlbedoTransparency_TEX"));
                     if let Some(texture) = texture {
                         layers.push(Layer { texture: Some(texture), srgb: true, shape: 0, channel: 0, target: BOTH, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) });
                     }
                 }
                 "mask_texturestatic" | "mask_texturestatic_atlas" | "mask_dispersedtexturestatic" => {
-                    let Some(texture) = g.texture("Texture") else { continue };
+                    let (Some(texture), Some(target)) = (g.texture("Texture"), drawn(g.uint("Channel to Affect"))) else { continue };
                     let multiplier = if g.has("UV Tiling Multiplier") { g.range("UV Tiling Multiplier") } else { [1.0, 1.0] };
                     let tiling = g.pairs_mid("UV Tiling");
                     let offset = g.floats::<4>("UV Offset");
@@ -298,7 +361,7 @@ impl Look {
                         srgb: false,
                         shape: 0,
                         channel: g.uint("Texture Channel") as u8,
-                        target: g.uint("Channel to Affect") as u8,
+                        target,
                         op: g.uint("Operation on Channel") as u8,
                         scalar: g.float("Operations Scalar"),
                         tiling: [tiling[0] * (multiplier[0] + multiplier[1]) * 0.5, tiling[1] * (multiplier[0] + multiplier[1]) * 0.5],
@@ -310,13 +373,14 @@ impl Look {
                     });
                 }
                 "mask_uvs_static" | "mask_animated_particle" => {
+                    let Some(target) = drawn(g.uint("Channel to Affect")) else { continue };
                     let scale = g.floats::<2>("Scale Adjustment");
                     layers.push(Layer {
                         texture: None,
                         srgb: false,
                         shape: 1 + g.uint("Mask Type").min(2) as u8,
                         channel: 1,
-                        target: g.uint("Channel to Affect") as u8,
+                        target,
                         op: g.uint("Operation on Channel") as u8,
                         scalar: g.float("Operations Scalar"),
                         tiling: [if scale[0] == 0.0 { 1.0 } else { scale[0] }, if scale[1] == 0.0 { 1.0 } else { scale[1] }],
@@ -387,14 +451,32 @@ impl Look {
                 "color_lifetime_emissivemulti_texturing" => look.brightness_life = g.curve("Emissive Multiplier Curve"),
                 "colour" => look.colour_life = g.colour("Colour"),
                 "alpha_multiply" => look.alpha_scale *= g.float("- Intensity"),
-                "channeltochannel" => {
-                    if g.uint("From Channel") == 1 && matches!(g.uint("To Channel"), 0 | 2) {
+                "channeltochannel" => match (g.uint("From Channel"), drawn(g.uint("To Channel"))) {
+                    (1, Some(target @ (0 | 2))) => {
                         let adjust = g.curve("Adjustment Curve");
                         look.ramp_from_alpha = true;
                         look.ramp = Some(std::array::from_fn(|i| [adjust.as_ref().map_or(i as f32 / (RAMP - 1) as f32, |c| c.at(i as f32 / (RAMP - 1) as f32)); 3]));
-                    } else {
-                        look.skipped.push(g.name.clone());
+                        // The ramp colours the end result, so the copy is made as a layer too only when a later module reads it back.
+                        if instances[at + 1..].iter().any(|later| later.name == "channeltochannel" && later.uint("From Channel") == target as u32) {
+                            layers.push(Layer { shape: FROM + 1, target, op: g.uint("Operation") as u8, remap: sampled(adjust), ..Layer::plain() });
+                        }
                     }
+                    (from, Some(target)) if from <= 2 => layers.push(Layer { shape: FROM + from as u8, target, op: g.uint("Operation") as u8, remap: sampled(g.curve("Adjustment Curve")), ..Layer::plain() }),
+                    _ => look.skipped.push(g.name.clone()),
+                },
+                "channel_randomness" => match drawn(g.uint("Channel to Affect")) {
+                    Some(target) => {
+                        let [least, most] = g.range("Randomness Value");
+                        let mut remap = [0.0; 8];
+                        remap[..2].copy_from_slice(&[least, most]);
+                        layers.push(Layer { shape: PICKED, target, op: g.uint("Operation on Channel") as u8, remap, ..Layer::plain() });
+                    }
+                    None => look.skipped.push(g.name.clone()),
+                },
+                "alpha_smoothstep" => look.alpha_step = Some(g.floats::<2>("00. Smoothstep")),
+                "custom_rune_engrave" => {
+                    let Some(texture) = g.texture("Rune Texture") else { continue };
+                    layers.push(Layer { texture: Some(texture), shape: 0, channel: 1, target: 1, op: 2, ..Layer::plain() });
                 }
                 "channel_lookupcolor" => {
                     let Some(colours) = g.colour("Color Look Up RGB") else { continue };
@@ -442,12 +524,30 @@ impl Look {
                 "rotate_local" => look.roll = g.range("Rotate Z"),
                 "chaintotrail" | "custom_chaintotrail" => look.chains = true,
                 name if name.contains("shimmer") || name.contains("distort") || name.contains("refract") => warps = true,
+                name if name.starts_with("field_") => liquid = true,
+                _ if forced => {}
                 name if QUIET.contains(&name) => {}
                 name => look.skipped.push(name.to_string()),
             }
         }
-        look.bends = warps || layers.iter().any(|l: &Layer| l.texture.as_deref().is_some_and(bending_texture));
-        look.layers = layers.into_iter().take(MAX_LAYERS).collect();
+        look.left_out = if warps || layers.iter().any(|l: &Layer| l.texture.as_deref().is_some_and(bending_texture)) {
+            Some(BENDS)
+        } else if shadow_only {
+            Some(SHADOW_ONLY)
+        } else if liquid {
+            Some(LIQUID)
+        } else {
+            None
+        };
+        let mut textures = 0;
+        look.layers = layers
+            .into_iter()
+            .filter(|l| {
+                textures += l.texture.is_some() as usize;
+                l.texture.is_none() || textures <= MAX_TEXTURES
+            })
+            .take(MAX_LAYERS)
+            .collect();
         look
     }
 
@@ -463,7 +563,9 @@ impl Look {
         let mut look = Self::from_instances(&graphs.instances(&doc, loader));
         if look.layers.is_empty() {
             if let Some(texture) = crate::ui::material_viewer::colour_texture(&doc) {
-                look.bends |= bending_texture(&texture);
+                if bending_texture(&texture) {
+                    look.left_out = Some(BENDS);
+                }
                 look.layers.push(Layer { texture: Some(texture), srgb: true, shape: 0, channel: 0, target: BOTH, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) });
             }
         }
@@ -476,7 +578,7 @@ mod tests {
     use super::*;
 
     fn instance(name: &str, params: &str) -> Instance {
-        Instance { name: name.to_string(), params: serde_json::from_str(params).unwrap() }
+        Instance { name: name.to_string(), params: serde_json::from_str(params).unwrap(), blend: None }
     }
 
     #[test]
@@ -517,5 +619,57 @@ mod tests {
         assert!(look.layers[0].srgb);
         assert_eq!(look.size_life.len(), 2);
         assert_eq!(look.size_range, [2.0, 4.0]);
+    }
+
+    fn kinds(look: &Look) -> Vec<(u8, u8, u8)> {
+        look.layers.iter().map(|l| (l.shape, l.target, l.op)).collect()
+    }
+
+    #[test]
+    fn alpha_copied_from_the_colour_and_picked_per_particle_is_drawn_in_order() {
+        let look = Look::from_instances(&[
+            instance("dielectricspecgloss", r#"{"AlbedoTransparency_TEX": {"path": "Art/liquid_color.dds"}}"#),
+            instance("channeltochannel", r#"{"To Channel": {"value": 1}, "Operation": {"value": 3}}"#),
+            instance("channel_randomness", r#"{"Channel to Affect": {"value": 1}, "Operation on Channel": {"value": 2}, "Randomness Value": {"value": [1.0, 2.0]}}"#),
+            instance("channel_randomness", r#"{"Channel to Affect": {"value": 3}, "Randomness Value": {"value": [0.5, 1.0]}}"#),
+            instance("alpha_smoothstep", r#"{"00. Smoothstep": {"value": [0.5, 0.81]}}"#),
+        ]);
+        assert_eq!(kinds(&look), vec![(0, BOTH, 3), (FROM, 1, 3), (PICKED, 1, 2)]);
+        assert_eq!(look.layers[2].remap[..2], [1.0, 2.0]);
+        assert_eq!(look.alpha_step, Some([0.5, 0.81]));
+        assert_eq!(look.skipped, vec!["channel_randomness".to_string()]);
+    }
+
+    #[test]
+    fn a_copy_into_the_ramp_is_also_a_layer_when_read_back() {
+        let look = Look::from_instances(&[
+            instance("channeltochannel", r#"{"From Channel": {"value": 1}, "To Channel": {"value": 2}, "Operation": {"value": 3}}"#),
+            instance("channeltochannel", r#"{"From Channel": {"value": 2}, "To Channel": {"value": 1}, "Operation": {"value": 2}}"#),
+            instance("mask_uvs_static", r#"{"Channel to Affect": {"value": 2}, "Operation on Channel": {"value": 9}}"#),
+            instance("mask_uvs_static", r#"{"Channel to Affect": {"value": 3}, "Operation on Channel": {"value": 2}}"#),
+        ]);
+        assert!(look.ramp_from_alpha);
+        assert_eq!(kinds(&look), vec![(FROM + 1, 2, 3), (FROM + 2, 1, 2)]);
+        assert_eq!(look.skipped, vec!["mask_uvs_static".to_string()]);
+    }
+
+    #[test]
+    fn only_four_layers_carry_textures() {
+        let mut instances: Vec<Instance> = (0..5).map(|_| instance("mask_texturestatic", r#"{"Texture": {"path": "Art/n.dds"}, "Channel to Affect": {"value": 1}}"#)).collect();
+        instances.push(instance("channeltochannel", r#"{"To Channel": {"value": 1}}"#));
+        let look = Look::from_instances(&instances);
+        assert_eq!(look.layers.iter().filter(|l| l.texture.is_some()).count(), MAX_TEXTURES);
+        assert_eq!(look.layers.last().map(|l| l.shape), Some(FROM));
+    }
+
+    #[test]
+    fn a_graph_that_forces_a_blend_sets_it_or_leaves_the_material_out() {
+        let forcing = |name: &str, mode: &str| Instance { name: name.to_string(), params: HashMap::new(), blend: Some(mode.to_string()) };
+        assert_eq!(Look::from_instances(&[forcing("forcepremulalphablend", "PremultipliedAlphaBlend")]).blend, Blend::Premultiplied);
+        let blur = Look::from_instances(&[forcing("blur_centerobject", "Shimmer")]);
+        assert_eq!((blur.left_out, blur.skipped.len()), (Some(BENDS), 0));
+        assert_eq!(Look::from_instances(&[forcing("forcealphatestshadowonly", "ShadowOnlyAlphaTest")]).left_out, Some(SHADOW_ONLY));
+        assert_eq!(Look::from_instances(&[instance("field_liquid_init", "{}")]).left_out, Some(LIQUID));
+        assert_eq!(Look::from_instances(&[forcing("cutout", "DepthOverride")]).skipped, vec!["cutout".to_string()]);
     }
 }
