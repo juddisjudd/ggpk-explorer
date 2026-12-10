@@ -561,26 +561,44 @@ pub fn material_key(path: &str) -> Option<String> {
     key.ends_with(".mat").then_some(key)
 }
 
-/// A direction as the files store one, each axis a byte around 127.5; zero when the bytes are not a direction.
-fn direction(bytes: [u8; 3]) -> [f32; 3] {
-    let v = bytes.map(|byte| (byte as f32 - 127.5) / 127.5);
+/// How a mesh keeps each axis of its normals and tangents in a byte.
+#[derive(Clone, Copy)]
+enum AxisBytes {
+    /// FMT v8, TGM v8 and SMD v2: a byte around 127.5.
+    Unsigned,
+    /// Every DOLm mesh: a signed byte.
+    Signed,
+}
+
+impl AxisBytes {
+    fn axis(self, byte: u8) -> f32 {
+        match self {
+            AxisBytes::Unsigned => (byte as f32 - 127.5) / 127.5,
+            AxisBytes::Signed => byte as i8 as f32 / 127.0,
+        }
+    }
+}
+
+/// A direction as the files store one; zero when the bytes are not a direction.
+fn direction(bytes: [u8; 3], packing: AxisBytes) -> [f32; 3] {
+    let v = bytes.map(|byte| packing.axis(byte));
     if dot(v, v) > 0.25 { norm(v) } else { [0.0; 3] }
 }
 
-/// A tangent with its fourth byte, which is above 127 when normal x tangent runs up the texture, not down it.
-fn tangent(bytes: [u8; 4]) -> [f32; 4] {
-    let [x, y, z] = direction([bytes[0], bytes[1], bytes[2]]);
-    if [x, y, z] == [0.0; 3] { [0.0; 4] } else { [x, y, z, if bytes[3] > 127 { -1.0 } else { 1.0 }] }
+/// A tangent with its fourth axis, which is positive when normal x tangent runs up the texture, not down it.
+fn tangent(bytes: [u8; 4], packing: AxisBytes) -> [f32; 4] {
+    let [x, y, z] = direction([bytes[0], bytes[1], bytes[2]], packing);
+    if [x, y, z] == [0.0; 3] { [0.0; 4] } else { [x, y, z, if packing.axis(bytes[3]) > 0.0 { -1.0 } else { 1.0 }] }
 }
 
-fn push_vertices(out: &mut MeshData, vertices: &[crate::parsers::model::dolm::Vertex]) {
+fn push_vertices(out: &mut MeshData, vertices: &[crate::parsers::model::dolm::Vertex], packing: AxisBytes) {
     out.uvs.resize(out.positions.len(), [0.0, 0.0]);
     out.normals.resize(out.positions.len(), [0.0; 3]);
     out.tangents.resize(out.positions.len(), [0.0; 4]);
     out.positions.extend(vertices.iter().map(|v| v.pos));
     out.uvs.extend(vertices.iter().map(|v| v.tex_coord0.unwrap_or([0.0, 0.0])));
-    out.normals.extend(vertices.iter().map(|v| direction([v.normal[0] as u8, v.normal[1] as u8, v.normal[2] as u8])));
-    out.tangents.extend(vertices.iter().map(|v| tangent(v.tangent.map(|byte| byte as u8))));
+    out.normals.extend(vertices.iter().map(|v| direction([v.normal[0] as u8, v.normal[1] as u8, v.normal[2] as u8], packing)));
+    out.tangents.extend(vertices.iter().map(|v| tangent(v.tangent.map(|byte| byte as u8), packing)));
     if vertices.iter().any(|v| v.skin_bones.is_some()) {
         out.skin.resize(out.positions.len() - vertices.len(), ([0; 4], [255, 0, 0, 0]));
         out.skin.extend(vertices.iter().map(|v| (v.skin_bones.unwrap_or([0; 4]).map(u16::from), v.skin_weights.unwrap_or([255, 0, 0, 0]))));
@@ -592,7 +610,7 @@ fn append_dolm(out: &mut MeshData, dolm: &Dolm) -> Vec<(usize, usize)> {
     let Some(lod) = dolm.lods.iter().max_by_key(|l| l.indices.len()) else { return Vec::new() };
     let base = out.positions.len() as u32;
     let first = out.indices.len() / 3;
-    push_vertices(out, &lod.vertices);
+    push_vertices(out, &lod.vertices, AxisBytes::Signed);
     out.indices.extend(indices_of(&lod.indices).into_iter().map(|i| i + base));
     let total = out.indices.len() / 3 - first;
     lod.shape_extents
@@ -624,8 +642,8 @@ pub fn extract(model: &ModelFile) -> Option<MeshData> {
                 fmt::Section::V8(s) => {
                     out.positions.extend(s.vertex_buffer.iter().map(|v| v.pos));
                     out.uvs.extend(s.vertex_buffer.iter().map(|v| v.uv));
-                    out.normals.extend(s.vertex_buffer.iter().map(|v| direction([v.unk[0], v.unk[1], v.unk[2]])));
-                    out.tangents.extend(s.vertex_buffer.iter().map(|v| tangent([v.unk[4], v.unk[5], v.unk[6], v.unk[7]])));
+                    out.normals.extend(s.vertex_buffer.iter().map(|v| direction([v.unk[0], v.unk[1], v.unk[2]], AxisBytes::Unsigned)));
+                    out.tangents.extend(s.vertex_buffer.iter().map(|v| tangent([v.unk[4], v.unk[5], v.unk[6], v.unk[7]], AxisBytes::Unsigned)));
                     out.indices = indices_of(&s.index_buffer);
                     ranges_from_starts(f.shapes.iter().map(|s| s.triangle_start as usize), out.indices.len() / 3)
                 }
@@ -641,7 +659,7 @@ pub fn extract(model: &ModelFile) -> Option<MeshData> {
                 for (mi, m) in s.meshes.iter().enumerate() {
                     let base = out.positions.len() as u32;
                     let first = out.indices.len() / 3;
-                    push_vertices(&mut out, &m.vertices);
+                    push_vertices(&mut out, &m.vertices, AxisBytes::Unsigned);
                     out.indices.extend(indices_of(&m.indices).into_iter().map(|i| i + base));
                     out.shapes.push((if mi == 0 { "main".into() } else { "ground".into() }, first, out.indices.len() / 3 - first));
                 }
@@ -656,7 +674,7 @@ pub fn extract(model: &ModelFile) -> Option<MeshData> {
         },
         ModelFile::Smd(s) => match &s.section {
             smd::Section::V2(v2) => {
-                push_vertices(&mut out, &v2.vertex_buffer);
+                push_vertices(&mut out, &v2.vertex_buffer, AxisBytes::Unsigned);
                 out.indices = indices_of(&v2.index_buffer);
                 let ranges = ranges_from_starts(v2.shape_extents.iter().map(|s| s.triangle_index as usize), out.indices.len() / 3);
                 for (s, (start, count)) in v2.shape_extents.iter().zip(ranges) {
@@ -1290,11 +1308,29 @@ mod tests {
     }
 
     #[test]
-    fn directions_are_bytes_around_the_middle_of_their_range() {
-        assert_eq!(direction([255, 128, 128]).map(|axis| (axis * 100.0).round()), [100.0, 0.0, 0.0]);
-        assert_eq!(direction([128, 128, 0]).map(|axis| (axis * 100.0).round()), [0.0, 0.0, -100.0]);
-        assert_eq!(direction([128, 128, 128]), [0.0; 3], "three middle bytes are no direction");
-        assert_eq!((tangent([255, 128, 128, 255])[3], tangent([255, 128, 128, 1])[3]), (-1.0, 1.0));
+    fn older_meshes_keep_directions_around_the_middle_byte_and_dolm_meshes_signed() {
+        use AxisBytes::{Signed, Unsigned};
+        let percent = |v: [f32; 3]| v.map(|axis| (axis * 100.0).round());
+        assert_eq!(percent(direction([255, 128, 128], Unsigned)), [100.0, 0.0, 0.0]);
+        assert_eq!(percent(direction([128, 128, 0], Unsigned)), [0.0, 0.0, -100.0]);
+        assert_eq!(direction([128, 128, 128], Unsigned), [0.0; 3], "three middle bytes are no direction");
+        assert_eq!((tangent([255, 128, 128, 255], Unsigned)[3], tangent([255, 128, 128, 1], Unsigned)[3]), (-1.0, 1.0));
+        assert_eq!(percent(direction([127, 0, 0], Signed)), [100.0, 0.0, 0.0]);
+        assert_eq!(percent(direction([0, 0, 129], Signed)), [0.0, 0.0, -100.0]);
+        assert_eq!(direction([0, 0, 0], Signed), [0.0; 3]);
+        assert_eq!((tangent([127, 0, 0, 127], Signed)[3], tangent([127, 0, 0, 129], Signed)[3]), (-1.0, 1.0));
+    }
+
+    #[test]
+    fn a_dolm_mesh_reads_its_normals_as_signed_bytes() {
+        use crate::parsers::model::dolm::{Mesh, ShapeExtents, Vertex};
+        let vertex = |pos: [f32; 3]| Vertex { pos, normal: [0, 0, -127, -128], tangent: [127, 0, 0, 127], tex_coord0: Some([pos[0], pos[1]]), tail_float: None, skin_bones: None, skin_weights: None, skin_extra: None, tex_coord1: None, extra_vformat_6: None };
+        let lod = Mesh { shape_extents: vec![ShapeExtents { start_index: 0, count_index: 3 }], indices: IndexBuffer::U16(vec![0, 1, 2]), vertices: vec![vertex([0.0; 3]), vertex([1.0, 0.0, 0.0]), vertex([0.0, 1.0, 0.0])] };
+        let dolm = Dolm { c0h: 0, vertex_format: 0, lod_extents: Vec::new(), lods: vec![lod], extra_vformat_6: None, extra_vformat_6_c0h_2: None, extra_c0h_4: None };
+        let mut out = empty();
+        append_dolm(&mut out, &dolm);
+        assert_eq!(out.normals, vec![[0.0, 0.0, -1.0]; 3]);
+        assert_eq!(out.tangents, vec![[1.0, 0.0, 0.0, -1.0]; 3]);
     }
 
     #[test]
@@ -1354,6 +1390,48 @@ mod tests {
             let start = std::time::Instant::now();
             (0..10).for_each(|_| drop(std::hint::black_box(rasterize(1600, 1200, &scene, lights, Some(&ground)))));
             println!("{}: {:.1} ms a picture, {} triangles over a million pixels", name, start.elapsed().as_secs_f64() * 100.0, scene.len());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn normals_and_tangents_fit_real_models() {
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        for ext in ["fmt", "tgm", "smd"] {
+            let (mut vertices, mut facing, mut along, mut handed) = (0usize, 0usize, 0usize, 0usize);
+            for (path, bytes) in crate::parsers::real_files(ext, 80) {
+                let Some(mesh) = crate::parsers::model::parse_model(&path, &bytes).ok().and_then(|model| extract(&model)) else { continue };
+                let n = mesh.positions.len();
+                let (mut face, mut across, mut down) = (vec![[0.0f32; 3]; n], vec![[0.0f32; 3]; n], vec![[0.0f32; 3]; n]);
+                for t in mesh.indices.chunks(3).filter(|t| t.len() == 3) {
+                    let [a, b, c] = [t[0], t[1], t[2]].map(|i| i as usize);
+                    let (e1, e2) = (sub(mesh.positions[b], mesh.positions[a]), sub(mesh.positions[c], mesh.positions[a]));
+                    let (s1, s2) = ([mesh.uvs[b][0] - mesh.uvs[a][0], mesh.uvs[b][1] - mesh.uvs[a][1]], [mesh.uvs[c][0] - mesh.uvs[a][0], mesh.uvs[c][1] - mesh.uvs[a][1]]);
+                    let det = s1[0] * s2[1] - s2[0] * s1[1];
+                    let normal = cross(e1, e2);
+                    if dot(normal, normal) < 1e-12 || det.abs() < 1e-12 {
+                        continue;
+                    }
+                    let (u, v) = (norm(std::array::from_fn(|k| (e1[k] * s2[1] - e2[k] * s1[1]) / det)), norm(std::array::from_fn(|k| (e2[k] * s1[0] - e1[k] * s2[0]) / det)));
+                    for i in [a, b, c] {
+                        (0..3).for_each(|k| (face[i][k], across[i][k], down[i][k]) = (face[i][k] + norm(normal)[k], across[i][k] + u[k], down[i][k] + v[k]));
+                    }
+                }
+                for i in 0..n {
+                    let (normal, tangent) = (mesh.normals[i], mesh.tangents[i]);
+                    if [&face[i], &across[i], &down[i]].iter().any(|v| dot(**v, **v) < 0.25) || normal == [0.0; 3] || tangent == [0.0; 4] {
+                        continue;
+                    }
+                    let t = [tangent[0], tangent[1], tangent[2]];
+                    vertices += 1;
+                    facing += (dot(normal, norm(face[i])) > 0.9) as usize;
+                    along += (dot(t, norm(across[i])) > 0.8) as usize;
+                    handed += (dot(cross(normal, t), down[i]) * tangent[3] > 0.0) as usize;
+                }
+            }
+            let share = |count: usize| count as f32 / vertices.max(1) as f32;
+            println!("{ext}: {vertices} vertices, {:.3} face out, {:.3} tangents along U, {:.3} handed right", share(facing), share(along), share(handed));
+            assert!(share(facing) > 0.75 && share(along) > 0.85 && share(handed) > 0.85, "{ext}");
         }
     }
 
