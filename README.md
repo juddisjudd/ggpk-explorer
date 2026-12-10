@@ -51,9 +51,26 @@ Every file reference inside any viewer is a link that opens that file: a `.dds` 
 - **JSON**: Interactive, collapsible tree viewer (`.json`, `.hideout`, `.env`, JSON-bodied `.pet`) with file links, colour swatches and inline plots for `points` curves.
 - **Shaders**: Syntax-highlighted view for `.hlsl`, `.fx`, `.vshader`, `.pshader`.
 - **Text / Config**: Every other PoE text format (`.tst`, `.rs`, `.mtd`, `.tsi`, `.amd`, `.ui`, …) in a filterable view with file references as links and a Raw toggle for the plain editor; UTF-16 with or without a BOM.
-- **Models**: `.fmt` / `.tgm` meshes and `.smd` skinned meshes in a 3D preview (orbit, zoom, pan, wireframe, per-shape selection), drawn the right way up with each shape's colour texture where its material is known. The preview draws with OpenGL 3.3 when the computer has it and in software when it does not; the **GPU** toggle switches by hand. The **Lit** view adds the material's normal, gloss and occlusion maps, a key light you move with shift-drag, and a shadow on the model and on a ground that runs to the horizon. `.ast` skeletons show as bone lines. There is also a structured summary with geometry stats and full JSON export.
+- **Models**: `.fmt` / `.tgm` meshes and `.smd` skinned meshes in a 3D preview with Blender-style controls (see [3D Controls](#3d-controls)), wireframe and per-shape selection, drawn the right way up with each shape's colour texture where its material is known. The preview draws with OpenGL 3.3 when the computer has it and in software when it does not; the **GPU** toggle switches by hand. The **Lit** view adds the material's normal, gloss and occlusion maps, a key light you move with Shift+drag, and a shadow on the model and on a flat ground that runs to a level horizon. `.ast` skeletons show as bone lines. There is also a structured summary with geometry stats and full JSON export.
 - **DDS headers**: PoE 2 `.dds.header` streaming stubs render as thumbnails.
 - **Files with no viewer**: A short note says why the file cannot be shown. **Show bytes** opens it in the hex viewer.
+
+### 3D Controls
+The model preview moves like Blender's viewport. Keys work while the pointer is over the model.
+
+| Action | Mouse | Keys |
+|---|---|---|
+| Orbit | Left-drag or middle-drag | 2, 4, 6, 8 step around |
+| Pan | Right-drag or Shift+middle-drag | Ctrl+2, 4, 6, 8 |
+| Zoom | Wheel (toward the pointer) or Ctrl+middle-drag | + and - |
+| Orbit around a point | Double-click that point on the model | |
+| Front, right, top view | | 1, 3, 7 |
+| Back, left, bottom view | | Ctrl+1, Ctrl+3, Ctrl+7 |
+| Opposite side | | 9 |
+| Frame the model | | Home or . |
+| Move the light (**Lit** view) | Shift+left-drag | |
+
+The gizmo in the top-right corner does the same by mouse. Click an axis ball for the view from that side, or drag its circle to orbit. The buttons below it zoom, pan and frame the model. **Reset view** returns to the starting view.
 
 ### Patch Day
 When you open an install on a patch the app has not checked yet, it checks every DAT table against the schema. It keeps a copy of the patch's tables, re-fits the tables the patch moved using the last patch it kept, and reads the game client's own table layouts to find where the client disagrees with the schema. The Home page and the status bar show the result. The **Patch** page lists what moved, what was re-fitted, what is still broken and where the client disagrees, each table with a link into the table viewer. At start the app also asks the game's own patch server which patch is live, and checks a new patch before your install is on it.
