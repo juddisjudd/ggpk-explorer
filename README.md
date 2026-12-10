@@ -4,7 +4,7 @@ A Path of Exile asset explorer for the standalone (GGPK) and Steam (Bundles2) in
 
 [![GitHub Downloads (all assets, latest release)](https://img.shields.io/github/downloads/juddisjudd/ggpk-explorer/latest/total)](https://github.com/juddisjudd/ggpk-explorer/releases) [![GitHub Release](https://img.shields.io/github/v/release/juddisjudd/ggpk-explorer)](https://github.com/juddisjudd/ggpk-explorer/releases) [![Release](https://github.com/juddisjudd/ggpk-explorer/actions/workflows/release.yml/badge.svg)](https://github.com/juddisjudd/ggpk-explorer/actions/workflows/release.yml)
 
-<img width="1280" height="776" alt="image" src="https://github.com/user-attachments/assets/dc94a152-393d-420b-ab9e-9ed455c8a87e" />
+<img width="1280" alt="A Maraketh acolyte mid-attack in the model viewer, with its staff trail, fire and sparks" src="assets/screenshots/model-viewer.png" />
 
 ## Install
 
