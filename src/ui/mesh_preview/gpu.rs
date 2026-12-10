@@ -65,6 +65,8 @@ pub(super) struct View<'a> {
     pub up: [f32; 3],
     pub flat_light: [f32; 3],
     pub centre: [f32; 3],
+    /// The point the camera turns about.
+    pub target: [f32; 3],
     pub radius: f32,
     /// How far from the centre the shadow has to reach.
     pub reach: f32,
@@ -104,16 +106,18 @@ struct Geometry {
     indices: Vec<u32>,
 }
 
+/// The floor as an endless plane that each pixel's ray meets, so its horizon is a straight line.
 struct Ground {
-    origin: [f32; 3],
+    eye: [f32; 3],
+    /// The ray through the middle of the picture, and how it turns out to the right and top edges.
+    ray: [f32; 3],
     across: [f32; 3],
-    along: [f32; 3],
+    rise: [f32; 3],
     axis: i32,
+    level: f32,
     step: f32,
     line: [f32; 3],
-    floor: [f32; 3],
-    centre: [f32; 3],
-    size: f32,
+    shaded: bool,
 }
 
 struct GpuMesh {
@@ -228,22 +232,26 @@ pub(super) fn draw(painter: &egui::Painter, view: View) -> bool {
         (geometry, moving)
     };
     let cam = view.cam;
-    let size = view.radius * 400.0;
-    let (across, along, origin) = if view.z_up {
-        ([size, 0.0, 0.0], [0.0, size, 0.0], [view.centre[0], view.centre[1], view.floor])
-    } else {
-        ([size, 0.0, 0.0], [0.0, 0.0, size], [view.centre[0], view.floor, view.centre[2]])
+    let (half_w, half_h) = (view.rect.width() * 0.5, view.rect.height() * 0.5);
+    let pan = cam.center - view.rect.center();
+    let ground = Ground {
+        eye: cam.eye,
+        ray: [0, 1, 2].map(|i| cam.fwd[i] + (cam.up[i] * pan.y - cam.right[i] * pan.x) / cam.focal),
+        across: cam.right.map(|axis| axis * half_w / cam.focal),
+        rise: cam.up.map(|axis| axis * half_h / cam.focal),
+        axis: if view.z_up { 2 } else { 1 },
+        level: view.floor,
+        step: view.step,
+        line: [view.line.r(), view.line.g(), view.line.b()].map(|channel| channel as f32 / 255.0),
+        shaded: if view.z_up { cam.eye[2] < view.floor } else { cam.eye[1] > view.floor },
     };
-    let colour = |c: Color32| [c.r(), c.g(), c.b()].map(|channel| channel as f32 / 255.0);
-    let floor = if view.dark { Color32::from_rgb(38, 39, 48) } else { Color32::from_rgb(222, 222, 230) };
-    let ground = Ground { origin, across, along, axis: if view.z_up { 2 } else { 1 }, step: view.step, line: colour(view.line), floor: colour(floor), centre: view.centre, size: view.radius };
     let scene = Scene {
         mesh: view.mesh.serial,
         geometry,
         pose: view.pose,
         moving,
         draws: view.draws,
-        clip: clip_matrix(cam, view.rect, view.centre, view.radius),
+        clip: clip_matrix(cam, view.rect, view.target, view.radius),
         light_clip: light_matrix(view.key, view.centre, view.reach),
         eye: cam.eye,
         key: view.key,
@@ -477,42 +485,43 @@ void main() {
 "#;
 
 const GROUND_VERTEX: &str = r#"
-uniform mat4 u_clip;
-uniform vec3 u_origin;
-uniform vec3 u_across;
-uniform vec3 u_along;
-out vec3 v_world;
+out vec2 v_screen;
 void main() {
-    vec2 corners[6] = vec2[6](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));
-    vec2 k = corners[gl_VertexID];
-    v_world = u_origin + u_across * k.x + u_along * k.y;
-    gl_Position = u_clip * vec4(v_world, 1.0);
+    vec2 corners[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    v_screen = corners[gl_VertexID];
+    gl_Position = vec4(v_screen, 0.0, 1.0);
 }
 "#;
 
 const GROUND_FRAGMENT: &str = r#"
-in vec3 v_world;
+in vec2 v_screen;
+uniform mat4 u_clip;
+uniform vec3 u_eye;
+uniform vec3 u_ray;
+uniform vec3 u_across;
+uniform vec3 u_rise;
 uniform int u_axis;
+uniform float u_level;
 uniform float u_step;
 uniform vec3 u_line;
-uniform vec3 u_floor;
-uniform vec3 u_centre;
-uniform float u_size;
 out vec4 o_colour;
 void main() {
-    vec2 plane = u_axis == 2 ? v_world.xy : v_world.xz;
-    vec2 middle = u_axis == 2 ? u_centre.xy : u_centre.xz;
-    vec2 square = plane / u_step;
-    // Lines closer than two pixels would only shimmer, so they fade out first.
+    vec3 ray = u_ray + u_across * v_screen.x + u_rise * v_screen.y;
+    float along = (u_level - u_eye[u_axis]) / ray[u_axis];
+    vec3 world = u_eye + ray * along;
+    vec2 square = (u_axis == 2 ? world.xy : world.xz) / u_step;
+    // Lines a few pixels apart become the even tone they average to, so no band marks where they would shimmer.
     vec2 span = max(max(abs(dFdx(square)), abs(dFdy(square))), vec2(1e-6));
+    if (!(along > 0.0)) discard;
     vec2 off = abs(square - floor(square + 0.5));
-    vec2 line = clamp(1.0 - off / span, 0.0, 1.0) * clamp((0.5 - span) / 0.4, 0.0, 1.0);
-    float grid = max(line.x, line.y) * 0.9;
-    float pool = 0.6 * (1.0 - smoothstep(0.8, 5.0, length(plane - middle) / u_size));
-    float shadow = u_lit == 1 ? (1.0 - light_reaching(v_world)) * 0.5 : 0.0;
-    vec4 c = vec4(u_floor * pool, pool);
-    c = vec4(u_line * grid, grid) + c * (1.0 - grid);
-    o_colour = c * (1.0 - shadow) + vec4(0.0, 0.0, 0.0, shadow);
+    vec2 sharp = clamp(1.0 - off / span, 0.0, 1.0);
+    vec2 line = mix(sharp, vec2(0.12), smoothstep(vec2(0.12), vec2(0.35), span));
+    float horizon = smoothstep(0.0, 0.05, abs(u_level - u_eye[u_axis]) / along);
+    float grid = max(line.x, line.y) * 0.9 * horizon;
+    float shadow = u_lit == 1 ? (1.0 - light_reaching(world)) * 0.5 : 0.0;
+    vec4 clip = u_clip * vec4(world, 1.0);
+    gl_FragDepth = min(clip.z / clip.w * 0.5 + 0.5, 0.99999);
+    o_colour = vec4(u_line * grid, grid) * (1.0 - shadow) + vec4(0.0, 0.0, 0.0, shadow);
 }
 "#;
 
@@ -685,9 +694,7 @@ uniform vec3 u_top;
 uniform vec3 u_bottom;
 out vec4 o_colour;
 void main() {
-    vec3 c = mix(u_bottom, u_top, smoothstep(0.0, 1.0, v_uv.y));
-    vec2 from_middle = v_uv - 0.5;
-    o_colour = vec4(c * (1.0 - 0.18 * dot(from_middle, from_middle)), 1.0);
+    o_colour = vec4(mix(u_bottom, u_top, smoothstep(0.0, 1.0, v_uv.y)), 1.0);
 }
 "#;
 
@@ -741,7 +748,7 @@ impl Programs {
         let mesh_uniforms = [
             "u_clip", "u_colour", "u_surface", "u_has_colour", "u_cut_out", "u_surface_kind", "u_tint", "u_darkest", "u_eye", "u_key", "u_fill", "u_up", "u_flat_light", "u_reach", "u_wire", "u_wire_colour",
         ];
-        let ground_uniforms = ["u_clip", "u_origin", "u_across", "u_along", "u_axis", "u_step", "u_line", "u_floor", "u_centre", "u_size"];
+        let ground_uniforms = ["u_clip", "u_eye", "u_ray", "u_across", "u_rise", "u_axis", "u_level", "u_step", "u_line"];
         Ok(Self {
             mesh: compile(gl, header, MESH_VERTEX, &format!("{}{}", SHADOW_LOOKUP, MESH_FRAGMENT), &[&mesh_uniforms[..], &lookup_uniforms[..]].concat())?,
             shadow: compile(gl, header, SHADOW_VERTEX, SHADOW_FRAGMENT, &["u_light_clip", "u_colour", "u_cut_out"])?,
@@ -1254,18 +1261,19 @@ impl Renderer {
         let (program, ground) = (&programs.ground, &scene.ground);
         gl.use_program(Some(program.id));
         shadow_uniforms(program);
+        gl.uniform_1_i32(program.at("u_lit"), (scene.lit && ground.shaded) as i32);
         gl.uniform_matrix_4_f32_slice(program.at("u_clip"), false, &scene.clip);
-        for (name, v) in [("u_origin", ground.origin), ("u_across", ground.across), ("u_along", ground.along), ("u_line", ground.line), ("u_floor", ground.floor), ("u_centre", ground.centre)] {
+        for (name, v) in [("u_eye", ground.eye), ("u_ray", ground.ray), ("u_across", ground.across), ("u_rise", ground.rise), ("u_line", ground.line)] {
             gl.uniform_3_f32(program.at(name), v[0], v[1], v[2]);
         }
         gl.uniform_1_i32(program.at("u_axis"), ground.axis);
+        gl.uniform_1_f32(program.at("u_level"), ground.level);
         gl.uniform_1_f32(program.at("u_step"), ground.step);
-        gl.uniform_1_f32(program.at("u_size"), ground.size);
         gl.depth_mask(false);
         gl.enable(glow::BLEND);
         gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
         gl.bind_vertex_array(Some(empty));
-        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+        gl.draw_arrays(glow::TRIANGLES, 0, 3);
         if let Some(effects) = &scene.effects {
             self.draw_effects(gl, &programs.effect, scene, effects, self.effect_buffer.map(|(vao, _)| vao), &effect_textures);
         }
@@ -1291,8 +1299,8 @@ mod tests {
     #[test]
     fn the_card_puts_points_where_the_software_camera_does() {
         let rect = Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(640.0, 480.0));
-        let state = super::super::MeshPreviewState { pan: egui::vec2(30.0, -12.0), ..Default::default() };
-        let cam = Camera::orbit(&state, [5.0, -3.0, -40.0], 260.0, rect);
+        let mut cam = Camera::orbit(&super::super::navigate::Pose::default(), true, [5.0, -3.0, -40.0], 260.0, rect);
+        cam.center += egui::vec2(30.0, -12.0);
         let m = clip_matrix(&cam, rect, [5.0, -3.0, -40.0], 100.0);
         for p in [[0.0, 0.0, 0.0], [40.0, -25.0, -90.0], [-60.0, 10.0, 5.0]] {
             let (screen, depth) = cam.project(p).expect("in front of the camera");

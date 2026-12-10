@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 mod gpu;
+mod navigate;
 
 const MAX_TRIS: usize = 300_000;
 const MAX_WIRE_TRIS: usize = 60_000;
@@ -195,6 +196,8 @@ struct Ground {
     level: f32,
     step: f32,
     line: Color32,
+    /// False from below the ground, where the shadow would only darken the model.
+    shaded: bool,
 }
 
 impl Ground {
@@ -212,16 +215,27 @@ impl Ground {
         let (point, square, inv_depth) = self.meet(x, y)?;
         let (right, below) = (self.meet(x + 1.0, y)?.1, self.meet(x, y + 1.0)?.1);
         let line = [0, 1].map(|side| {
-            // How many squares one pixel spans here: lines closer than two pixels would only shimmer, so they fade out first.
+            // How many squares one pixel spans here: lines a few pixels apart become the even tone they average to, so no band marks where they would shimmer.
             let span = (right[side] - square[side]).abs().max((below[side] - square[side]).abs()).max(1e-6);
             let off = (square[side] - square[side].round()).abs();
-            (1.0 - off / span).clamp(0.0, 1.0) * ((0.5 - span) / 0.4).clamp(0.0, 1.0)
+            let sharp = (1.0 - off / span).clamp(0.0, 1.0);
+            sharp + (FAR_TONE - sharp) * smoothstep(0.12, 0.35, span)
         });
-        let grid = line[0].max(line[1]) * 0.9;
-        let shadow = lights.map_or(0.0, |lights| (1.0 - lights.shadow.light(point)) * 0.41);
+        // Depth is the same along a row of the picture, so the ground fades into a level horizon.
+        let horizon = smoothstep(0.0, 0.05, (self.level - self.eye[self.axis]).abs() * inv_depth);
+        let grid = line[0].max(line[1]) * 0.9 * horizon;
+        let shadow = lights.filter(|_| self.shaded).map_or(0.0, |lights| (1.0 - lights.shadow.light(point)) * 0.41);
         let ink = [self.line.r(), self.line.g(), self.line.b()].map(|channel| channel as f32 * grid * (1.0 - shadow));
         Some(([ink[0], ink[1], ink[2], (grid + shadow - grid * shadow) * 255.0], inv_depth))
     }
+}
+
+/// The share of a pixel the grid covers where its lines are too close to draw one by one.
+const FAR_TONE: f32 = 0.12;
+
+fn smoothstep(low: f32, high: f32, x: f32) -> f32 {
+    let t = ((x - low) / (high - low)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn mix<const N: usize>(corners: [[f32; N]; 3], share: [f32; 3]) -> [f32; N] {
@@ -745,10 +759,9 @@ fn mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
 }
 
 pub struct MeshPreviewState {
-    yaw: f32,
-    pitch: f32,
-    zoom: f32,
-    pan: Vec2,
+    pose: navigate::Pose,
+    /// The view a key or a click asked for, which the camera glides to.
+    goal: Option<navigate::Pose>,
     pub wireframe: bool,
     pub cull: bool,
     pub z_up: bool,
@@ -767,7 +780,7 @@ pub struct MeshPreviewState {
 
 impl Default for MeshPreviewState {
     fn default() -> Self {
-        Self { yaw: 0.6, pitch: 0.45, zoom: 1.0, pan: Vec2::ZERO, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, picture: None, shadow: None }
+        Self { pose: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, picture: None, shadow: None }
     }
 }
 
@@ -806,14 +819,15 @@ fn look(yaw: f32, pitch: f32, z_up: bool) -> [f32; 3] {
 }
 
 impl Camera {
-    fn orbit(state: &MeshPreviewState, centre: [f32; 3], dist: f32, rect: Rect) -> Self {
-        let fwd = look(state.yaw, state.pitch, state.z_up);
-        let up_hint = if state.z_up { [0.0, 0.0, -1.0] } else { [0.0, 1.0, 0.0] };
-        let right = norm(cross(fwd, up_hint));
+    fn orbit(pose: &navigate::Pose, z_up: bool, target: [f32; 3], dist: f32, rect: Rect) -> Self {
+        let fwd = look(pose.yaw, pose.pitch, z_up);
+        // Taken from the yaw alone, the right stays level even looking straight down.
+        let (cy, sy) = (pose.yaw.cos(), pose.yaw.sin());
+        let right = if z_up { [-cy, -sy, 0.0] } else { [cy, 0.0, -sy] };
         let up = norm(cross(right, fwd));
-        let eye = [centre[0] - fwd[0] * dist, centre[1] - fwd[1] * dist, centre[2] - fwd[2] * dist];
+        let eye = [target[0] - fwd[0] * dist, target[1] - fwd[1] * dist, target[2] - fwd[2] * dist];
         let focal = rect.height() / (2.0 * (22.5_f32).to_radians().tan());
-        Self { right, up, fwd, eye, focal, center: rect.center() + state.pan }
+        Self { right, up, fwd, eye, focal, center: rect.center() }
     }
 
     fn project(&self, p: [f32; 3]) -> Option<(Pos2, f32)> {
@@ -921,7 +935,7 @@ impl MeshPreview {
             if !is_skeleton {
                 match gpu::problem(ui.ctx()) {
                     None => {
-                        ui.toggle_value(&mut state.gpu, "GPU").on_hover_text("Draw with the graphics card: smooth edges, a finer shadow and a lit floor. Turn off to draw in software");
+                        ui.toggle_value(&mut state.gpu, "GPU").on_hover_text("Draw with the graphics card: smooth edges, a finer shadow and effects. Turn off to draw in software");
                     }
                     Some(problem) => {
                         ui.label(egui::RichText::new("Software").weak()).on_hover_text(format!("The graphics card cannot draw this view: {}.", problem));
@@ -930,11 +944,14 @@ impl MeshPreview {
             }
             ui.toggle_value(&mut state.z_up, "-Z up").on_hover_text("The game's own up axis; turn off for a model made Y-up");
             if ui.button("Reset view").clicked() {
-                let keep = (state.wireframe, state.cull, state.z_up, state.textured, state.lit, state.shape, state.bones, state.gpu);
-                *state = MeshPreviewState::default();
-                (state.wireframe, state.cull, state.z_up, state.textured, state.lit, state.shape, state.bones, state.gpu) = keep;
+                state.goal = Some(navigate::Pose::default());
+                state.light = MeshPreviewState::default().light;
             }
             if mesh.shapes.len() > 1 {
+                // A row too narrow for the picker would widen the viewport past the window instead of wrapping.
+                if ui.available_size_before_wrap().x < 210.0 {
+                    ui.end_row();
+                }
                 egui::ComboBox::from_id_salt(("mesh_shape", id))
                     .selected_text(state.shape.and_then(|s| mesh.shapes.get(s)).map(|s| s.0.clone()).unwrap_or_else(|| "All shapes".into()))
                     .width(200.0)
@@ -945,45 +962,31 @@ impl MeshPreview {
                         }
                     });
             }
-            ui.label(egui::RichText::new("drag: orbit · wheel: zoom · right-drag: pan").weak().size(10.5));
         });
 
         let avail = ui.available_size();
         let size = Vec2::new(avail.x.max(200.0), avail.y.max(280.0));
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-        if resp.dragged_by(egui::PointerButton::Primary) {
-            let d = resp.drag_delta();
-            if state.lit && ui.input(|i| i.modifiers.shift) {
-                state.light = [state.light[0] + d.x * 0.01, (state.light[1] + d.y * 0.01).clamp(0.1, 1.5)];
-            } else {
-                state.yaw += d.x * 0.01;
-                state.pitch = (state.pitch + d.y * 0.01).clamp(-1.5, 1.5);
-            }
-        }
-        if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
-            state.pan += resp.drag_delta();
-        }
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.raw_scroll_delta.y);
-            let zoom = ui.input(|i| i.zoom_delta());
-            if scroll != 0.0 {
-                state.zoom = (state.zoom * (1.0 - scroll * 0.0015)).clamp(0.05, 40.0);
-            }
-            if zoom != 1.0 {
-                state.zoom = (state.zoom / zoom).clamp(0.05, 40.0);
-            }
-        }
-
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, if dark { Color32::from_rgb(22, 22, 28) } else { Color32::from_rgb(240, 240, 246) });
-
-        // Orbit around the bounding-box centre; radius scales with the model.
+        // Frame the bounding box; the camera turns about its centre until it is moved.
         let (low, high) = motion.and_then(|m| m.bounds).unwrap_or((mesh.min, mesh.max));
         let centre = [(low[0] + high[0]) * 0.5, (low[1] + high[1]) * 0.5, (low[2] + high[2]) * 0.5];
         let radius = (0..3).map(|k| high[k] - low[k]).fold(0.0_f32, f32::max).max(1.0) * 0.5;
         // A moving model reaches out of the box its bind pose fills, so the camera stands further back from it.
-        let dist = radius * if motion.is_some() { 3.3 } else { 2.6 } * state.zoom;
-        let cam = Camera::orbit(state, centre, dist, rect);
+        let frame = navigate::Frame { centre, radius, distance: radius * if motion.is_some() { 3.3 } else { 2.6 }, z_up: state.z_up };
+        let (tri_start, tri_end) = match state.shape.and_then(|s| mesh.shapes.get(s)) {
+            Some((_, start, count)) => (*start, start + count),
+            None => (0, mesh.triangle_count()),
+        };
+        let undrawn = |shape: usize| state.textured && mesh.materials.get(shape).and_then(|m| materials.get(m.as_ref()?)).and_then(|m| m.as_deref()).is_some_and(|m| m.hidden);
+        let drawn: Vec<(usize, usize)> = match mesh.shapes.is_empty() {
+            true => vec![(tri_start, tri_end)],
+            false => mesh.shapes.iter().enumerate().filter(|(i, _)| !undrawn(*i)).map(|(_, (_, start, count))| (*start.max(&tri_start), (start + count).min(tri_end))).filter(|(first, end)| first < end).collect(),
+        };
+        let gizmo = navigate::steer(ui, &resp, rect, &frame, state, |eye, ray| navigate::pick(positions, &mesh.indices, drawn.into_iter().flat_map(|(first, end)| first..end), eye, ray));
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, if dark { Color32::from_rgb(22, 22, 28) } else { Color32::from_rgb(240, 240, 246) });
+        let cam = frame.camera(&state.pose, rect);
         let (fwd, right, up) = (cam.fwd, cam.right, cam.up);
 
         let grid_c = if dark { Color32::from_rgb(45, 45, 54) } else { Color32::from_rgb(210, 210, 220) };
@@ -1018,14 +1021,10 @@ impl MeshPreview {
                 }
             }
             draw_bones(&painter, 2.0);
-            Self::gizmo(&painter, rect, &cam);
+            gizmo.draw(&painter, dark);
             return;
         }
 
-        let (tri_start, tri_end) = match state.shape.and_then(|s| mesh.shapes.get(s)) {
-            Some((_, start, count)) => (*start, start + count),
-            None => (0, mesh.triangle_count()),
-        };
         let total = tri_end - tri_start;
         let stride = (total / MAX_TRIS).max(1);
         let lit = state.lit;
@@ -1085,6 +1084,7 @@ impl MeshPreview {
                 up: world_up,
                 flat_light: light,
                 centre,
+                target: frame.target(&state.pose),
                 radius,
                 reach,
                 z_up: state.z_up,
@@ -1097,7 +1097,7 @@ impl MeshPreview {
                 if state.bones {
                     draw_bones(&painter, 1.5);
                 }
-                Self::gizmo(&painter, rect, &cam);
+                gizmo.draw(&painter, dark);
                 return;
             }
         }
@@ -1185,11 +1185,13 @@ impl MeshPreview {
             level: floor,
             step,
             line: grid_c,
+            shaded: if state.z_up { cam.eye[2] < floor } else { cam.eye[1] > floor },
         };
 
         // The picture changes only when the view, the size, the light or the textures on hand do, so it is drawn once and kept.
         let mut hasher = std::hash::DefaultHasher::new();
-        let view = [state.yaw, state.pitch, state.zoom, state.pan.x, state.pan.y, rect.width(), rect.height(), scale, state.light[0], state.light[1]];
+        let p = &state.pose;
+        let view = [p.yaw, p.pitch, p.zoom, p.focus[0], p.focus[1], p.focus[2], rect.width(), rect.height(), scale, state.light[0], state.light[1]];
         std::hash::Hash::hash(&(view.map(f32::to_bits), pose_version, state.cull, state.z_up, state.shape, lit, dark, tris.len()), &mut hasher);
         std::hash::Hash::hash(&shape_materials.iter().map(|m| m.map_or(0, |m| m as *const Material as usize)).collect::<Vec<_>>(), &mut hasher);
         let key = std::hash::Hasher::finish(&hasher);
@@ -1228,19 +1230,7 @@ impl MeshPreview {
         if stride > 1 {
             painter.text(rect.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, format!("showing every {}th triangle", stride), egui::FontId::proportional(11.0), Color32::from_rgb(245, 158, 11));
         }
-        Self::gizmo(&painter, rect, &cam);
-    }
-
-    /// Axis gizmo in the corner so the orientation is readable.
-    fn gizmo(painter: &egui::Painter, rect: Rect, cam: &Camera) {
-        let origin = Pos2::new(rect.left() + 36.0, rect.bottom() - 36.0);
-        for (axis, color, label) in [([1.0, 0.0, 0.0], Color32::from_rgb(239, 68, 68), "x"), ([0.0, 1.0, 0.0], Color32::from_rgb(74, 222, 128), "y"), ([0.0, 0.0, 1.0], Color32::from_rgb(96, 165, 250), "z")] {
-            let dx = dot(axis, cam.right);
-            let dy = dot(axis, cam.up);
-            let end = origin + Vec2::new(dx * 24.0, -dy * 24.0);
-            painter.line_segment([origin, end], Stroke::new(2.0_f32, color));
-            painter.text(end + Vec2::new(dx * 6.0, -dy * 6.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.0), color);
-        }
+        gizmo.draw(&painter, dark);
     }
 }
 
@@ -1260,7 +1250,7 @@ mod tests {
     #[test]
     fn a_model_that_rises_into_negative_z_is_drawn_upright() {
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.0));
-        let cam = Camera::orbit(&MeshPreviewState::default(), [0.0, 0.0, -50.0], 300.0, rect);
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0, 0.0, -50.0], 300.0, rect);
         let (feet, _) = cam.project([0.0, 0.0, 0.0]).unwrap();
         let (head, _) = cam.project([0.0, 0.0, -100.0]).unwrap();
         assert!(head.y < feet.y, "the head ({}) should be above the feet ({}) on screen", head.y, feet.y);
@@ -1336,7 +1326,7 @@ mod tests {
     #[test]
     fn the_ground_is_ruled_to_the_horizon_and_hidden_by_what_stands_on_it() {
         // A camera 100 above the ground at z = 0, looking straight down it; -Z is up.
-        let ground = Ground { eye: [0.0, 0.0, -100.0], corner: [-50.0, -50.0, 100.0], across: [1.0, 0.0, 0.0], down: [0.0, 1.0, 0.0], reach: 100.0, axis: 2, level: 0.0, step: 10.0, line: Color32::WHITE };
+        let ground = Ground { eye: [0.0, 0.0, -100.0], corner: [-50.0, -50.0, 100.0], across: [1.0, 0.0, 0.0], down: [0.0, 1.0, 0.0], reach: 100.0, axis: 2, level: 0.0, step: 10.0, line: Color32::WHITE, shaded: true };
         let (on_a_line, depth) = ground.colour(50.0, 50.0, None).unwrap();
         assert!(on_a_line[3] > 200.0 && (depth - 0.01).abs() < 1e-6, "{:?} at {}", on_a_line, depth);
         assert_eq!(ground.colour(55.0, 55.0, None).unwrap().0[3], 0.0, "the middle of a square is clear");
@@ -1349,6 +1339,16 @@ mod tests {
         assert_eq!(picture.pixels[50 * 100 + 50], Color32::from_rgb(255, 0, 0), "the triangle is nearer than the ground");
         let picture = rasterize(100, 100, &[], None, Some(&ground));
         assert!(picture.pixels[50 * 100 + 50].a() > 200 && picture.pixels[55 * 100 + 55].a() == 0);
+    }
+
+    #[test]
+    fn the_far_ground_is_an_even_tone_that_fades_into_a_level_horizon() {
+        let ground = Ground { eye: [0.0, 0.0, -100.0], corner: [-100.0, 100.0, -100.0], across: [1.0, 0.0, 0.0], down: [0.0, 0.0, 1.0], reach: 100.0, axis: 2, level: 0.0, step: 10.0, line: Color32::WHITE, shaded: true };
+        let alpha = |x: f32, y: f32| ground.colour(x, y, None).map_or(0.0, |(ink, _)| ink[3]);
+        let row: Vec<f32> = (0..200).map(|x| alpha(x as f32 + 0.5, 110.5)).collect();
+        let (low, high) = row.iter().fold((f32::MAX, 0.0_f32), |(l, h), &a| (l.min(a), h.max(a)));
+        assert!(high - low < 1.0 && low > 10.0, "a far row runs from {} to {}", low, high);
+        assert!(alpha(30.5, 101.2) < low * 0.5 && alpha(170.5, 101.2) < low * 0.5, "the horizon fades");
     }
 
     #[test]
@@ -1385,7 +1385,7 @@ mod tests {
         }
         let map = Arc::new(ShadowMap::new(scene.iter().map(|t| t.world), [0.0, 0.0, -1.0], [80.0, 60.0, 0.0], 120.0));
         let lights = Lights { key: [0.0, 0.0, -1.0], fill: [1.0, 0.0, 0.0], eye: [80.0, 60.0, -300.0], up: [0.0, 0.0, -1.0], shadow: map };
-        let ground = Ground { eye: [0.0, 0.0, -100.0], corner: [-800.0, -600.0, 1000.0], across: [1.0, 0.0, 0.0], down: [0.0, 1.0, 0.0], reach: 1000.0, axis: 2, level: 0.0, step: 10.0, line: Color32::WHITE };
+        let ground = Ground { eye: [0.0, 0.0, -100.0], corner: [-800.0, -600.0, 1000.0], across: [1.0, 0.0, 0.0], down: [0.0, 1.0, 0.0], reach: 1000.0, axis: 2, level: 0.0, step: 10.0, line: Color32::WHITE, shaded: true };
         for (name, lights) in [("plain", None), ("lit", Some(&lights))] {
             let start = std::time::Instant::now();
             (0..10).for_each(|_| drop(std::hint::black_box(rasterize(1600, 1200, &scene, lights, Some(&ground)))));
