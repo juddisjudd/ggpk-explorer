@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "ggpk-explorer"
-version = "1.17.5"
+version = "1.17.6"
 dependencies = [
  "anyhow",
  "bincode",
