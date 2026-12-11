@@ -348,7 +348,7 @@ fn paired_tables(rr: &RelationalReader<'_>, name: &str, folder: &str) -> Option<
 fn insert_pair(map: &mut BTreeMap<String, String>, en: &str, loc: &str, game: Game) {
     let en_clean = clean_text(en);
     let loc_clean = clean_text(loc);
-    if is_skip(&en_clean) || loc_clean.is_empty() || en_clean == loc_clean {
+    if is_skip(&en_clean) || loc_clean.is_empty() || untranslated(&en_clean, &loc_clean) {
         return;
     }
     map.entry(en_clean.clone()).or_insert_with(|| loc_clean.clone());
@@ -490,7 +490,7 @@ fn extract_descriptions(
     for (en_row, loc_row) in en_t.rows().zip(loc_t.rows()) {
         let en = clean_text(en_row.str(col));
         let loc = clean_text(loc_row.str(col));
-        if is_skip(&en) || loc.is_empty() || en == loc {
+        if is_skip(&en) || loc.is_empty() || untranslated(&en, &loc) {
             continue;
         }
         insert_pair(out, &en, &loc, game);
@@ -531,7 +531,7 @@ fn extract_client_strings(
         if loc.len() <= 120 {
             by_id.entry(id.to_string()).or_insert_with(|| loc.clone());
         }
-        if !en.contains('\n') && !loc.contains('\n') && en != loc {
+        if !en.contains('\n') && !loc.contains('\n') && !untranslated(&en, &loc) {
             if !en.contains('{') && !loc.contains('{') {
                 insert_pair(by_en, &en, &loc, game);
             } else if !en.contains("{{") && has_placeholder(&en) && same_placeholder_set(&en, &loc) {
@@ -543,7 +543,7 @@ fn extract_client_strings(
     for (er, lr) in en_t.rows().zip(loc_t.rows()) {
         let en = clean_text(er.str(col));
         let loc = clean_text(lr.str(col));
-        if en.is_empty() || loc.is_empty() || en == loc || en.len() > 80 {
+        if en.is_empty() || loc.is_empty() || untranslated(&en, &loc) || en.len() > 80 {
             continue;
         }
         if !en.contains('\n') && !loc.contains('\n') {
@@ -612,7 +612,7 @@ fn collect_entry_rules(
         let Some(loc_sub) = loc_sub else { continue };
         let en_tpl = normalize_stat_template(&en_sub.description);
         let loc_tpl = normalize_stat_template(&loc_sub.description);
-        if en_tpl.is_empty() || loc_tpl.is_empty() || en_tpl == loc_tpl {
+        if en_tpl.is_empty() || loc_tpl.is_empty() || untranslated(&en_tpl, &loc_tpl) {
             continue;
         }
         insert_stat_pair(&en_tpl, &loc_tpl, game, exact, templates);
@@ -625,7 +625,7 @@ fn collect_entry_rules(
                 for (el, ll) in en_lines.into_iter().zip(loc_lines) {
                     let el = el.trim();
                     let ll = ll.trim();
-                    if !el.is_empty() && !ll.is_empty() && el != ll && same_placeholder_set(el, ll) {
+                    if !el.is_empty() && !ll.is_empty() && !untranslated(el, ll) && same_placeholder_set(el, ll) {
                         single_line_fallbacks.push((el.to_string(), ll.to_string()));
                     }
                 }
@@ -686,6 +686,11 @@ fn placeholder_indices(s: &str) -> Vec<usize> {
     out.sort_unstable();
     out.dedup();
     out
+}
+
+// GGG fills an untranslated line with the English text, sometimes with a full stop added.
+fn untranslated(en: &str, loc: &str) -> bool {
+    loc == en || loc.strip_suffix('.') == Some(en)
 }
 
 fn is_skip(s: &str) -> bool {
@@ -883,6 +888,14 @@ pub fn normalize_stat_template(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn treats_english_with_a_full_stop_as_untranslated() {
+        assert!(untranslated("Charms applied to you have {0}% reduced Effect", "Charms applied to you have {0}% reduced Effect."));
+        assert!(untranslated("Stealth", "Stealth"));
+        assert!(!untranslated("Stealth", "Gizlilik"));
+        assert!(!untranslated("Stealth.", "Stealth"));
+    }
 
     #[test]
     fn cleans_ggg_gender_and_link_markup() {
