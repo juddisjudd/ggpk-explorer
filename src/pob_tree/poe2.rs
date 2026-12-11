@@ -14,7 +14,7 @@ use crate::pob_export::lua::{Lua, Table};
 use crate::pob_export::modules::skills::{parse_ui_images, UiImage};
 use crate::pob_export::statdesc::{Descriptors, Stats};
 use crate::pob_export::text::escape_ggg_string;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -595,6 +595,26 @@ fn build(ctx: &Ctx) -> Result<Built, String> {
                 max_y = max_y.max(group.y as f64);
             }
         }
+    }
+
+    // Constraints can name variant passives that are not on the graph, and PoB looks up every constraint id as a node.
+    let on_tree: HashSet<i64> = nodes.keys().map(|&id| id as i64).collect();
+    let mut dropped = 0;
+    for placed in nodes.values_mut() {
+        let Some(unlock) = placed.table.get_mut("unlockConstraint").and_then(Lua::as_table_mut) else { continue };
+        let ids: Vec<i64> =
+            unlock.get("nodes").and_then(Lua::as_table).map(|t| t.values().filter_map(Lua::as_num).map(|n| n as i64).collect()).unwrap_or_default();
+        let kept: Vec<i64> = ids.iter().copied().filter(|id| on_tree.contains(id)).collect();
+        dropped += ids.len() - kept.len();
+        if kept.is_empty() {
+            placed.table.remove("unlockConstraint");
+            placed.table.remove("connectionArt");
+        } else {
+            unlock.set("nodes", Table::list(kept));
+        }
+    }
+    if dropped > 0 {
+        eprintln!("pob tree: dropped {} unlock constraint ids that are not tree nodes", dropped);
     }
 
     let jewel_slots = ctx.table("PassiveJewelSlots")?;
