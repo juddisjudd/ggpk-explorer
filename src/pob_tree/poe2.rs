@@ -117,6 +117,9 @@ struct Cols {
     constraint: Option<&'static str>,
     ascendancy_unlock: Option<&'static str>,
     frame_art: Option<&'static str>,
+    variant_type: Option<&'static str>,
+    granted_item: Option<&'static str>,
+    quest_flag: Option<&'static str>,
 }
 
 impl Cols {
@@ -163,6 +166,9 @@ impl Cols {
             constraint: t.pick(&["UnlockedBy", "ConstraintNode"]),
             ascendancy_unlock: t.pick(&["VisibleForAscendancy", "AscendancyUnlock"]),
             frame_art: t.pick(&["NodeFrameArt", "FrameArt"]),
+            variant_type: t.pick(&["VariantType"]),
+            granted_item: t.pick(&["GrantedItem"]),
+            quest_flag: t.pick(&["QuestFlag"]),
         })
     }
 }
@@ -823,6 +829,7 @@ struct Lookups {
     class_overrides: HashMap<usize, Ref>,
     ascendancy_overrides: HashMap<usize, Ref>,
     ascendancy_by_name: HashMap<String, Ref>,
+    variants: HashMap<usize, Vec<usize>>,
 }
 
 impl Lookups {
@@ -864,6 +871,16 @@ impl Lookups {
         for row in ascendancies.rows() {
             ascendancy_by_name.entry(row.string("Name")).or_insert(Ref { table: Rc::clone(&ascendancies), index: row.index });
         }
+        let mut variants: HashMap<usize, Vec<usize>> = HashMap::new();
+        if let Some(table) = ctx.optional_table("PassiveSkillVariants") {
+            let kind = table.require(&["Type", "VariantType"])?;
+            let passive = table.require(&["Variant", "PassiveSkill"])?;
+            for row in table.rows() {
+                if let (Some(k), Some(p)) = (row.key(kind), row.key(passive)) {
+                    variants.entry(k).or_default().push(p);
+                }
+            }
+        }
         Ok(Self {
             blight_results,
             blight_recipes,
@@ -871,6 +888,7 @@ impl Lookups {
             class_overrides: overrides("ClassPassiveSkillOverrides")?,
             ascendancy_overrides: overrides("AscendancyPassiveSkillOverrides")?,
             ascendancy_by_name,
+            variants,
         })
     }
 }
@@ -894,6 +912,10 @@ fn fill_node(
     let c = &b.cols;
     let name = row.string(c.name);
     if name.is_empty() || (is_dnt(&name) && !KEPT_DNT.contains(&name.as_str())) {
+        return Ok(false);
+    }
+    // Campaign rewards: PoB applies them from its Quest Rewards config, and GGG's export leaves them out.
+    if c.free.is_some_and(|col| row.bool(col)) && c.quest_flag.is_some_and(|col| row.key(col).is_some()) {
         return Ok(false);
     }
     let icon = row.string(c.icon);
@@ -986,7 +1008,6 @@ fn fill_node(
         unlock.set("nodes", Table::list(constraint.iter().map(|r| r.row().int(c.graph_id))));
         node.set("unlockConstraint", unlock).set("connectionArt", "CharacterPlanned");
     }
-    let mut stats = b.describe(row);
     if let Some(effect) = b.deref(row, c.mastery_group).and_then(|m| {
         let art = m.row().table.pick(&["Art", "MasteryArt"])?;
         b.deref(m.row(), art)
@@ -999,21 +1020,31 @@ fn fill_node(
     if attribute {
         node.set("options", Table::list(attributes.iter().cloned())).set("isAttribute", true);
     }
-    if let Some(gem) = b.deref(row, c.granted_skill) {
-        let skill_name = b.deref(gem.row(), "BaseItemType").map(|r| r.row().string("Name")).unwrap_or_default();
-        for _ in gem.row().list_keys("GemEffects") {
-            stats.push(format!("Grants Skill: {}", skill_name));
+    node.set("stats", Table::list(stat_lines(b, row)));
+    let variants = c.variant_type.and_then(|col| row.key(col)).and_then(|kind| lookups.variants.get(&kind));
+    if let (Some(variants), false, Some(_)) = (variants, attribute, &ascendancy) {
+        let (active, inactive) = if notable { ("notableActive", "notableInactive") } else { ("normalActive", "normalInactive") };
+        let options: Vec<Table> = variants
+            .iter()
+            .filter_map(|&i| b.passives.row(i))
+            .filter(|v| !is_dnt(v.str(c.name)))
+            .map(|v| {
+                let icon = v.string(c.icon);
+                b.add(SKILLS, &icon, active, None);
+                b.add(SKILLS_DISABLED, &icon, inactive, None);
+                let mut option = Table::new();
+                option
+                    .set("effectId", v.int(c.graph_id))
+                    .set("name", escape_ggg_string(v.str(c.name)))
+                    .set("icon", icon.as_str())
+                    .set("stats", Table::list(stat_lines(b, v)));
+                option
+            })
+            .collect();
+        if !options.is_empty() {
+            node.set("isMultipleChoiceVariant", true).set("options", Table::list(options));
         }
     }
-    let points = row.int(c.points);
-    if points > 0 {
-        stats.push(format!("Grants {} Passive Skill Point", points));
-    }
-    let weapon_points = row.int(c.weapon_points);
-    if weapon_points > 0 {
-        stats.push(format!("{} Passive Skill Points become Weapon Set Skill Points", weapon_points));
-    }
-    node.set("stats", Table::list(stats));
     if let Some(&result) = lookups.blight_results.get(&row.index) {
         let mut recipe = Vec::new();
         if let (Some(&recipe_row), Some(recipes)) = (lookups.blight_recipes.get(&result), &lookups.blight_recipes_table) {
@@ -1101,6 +1132,31 @@ fn fill_node(
         node.set("applyToArmour", true);
     }
     Ok(true)
+}
+
+/// A PassiveSkills row's described stats, then its granted skill, item and point lines.
+fn stat_lines(b: &Builder, row: Row<'_>) -> Vec<String> {
+    let c = &b.cols;
+    let mut stats = b.describe(row);
+    if let Some(gem) = b.deref(row, c.granted_skill) {
+        let skill_name = b.deref(gem.row(), "BaseItemType").map(|r| r.row().string("Name")).unwrap_or_default();
+        for _ in gem.row().list_keys("GemEffects") {
+            stats.push(format!("Grants Skill: {}", skill_name));
+        }
+    }
+    if let Some(item) = c.granted_item.and_then(|col| b.deref(row, col)) {
+        stats.push(format!("Grants Item: {}", item.row().string("Name")));
+    }
+    let points = row.int(c.points);
+    if points > 0 {
+        let plural = if points == 1 { "" } else { "s" };
+        stats.push(format!("Grants {} Passive Skill Point{}", points, plural));
+    }
+    let weapon_points = row.int(c.weapon_points);
+    if weapon_points > 0 {
+        stats.push(format!("{} Passive Skill Points become Weapon Set Skill Points", weapon_points));
+    }
+    stats
 }
 
 /// The `nodeInfo` of a switched node: its id, name, icon and stat lines, with
