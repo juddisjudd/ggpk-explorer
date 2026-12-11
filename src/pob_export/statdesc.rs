@@ -713,7 +713,7 @@ impl Descriptors {
     }
 
     /// `matchLimit`: the first wording whose limits accept every value's
-    /// minimum.
+    /// minimum, leaving out `gem_quality` wordings as PoB's StatDescriber does.
     fn match_limit<'w>(
         &self,
         wordings: &'w [Wording],
@@ -721,7 +721,7 @@ impl Descriptors {
         stats: &Stats,
         locals: &[StatValue],
     ) -> Option<&'w Wording> {
-        wordings.iter().find(|w| {
+        wordings.iter().filter(|w| w.quality.is_none()).find(|w| {
             w.limits.iter().enumerate().all(|(i, (lo, hi))| {
                 let Some(slot) = slots.get(i) else { return true };
                 let min = slot.get(stats, locals).min.num();
@@ -977,7 +977,8 @@ fn replace_braces(text: &str, f: impl Fn(&str) -> Option<String>) -> String {
 
 /// `(text.."\\n"):gmatch("([^\\]+)\\n")`: the lines between literal `\n`
 /// pairs. A run broken by any other backslash is found again from each of
-/// its later characters, as gmatch does.
+/// its later characters, as gmatch does. A blank line is dropped, where
+/// gmatch would restart inside the second pair and keep a stray "n".
 fn split_escaped_lines(text: &str) -> Vec<String> {
     let s = format!("{}\\n", text);
     let b = s.as_bytes();
@@ -985,7 +986,7 @@ fn split_escaped_lines(text: &str) -> Vec<String> {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' {
-            i += 1;
+            i += if b.get(i + 1) == Some(&b'n') { 2 } else { 1 };
             continue;
         }
         let end = i + b[i..].iter().position(|&c| c == b'\\').unwrap_or(b.len() - i);
@@ -1135,6 +1136,24 @@ description\r\n\
     }
 
     #[test]
+    fn leaves_out_gem_quality_wordings() {
+        let sample = "description\r\n\
+\t1 base_spirit_reservation_efficiency_+%\r\n\
+\t3\r\n\
+\t\t# gem_quality \"{0}% increased [Spirit] Reservation Efficiency\"\r\n\
+\t\t1|# \"{0}% increased [Spirit] Reservation Efficiency of Skills\"\r\n\
+\t\t#|-1 \"{0}% reduced [Spirit] Reservation Efficiency of Skills\" negate 1\r\n";
+        let bytes: Vec<u8> = sample.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let d = Descriptors::load(Game::Poe2, "x.csd", &|path| (path == "Data/StatDescriptions/x.csd").then(|| bytes.clone()));
+        let mut stats = Stats::new();
+        stats.set("base_spirit_reservation_efficiency_+%", -20.0, -20.0);
+        assert_eq!(d.describe_stats(&mut stats).lines, ["20% reduced Spirit Reservation Efficiency of Skills"]);
+        let mut stats = Stats::new();
+        stats.set("base_spirit_reservation_efficiency_+%", 2.0, 2.0);
+        assert_eq!(d.describe_stats(&mut stats).lines, ["2% increased Spirit Reservation Efficiency of Skills"]);
+    }
+
+    #[test]
     fn renders_several_stats_and_reports_the_undescribed() {
         let d = descriptors();
         let mut stats = Stats::new();
@@ -1166,8 +1185,8 @@ description\r\n\
     #[test]
     fn splits_lines_on_literal_backslash_n() {
         assert_eq!(split_escaped_lines("a\\nb"), ["a", "b"]);
-        // gmatch restarts inside the second pair, as Lua does.
-        assert_eq!(split_escaped_lines("a\\n\\nb"), ["a", "nb"]);
+        assert_eq!(split_escaped_lines("a\\n\\nb"), ["a", "b"]);
+        assert_eq!(split_escaped_lines("a\\x\\nb"), ["x", "b"]);
         assert_eq!(lua_literal("line one\\nline two"), "line one\nline two");
     }
 
