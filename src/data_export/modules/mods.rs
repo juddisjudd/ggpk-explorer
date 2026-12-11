@@ -297,7 +297,7 @@ pub fn mods(ctx: &Ctx) -> Result<(), String> {
             .set("grants_effects", granted_effects(ctx, row))
             .set("groups", json::strings(ctx.rr.deref_list_ids(row, "Families")))
             .set("implicit_tags", json::strings(ctx.rr.deref_list_ids(row, column(row, &["ImplicitTags", "ImplicitTagsKeys"]))))
-            .set("is_essence_only", J::Bool(row.bool("IsEssenceOnlyModifier")))
+            .set("is_essence_only", J::Bool(row.bool(unscalable)))
             // The same column: it marks mods that cannot be scaled, few of which are essence mods.
             .set("is_unscalable", J::Bool(row.bool(unscalable)))
             .or_null("radius_jewel_type", table.pick(&["RadiusJewelType"]).map(|c| int(row.int(c))))

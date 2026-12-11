@@ -233,7 +233,7 @@ impl ModReader {
             implicit_tags: ids(&["ImplicitTags", "ImplicitTagsKeys"]),
             aura_flags: table.pick(&["AuraFlags"]).map(|c| row.list_int(c).len()).unwrap_or(0),
             buff_stats,
-            unscalable: ctx.rr.is_poe2 && row.bool("IsEssenceOnlyModifier"),
+            unscalable: ctx.rr.is_poe2 && table.pick(&["IsUnscalable", "IsEssenceOnlyModifier"]).is_some_and(|c| row.bool(c)),
             node_type: table.pick(&["RadiusJewelType"]).map(|c| row.int(c)),
             granted: if ctx.rr.is_poe2 { Vec::new() } else { granted_lines(ctx, row) },
         }
