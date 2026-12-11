@@ -44,7 +44,12 @@ const SPRITE_ORDER: [&str; 16] = [
 ];
 
 pub fn is_atlas(psg: &PsgFile) -> bool {
-    psg.is_poe1() && psg.graph_type == ATLAS_GRAPH
+    psg.is_poe1() && is_atlas_graph(psg)
+}
+
+/// Either game's atlas, whichever layout its export takes.
+pub fn is_atlas_graph(psg: &PsgFile) -> bool {
+    psg.graph_type == ATLAS_GRAPH
 }
 
 pub fn constants(psg: &PsgFile) -> J {

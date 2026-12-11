@@ -714,7 +714,7 @@ struct NodeContext<'a> {
     choice_parent: &'a HashMap<u32, u32>,
     /// PoE 1's file names an ascendancy rather than pointing at its id.
     is_poe1: bool,
-    atlas: bool,
+    atlas_graph: bool,
     /// A node's curved and straight-flagged links, which the atlas export lists on the node itself.
     connections: &'a HashMap<u32, Vec<J>>,
 }
@@ -865,7 +865,7 @@ fn node_fields(gid: u32, info: Option<&SkillGraphNodeInfo>, calc: Option<&NodeCa
         if info.is_wormhole {
             o.set("isWormhole", J::Bool(true));
         }
-        if let Some(choices) = ctx.tables.variant_effects.get(&gid).filter(|_| ctx.atlas) {
+        if let Some(choices) = ctx.tables.variant_effects.get(&gid).filter(|_| ctx.atlas_graph) {
             o.set("isMultipleChoiceVariant", J::Bool(true));
             let effects = choices.iter().filter_map(|g| ctx.db.nodes.get(g).map(|choice| (g, choice))).map(|(g, choice)| {
                 let mut e = J::obj();
@@ -1191,7 +1191,7 @@ pub fn build_tree(psg: &PsgFile, db: &SkillGraphDatabase, tables: &tables::Extra
         keystones_in_radius: &keystones_in_radius,
         choice_parent: &choice_parent,
         is_poe1: psg.is_poe1(),
-        atlas,
+        atlas_graph: atlas::is_atlas_graph(psg),
         connections: &connections,
     };
 
@@ -1297,9 +1297,13 @@ pub fn build_tree(psg: &PsgFile, db: &SkillGraphDatabase, tables: &tables::Extra
             data.set("alternate_ascendancies", alternate_ascendancies(db));
         } else {
             data.set("edges", J::Arr(edges));
-            data.set("skillOverrides", overrides);
+            if !atlas::is_atlas_graph(psg) {
+                data.set("skillOverrides", overrides);
+            }
         }
-        data.set("jewelSlots", J::ints(tables.jewel_slots.iter().map(|g| *g as i64)));
+        if !atlas::is_atlas_graph(psg) {
+            data.set("jewelSlots", J::ints(tables.jewel_slots.iter().map(|g| *g as i64)));
+        }
     }
     data.set("min_x", J::Int(min_x.trunc() as i64));
     data.set("min_y", J::Int(min_y.trunc() as i64));
