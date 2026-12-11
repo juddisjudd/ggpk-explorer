@@ -29,6 +29,21 @@ fn link_color(ui: &egui::Ui) -> egui::Color32 {
 }
 
 /// Draws `text` as a link when it names a game file; a click lands the path in `out`.
+/// A link that shows `label` and opens `path`, which shows on hover.
+pub fn labelled_link(ui: &mut egui::Ui, label: &str, path: &str, out: &mut Option<String>) -> egui::Response {
+    let r = ui.add(egui::Label::new(egui::RichText::new(label).color(link_color(ui)).underline()).sense(egui::Sense::click())).on_hover_text(path);
+    if r.clicked() {
+        *out = Some(normalize(path));
+    }
+    r.context_menu(|ui| {
+        if ui.button("Copy path").clicked() {
+            ui.ctx().copy_text(normalize(path));
+            ui.close_menu();
+        }
+    });
+    r
+}
+
 pub fn maybe_link(ui: &mut egui::Ui, text: &str, monospace: bool, out: &mut Option<String>) -> egui::Response {
     if looks_like_path(text) {
         let mut rich = egui::RichText::new(text).color(link_color(ui)).underline();

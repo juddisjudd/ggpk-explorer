@@ -8,6 +8,7 @@ pub mod level;
 pub mod mat_table;
 pub mod arm;
 pub mod sm;
+pub mod tdt;
 pub mod graphics;
 pub mod skeletal;
 pub mod text_config;

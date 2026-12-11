@@ -607,6 +607,60 @@ fn empty() -> MeshData {
     MeshData { positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), tangents: Vec::new(), indices: Vec::new(), lines: Vec::new(), shapes: Vec::new(), materials: Vec::new(), skin: Vec::new(), min: [0.0; 3], max: [0.0; 3], serial: 0 }
 }
 
+/// A turn in the ground plane, rows first, which may mirror.
+pub type Turn = [[f32; 2]; 2];
+
+/// A turn in the ground plane that leaves a mesh as it is.
+pub const UNTURNED: Turn = [[1.0, 0.0], [0.0, 1.0]];
+
+/// A shape's name and the material it is drawn with.
+type ShapeKey = (String, Option<String>);
+
+/// Copies of meshes without bones, each turned in the ground plane by its matrix (which may mirror) and moved by its offset, joined into one with a shape for each name and material their shapes share.
+pub fn assemble(parts: &[(&MeshData, Turn, [f32; 3])]) -> MeshData {
+    let mut out = empty();
+    let mut groups: Vec<(ShapeKey, Vec<u32>)> = Vec::new();
+    let mut group_of: HashMap<ShapeKey, usize> = HashMap::new();
+    for (mesh, m, offset) in parts {
+        let base = out.positions.len() as u32;
+        let turn = |x: f32, y: f32| [m[0][0] * x + m[0][1] * y, m[1][0] * x + m[1][1] * y];
+        let mirrored = m[0][0] * m[1][1] - m[0][1] * m[1][0] < 0.0;
+        out.positions.extend(mesh.positions.iter().map(|p| {
+            let [x, y] = turn(p[0], p[1]);
+            [x + offset[0], y + offset[1], p[2] + offset[2]]
+        }));
+        out.uvs.extend_from_slice(&mesh.uvs);
+        out.normals.extend(mesh.normals.iter().map(|n| {
+            let [x, y] = turn(n[0], n[1]);
+            [x, y, n[2]]
+        }));
+        // A mirror flips which way normal x tangent runs.
+        out.tangents.extend(mesh.tangents.iter().map(|t| {
+            let [x, y] = turn(t[0], t[1]);
+            [x, y, t[2], if mirrored { -t[3] } else { t[3] }]
+        }));
+        let whole = [(String::new(), 0, mesh.triangle_count())];
+        let shapes = if mesh.shapes.is_empty() { &whole[..] } else { &mesh.shapes[..] };
+        for (i, (name, start, count)) in shapes.iter().enumerate() {
+            let key = (name.clone(), mesh.materials.get(i).cloned().flatten());
+            let group = *group_of.entry(key.clone()).or_insert_with(|| {
+                groups.push((key, Vec::new()));
+                groups.len() - 1
+            });
+            for [a, b, c] in mesh.indices[start * 3..(start + count) * 3].as_chunks::<3>().0 {
+                let [a, b, c] = [a + base, b + base, c + base];
+                groups[group].1.extend(if mirrored { [a, c, b] } else { [a, b, c] });
+            }
+        }
+    }
+    for ((name, material), indices) in groups.into_iter().filter(|(_, indices)| !indices.is_empty()) {
+        out.shapes.push((name, out.indices.len() / 3, indices.len() / 3));
+        out.materials.push(material);
+        out.indices.extend(indices);
+    }
+    out.finish()
+}
+
 /// The key a material's texture is cached under, for a path that names a `.mat`.
 pub fn material_key(path: &str) -> Option<String> {
     let key = crate::ui::links::normalize(path).to_ascii_lowercase();
@@ -798,6 +852,8 @@ fn mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
 
 pub struct MeshPreviewState {
     pose: navigate::Pose,
+    /// Where Reset view returns to.
+    home: navigate::Pose,
     /// The view a key or a click asked for, which the camera glides to.
     goal: Option<navigate::Pose>,
     pub wireframe: bool,
@@ -818,7 +874,15 @@ pub struct MeshPreviewState {
 
 impl Default for MeshPreviewState {
     fn default() -> Self {
-        Self { pose: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, picture: None, shadow: None }
+        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, picture: None, shadow: None }
+    }
+}
+
+impl MeshPreviewState {
+    /// A view from high above, as the game's camera looks at a level.
+    pub fn looking_down() -> Self {
+        let home = navigate::Pose { pitch: 0.95, ..navigate::Pose::default() };
+        Self { pose: home, home, ..Self::default() }
     }
 }
 
@@ -982,7 +1046,7 @@ impl MeshPreview {
             }
             ui.toggle_value(&mut state.z_up, "-Z up").on_hover_text("The game's own up axis; turn off for a model made Y-up");
             if ui.button("Reset view").clicked() {
-                state.goal = Some(navigate::Pose::default());
+                state.goal = Some(state.home);
                 state.light = MeshPreviewState::default().light;
             }
             if mesh.shapes.len() > 1 {

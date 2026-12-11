@@ -30,6 +30,51 @@ pub fn extract_bundle_file_sync(
     slice_file(&data, file_info).map(<[u8]>::to_vec)
 }
 
+/// Many files at once, each bundle decompressed once and the bundles read in parallel; in the order asked, `None` where a file is missing.
+pub fn extract_many(paths: &[String], index: &Index, reader: Option<&GgpkReader>, steam_loader: Option<&SteamBundleLoader>) -> Vec<Option<Vec<u8>>> {
+    use rayon::prelude::*;
+    // Only by path hash: the name scan `find_file_info_by_path` falls back to costs a pass over the whole index for each missing file.
+    let infos: Vec<Option<&FileInfo>> = paths
+        .iter()
+        .map(|path| {
+            let lower = path.to_ascii_lowercase();
+            [super::index::murmur_hash64a(lower.as_bytes()), super::index::fnv1a64(lower.as_bytes()), super::index::murmur_hash64a(path.as_bytes()), super::index::fnv1a64(path.as_bytes())]
+                .iter()
+                .filter_map(|hash| index.files.get(hash))
+                .find(|f| f.path.eq_ignore_ascii_case(path))
+        })
+        .collect();
+    let mut by_bundle: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
+    for (i, info) in infos.iter().enumerate() {
+        if let Some(info) = info {
+            by_bundle.entry(info.bundle_index).or_default().push(i);
+        }
+    }
+    let read: Vec<(usize, Vec<u8>)> = by_bundle
+        .into_par_iter()
+        .flat_map_iter(|(bundle, wanted)| {
+            let loose = matches!(bundle, GGPK_LOOSE_FILE_SENTINEL | LOOSE_FILE_SENTINEL);
+            let unpacked = if loose { None } else { decompress_bundle(bundle, index, reader, steam_loader) };
+            wanted
+                .into_iter()
+                .filter_map(|i| {
+                    let info = infos[i]?;
+                    let data = match &unpacked {
+                        Some(unpacked) => slice_file(unpacked, info)?.to_vec(),
+                        None => read_file(info, index, reader, steam_loader, None).ok()?,
+                    };
+                    Some((i, data))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut out = vec![None; paths.len()];
+    for (i, data) in read {
+        out[i] = Some(data);
+    }
+    out
+}
+
 /// Compressed bytes of one bundle, from the GGPK if it has them, else the Steam install.
 pub fn fetch_bundle_raw(
     bundle_info: &BundleInfo,

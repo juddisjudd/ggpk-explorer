@@ -70,6 +70,10 @@ pub struct ContentView {
     skinned_mesh_cache: HashMap<u64, Result<std::sync::Arc<crate::ui::skinned_mesh_viewer::SkinnedMesh>, String>>,
     /// Objects assembled from their skeleton and meshes, by path hash, newest last.
     animated_objects: Vec<(u64, AnimatedSlot)>,
+    /// Hideouts and tiles built in 3D, by path hash, newest last.
+    hideouts: Vec<(u64, HideoutSlot)>,
+    /// Hideout files the user switched from the 3D view to their JSON.
+    hideout_json_view: std::collections::HashSet<u64>,
     /// What monsters carry, read from the tables once for an index and game.
     carried: std::sync::Arc<std::sync::Mutex<Option<CarriedItems>>>,
     animation_state: HashMap<u64, crate::ui::animated_object_viewer::AnimationState>,
@@ -196,6 +200,8 @@ impl Default for ContentView {
             mesh_view_state: HashMap::new(),
             skinned_mesh_cache: HashMap::new(),
             animated_objects: Vec::new(),
+            hideouts: Vec::new(),
+            hideout_json_view: std::collections::HashSet::new(),
             carried: Default::default(),
             animation_state: HashMap::new(),
             object_inspector: std::collections::HashSet::new(),
@@ -678,7 +684,27 @@ impl ContentView {
                                  } else {
                                      ui.spinner();
                                  }
+                            } else if file_info.path.to_ascii_lowercase().ends_with(".tdt") {
+                                 self.show_hideout(ui, hash, &file_info.path, reader.clone(), index);
+                            } else if file_info.path.to_ascii_lowercase().ends_with(".hideout") && !self.hideout_json_view.contains(&hash) {
+                                 let mut json = false;
+                                 ui.horizontal(|ui| {
+                                     ui.selectable_label(true, "Hideout").on_hover_text("The hideout's room and tiles in 3D");
+                                     json = ui.selectable_label(false, "JSON").on_hover_text("The file as written").clicked();
+                                 });
+                                 if json {
+                                     self.hideout_json_view.insert(hash);
+                                 }
+                                 self.show_hideout(ui, hash, &file_info.path, reader.clone(), index);
                             } else if is_json_path(&file_info.path) {
+                                 if file_info.path.to_ascii_lowercase().ends_with(".hideout") {
+                                     ui.horizontal(|ui| {
+                                         if ui.selectable_label(false, "Hideout").on_hover_text("The hideout's room and tiles in 3D").clicked() {
+                                             self.hideout_json_view.remove(&hash);
+                                         }
+                                         let _ = ui.selectable_label(true, "JSON").on_hover_text("The file as written");
+                                     });
+                                 }
                                  let mut opened = None;
                                  if let Some(job) = self.json_cache.get(&hash) {
                                      egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
@@ -2320,6 +2346,76 @@ impl ContentView {
         self.keep_animated_object(hash, AnimatedSlot::Loading(rx));
     }
 
+    /// Starts building the hideout or tile at `path` off the UI thread, once.
+    fn ensure_hideout(&mut self, hash: u64, path: &str, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) {
+        if self.hideouts.iter().any(|(h, _)| *h == hash) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (index, steam, path) = (index.clone(), self.steam_loader.clone(), path.to_string());
+        std::thread::spawn(move || {
+            let one = |p: &str| -> Option<Vec<u8>> {
+                let fi = find_file_info_by_path(&index, p)?;
+                extract_bundle_file_sync(fi, &index, reader.as_deref(), steam.as_ref())
+            };
+            let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_deref(), steam.as_ref());
+            let files = crate::ui::hideout_viewer::Files { one: &one, many: &many };
+            let built = if path.to_ascii_lowercase().ends_with(".tdt") {
+                crate::ui::hideout_viewer::Hideout::tile(&path, &files)
+            } else {
+                crate::ui::hideout_viewer::Hideout::load(&path, &files)
+            };
+            let _ = tx.send(built);
+        });
+        self.hideouts.push((hash, HideoutSlot::Loading(rx)));
+        // A hideout's ground runs to millions of triangles, so only the last two opened are kept.
+        while self.hideouts.len() > 2 {
+            self.hideouts.remove(0);
+        }
+    }
+
+    /// The hideout once it is built; `None` while it is.
+    fn hideout(&mut self, ctx: &egui::Context, hash: u64) -> Option<std::sync::Arc<crate::ui::hideout_viewer::Hideout>> {
+        let (_, slot) = self.hideouts.iter_mut().find(|(h, _)| *h == hash)?;
+        if let HideoutSlot::Loading(rx) = slot {
+            match rx.try_recv() {
+                Ok(built) => *slot = HideoutSlot::Ready(std::sync::Arc::new(built)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    let mut failed = crate::ui::hideout_viewer::Hideout::empty();
+                    failed.left_out.push("Building it stopped with an error.".to_string());
+                    *slot = HideoutSlot::Ready(std::sync::Arc::new(failed));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    return None;
+                }
+            }
+        }
+        match slot {
+            HideoutSlot::Ready(built) => Some(built.clone()),
+            HideoutSlot::Loading(_) => None,
+        }
+    }
+
+    /// A hideout or tile in 3D, or a note while it is built.
+    fn show_hideout(&mut self, ui: &mut egui::Ui, hash: u64, path: &str, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) {
+        self.ensure_hideout(hash, path, reader.clone(), index);
+        let Some(hideout) = self.hideout(ui.ctx(), hash) else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new("Placing tiles").weak());
+            });
+            return;
+        };
+        let state = self.mesh_view_state.entry(hash).or_insert_with(crate::ui::mesh_preview::MeshPreviewState::looking_down);
+        let mut wanted = Vec::new();
+        let opened = crate::ui::hideout_viewer::HideoutViewer::show(ui, hash, &hideout, state, &self.mesh_textures.cache, &mut wanted);
+        self.ensure_mesh_textures(reader, index, wanted);
+        if let Some(p) = opened {
+            self.open_path(index, &p);
+        }
+    }
+
     fn keep_animated_object(&mut self, hash: u64, slot: AnimatedSlot) {
         self.animated_objects.push((hash, slot));
         // A model holds its whole mesh in memory, so only the last few opened are kept.
@@ -2843,6 +2939,11 @@ fn json_body(text: &str) -> Option<(String, serde_json::Value)> {
 /// What monsters carry, with the index (by address) and game it was read for.
 type CarriedItems = ((usize, bool), std::sync::Arc<HashMap<String, crate::ui::animated_object_viewer::Carried>>);
 type Batch<D> = Vec<(String, Option<D>)>;
+
+enum HideoutSlot {
+    Loading(std::sync::mpsc::Receiver<crate::ui::hideout_viewer::Hideout>),
+    Ready(std::sync::Arc<crate::ui::hideout_viewer::Hideout>),
+}
 
 enum AnimatedSlot {
     Loading(std::sync::mpsc::Receiver<Option<std::sync::Arc<crate::ui::animated_object_viewer::AnimatedObject>>>),
