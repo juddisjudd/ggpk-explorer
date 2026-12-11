@@ -14,7 +14,7 @@ use crate::pob_export::lua::{Lua, Table};
 use crate::pob_export::modules::skills::{parse_ui_images, UiImage};
 use crate::pob_export::statdesc::{Descriptors, Stats};
 use crate::pob_export::text::escape_ggg_string;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -192,6 +192,11 @@ struct Class {
     table: Table,
     name: String,
     ascendancies: Vec<Ascendancy>,
+}
+
+fn numbers_in(table: &Table, list: &str, field: &str) -> Vec<i64> {
+    let Some(entries) = table.get(list).and_then(Lua::as_table) else { return Vec::new() };
+    entries.values().filter_map(Lua::as_table).filter_map(|entry| entry.get(field).and_then(Lua::as_num)).map(|n| n as i64).collect()
 }
 
 /// Where a node sits and which classes start on it, kept beside its table
@@ -599,8 +604,21 @@ fn build(ctx: &Ctx) -> Result<Built, String> {
 
     // Constraints can name variant passives that are not on the graph, and PoB looks up every constraint id as a node.
     let on_tree: HashSet<i64> = nodes.keys().map(|&id| id as i64).collect();
+    let mut neighbours: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+    for (&id, placed) in &nodes {
+        for other in numbers_in(&placed.table, "connections", "id") {
+            neighbours.entry(id).or_default().insert(other as u32);
+            neighbours.entry(other as u32).or_default().insert(id);
+        }
+    }
+    let choice_effects: HashMap<u32, Vec<i64>> = nodes
+        .iter()
+        .filter(|(_, placed)| placed.table.get("isMultipleChoiceVariant").is_some())
+        .map(|(&id, placed)| (id, numbers_in(&placed.table, "options", "effectId")))
+        .collect();
+    let mut gated_choices: BTreeSet<u32> = BTreeSet::new();
     let mut dropped = 0;
-    for placed in nodes.values_mut() {
+    for (&id, placed) in nodes.iter_mut() {
         let Some(unlock) = placed.table.get_mut("unlockConstraint").and_then(Lua::as_table_mut) else { continue };
         let ids: Vec<i64> =
             unlock.get("nodes").and_then(Lua::as_table).map(|t| t.values().filter_map(Lua::as_num).map(|n| n as i64).collect()).unwrap_or_default();
@@ -612,9 +630,32 @@ fn build(ctx: &Ctx) -> Result<Built, String> {
         } else {
             unlock.set("nodes", Table::list(kept));
         }
+        // PoB's GGG tree script turns a lone constraint on a neighbouring choice node's option into a variantRequirement.
+        let [effect] = ids[..] else { continue };
+        let choice = neighbours.get(&id).into_iter().flatten().copied().find(|n| choice_effects.get(n).is_some_and(|e| e.contains(&effect)));
+        if let Some(choice) = choice {
+            let mut requirement = Table::new();
+            requirement.set("nodeId", choice).set("effectId", effect);
+            placed.table.set("variantRequirement", requirement);
+            gated_choices.insert(choice);
+        }
     }
     if dropped > 0 {
         eprintln!("pob tree: dropped {} unlock constraint ids that are not tree nodes", dropped);
+    }
+    // The other leaves of a choice node with gated branches are previews, shown until an option is picked.
+    for choice in &gated_choices {
+        for leaf in neighbours.get(choice).into_iter().flatten() {
+            if neighbours.get(leaf).is_none_or(|linked| linked.len() != 1) {
+                continue;
+            }
+            let Some(placed) = nodes.get_mut(leaf) else { continue };
+            if placed.table.get("variantRequirement").is_none() && placed.table.get("unlockConstraint").is_none() {
+                let mut requirement = Table::new();
+                requirement.set("nodeId", *choice);
+                placed.table.set("variantRequirement", requirement);
+            }
+        }
     }
 
     let jewel_slots = ctx.table("PassiveJewelSlots")?;
