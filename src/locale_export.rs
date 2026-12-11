@@ -23,7 +23,7 @@ pub struct LocaleSpec {
     pub csd_lang: &'static str,
 }
 
-pub const LOCALES: [LocaleSpec; 10] = [
+pub const LOCALES: [LocaleSpec; 11] = [
     LocaleSpec { code: "de", dat_folder: "german", csd_lang: "German" },
     LocaleSpec { code: "es", dat_folder: "spanish", csd_lang: "Spanish" },
     LocaleSpec { code: "fr", dat_folder: "french", csd_lang: "French" },
@@ -32,6 +32,7 @@ pub const LOCALES: [LocaleSpec; 10] = [
     LocaleSpec { code: "pt-BR", dat_folder: "portuguese", csd_lang: "Portuguese" },
     LocaleSpec { code: "ru", dat_folder: "russian", csd_lang: "Russian" },
     LocaleSpec { code: "th", dat_folder: "thai", csd_lang: "Thai" },
+    LocaleSpec { code: "tr", dat_folder: "turkish", csd_lang: "Turkish" },
     LocaleSpec { code: "zh-TW", dat_folder: "traditional chinese", csd_lang: "Traditional Chinese" },
     LocaleSpec { code: "zh-CN", dat_folder: "simplified chinese", csd_lang: "Simplified Chinese" },
 ];
@@ -151,6 +152,9 @@ pub fn run(
             filename: spec.code.to_string(),
         });
         let pack = build_pack(&rr, &csds, game, game_id, &version, *spec);
+        if !pack.has_dat && pack.stat_exact.is_empty() && pack.stat_templates.is_empty() {
+            continue;
+        }
         let json = match serde_json::to_string(&pack) {
             Ok(s) => s,
             Err(e) => {
