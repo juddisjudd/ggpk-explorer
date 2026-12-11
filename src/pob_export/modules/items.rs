@@ -61,7 +61,7 @@ const fn class(id: &'static str, file: &'static str, kind: &'static str, sub: Su
     Rule { on: On::Class(id), file, kind, sub }
 }
 
-const POE2_RULES: [Rule; 36] = [
+const POE2_RULES: [Rule; 39] = [
     class("One Hand Axe", "axe", "One Hand Axe", Sub::None),
     class("Two Hand Axe", "axe", "Two Hand Axe", Sub::None),
     class("Bow", "bow", "Bow", Sub::None),
@@ -86,6 +86,9 @@ const POE2_RULES: [Rule; 36] = [
     class("Boots", "boots", "Boots", Sub::Tags(ARMOUR)),
     class("Shield", "shield", "Shield", Sub::Tags(ARMOUR)),
     class("Buckler", "shield", "Shield", Sub::Tags(ARMOUR)),
+    class("TowerShield", "shield", "Shield", Sub::Tags(ARMOUR)),
+    class("Targe", "shield", "Shield", Sub::Tags(ARMOUR)),
+    class("CrestShield", "shield", "Shield", Sub::Tags(ARMOUR)),
     class("Quiver", "quiver", "Quiver", Sub::None),
     class("TrapTool", "traptool", "TrapTool", Sub::None),
     class("Amulet", "amulet", "Amulet", Sub::None),

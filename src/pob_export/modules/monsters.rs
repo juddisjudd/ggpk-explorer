@@ -256,7 +256,7 @@ fn poe1_spectre_ids() -> Vec<String> {
 const MONSTERS: &str = "Metadata/Monsters/";
 
 /// PoB's weapon type for a monster's item class, PoE 2.
-const POE2_WEAPONS: [(&str, &str); 21] = [
+const POE2_WEAPONS: [(&str, &str); 24] = [
     ("Claw", "Claw"),
     ("Dagger", "Dagger"),
     ("Wand", "Wand"),
@@ -273,6 +273,9 @@ const POE2_WEAPONS: [(&str, &str); 21] = [
     ("Two Hand Axe", "Two Hand Axe"),
     ("Two Hand Mace", "Two Hand Mace"),
     ("Shield", "Shield"),
+    ("TowerShield", "Shield"),
+    ("Targe", "Shield"),
+    ("CrestShield", "Shield"),
     ("Sceptre", "One Hand Mace"),
     ("Flail", "Flail"),
     ("Spear", "Spear"),

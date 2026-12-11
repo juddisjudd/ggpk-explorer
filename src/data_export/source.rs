@@ -48,6 +48,14 @@ impl GameFiles {
         self.lookup(path).is_some()
     }
 
+    /// The patch these files are from: the CDN's, else the one the install's client log names.
+    pub fn patch(&self) -> Option<String> {
+        match &self.cdn {
+            Some(cdn) => Some(cdn.patch_version().to_string()),
+            None => self.install_root().as_deref().and_then(super::detect_version),
+        }
+    }
+
     /// The folder the game is installed in, when these files come from one.
     pub fn install_root(&self) -> Option<std::path::PathBuf> {
         let beside_ggpk = self.reader.as_deref().and_then(|r| r.path().parent().map(|p| p.to_path_buf()));

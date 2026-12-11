@@ -217,7 +217,10 @@ impl ModReader {
             id: row.id().to_string(),
             name: row.string("Name"),
             level: row.int("Level"),
-            domain: row.int("Domain"),
+            domain: match ctx.rr.is_poe2 {
+                true => crate::data_export::modules::mods::poe2_domain(ctx, row, "Domain"),
+                false => row.int("Domain"),
+            },
             generation_type: row.int("GenerationType"),
             group,
             families: ids(&["Families"]),
@@ -326,7 +329,7 @@ mod poe2 {
     pub const JEWEL: i64 = 11;
     pub const UNIQUE_JEWEL: i64 = 22;
     pub const VEILED: i64 = 28;
-    pub const INCURSION_LIMB: i64 = 37;
+    pub const INCURSION_LIMB: i64 = 39;
     pub const PREFIX: i64 = 1;
     pub const SUFFIX: i64 = 2;
     pub const INTRINSIC: i64 = 3;

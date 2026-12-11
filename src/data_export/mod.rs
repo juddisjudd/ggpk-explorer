@@ -164,6 +164,8 @@ pub struct Ctx<'a> {
     tables: std::cell::RefCell<Vec<TableNote>>,
     /// The module running now, so a table note can say who asked.
     module: std::cell::Cell<&'static str>,
+    /// The patch being read, when it can be told.
+    pub patch: Option<String>,
     /// What the Path of Building export's modules share within a run.
     pub pob: crate::pob_export::Caches,
 }
@@ -199,6 +201,7 @@ impl<'a> Ctx<'a> {
             tables: Default::default(),
             module: std::cell::Cell::new(""),
             pob: Default::default(),
+            patch: options.version.clone().or_else(|| files.patch()),
         }
     }
 

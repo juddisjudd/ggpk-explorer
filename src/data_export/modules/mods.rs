@@ -4,17 +4,18 @@
 
 use crate::data_export::json::{self, int, text, Obj, J};
 use crate::data_export::Ctx;
+use crate::dat::table_store::compare_versions;
 use crate::dat::relational::{LoadedTable, Row};
 use crate::pob_export::modules::mods::{granted_effect_lines, granted_lines};
+use crate::settings::Game;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How many `StatN` columns a mod can carry. The schema currently declares
 /// eight; reading them all costs nothing when the later ones are empty.
 const MAX_STATS: usize = 8;
 
-/// Mod domain names, as the published files spell them. The index is the
-/// domain number stored on the mod.
-const DOMAINS: [(i64, &str); 33] = [
+/// Mod domain names, as the published files spell them, by the domain number PoE 2 1.0 stores on the mod.
+const DOMAINS: [(i64, &str); 36] = [
     (1, "item"),
     (2, "flask"),
     (3, "monster"),
@@ -39,15 +40,18 @@ const DOMAINS: [(i64, &str); 33] = [
     (26, "watchstone"),
     (27, "veiled"),
     (28, "desecrated"),
-    (29, "expedition_relic"),
-    (31, "sentinel"),
-    (32, "memory_line"),
-    (33, "sanctified_relic"),
-    (34, "tablet"),
-    (35, "ultimatum_key"),
-    (36, "vault_key"),
-    (37, "incursion_limb"),
-    (38, "mods_disallowed"),
+    (29, "reforged"),
+    (30, "conquerors"),
+    (31, "expedition_relic"),
+    (33, "sentinel"),
+    (34, "memory_line"),
+    (35, "sanctified_relic"),
+    (36, "tablet"),
+    (37, "ultimatum_key"),
+    (38, "vault_key"),
+    (39, "incursion_limb"),
+    (40, "assassin_coin"),
+    (41, "mods_disallowed"),
 ];
 
 const GENERATION_TYPES: [(i64, &str); 21] = [
@@ -85,8 +89,8 @@ fn translation_file(domain: i64) -> &'static str {
         12 => "atlas_stat_descriptions",
         13 => "leaguestone_stat_descriptions",
         24 => "heist_equipment_stat_descriptions",
-        31 => "sentinel_stat_descriptions",
-        34 => "tablet_stat_descriptions",
+        33 => "sentinel_stat_descriptions",
+        36 => "tablet_stat_descriptions",
         _ => "stat_descriptions",
     }
 }
@@ -114,6 +118,21 @@ fn name_of(table: &[(i64, &'static str)], value: i64) -> Option<&'static str> {
     table.iter().find(|(v, _)| *v == value).map(|(_, name)| *name)
 }
 
+/// A PoE 2 mod or base item's domain, numbered as 1.0 numbers them.
+pub fn poe2_domain(ctx: &Ctx, row: Row<'_>, column: &str) -> i64 {
+    renumber_domain(ctx.patch.as_deref(), row.int(column))
+}
+
+// 1.0 inserted domains 29, 30 and 40, so earlier patches number the ones after them lower.
+fn renumber_domain(patch: Option<&str>, number: i64) -> i64 {
+    let before_1_0 = patch.is_some_and(|p| compare_versions(Game::Poe2, p, "1.0.0.0").is_lt());
+    match (before_1_0, number) {
+        (true, 29..=37) => number + 2,
+        (true, 38) => 41,
+        _ => number,
+    }
+}
+
 /// Name of a mod's domain. PoE 2 uses the published spellings above; PoE 1
 /// reads its own `ModDomains` enum, whose numbers differ.
 pub fn domain_label(ctx: &Ctx, row: Row<'_>) -> Option<String> {
@@ -123,7 +142,7 @@ pub fn domain_label(ctx: &Ctx, row: Row<'_>) -> Option<String> {
 /// The same for a domain stored under another column, such as a base item's `ModDomain`.
 pub fn domain_label_in(ctx: &Ctx, row: Row<'_>, column: &str) -> Option<String> {
     match ctx.rr.is_poe2 {
-        true => name_of(&DOMAINS, row.int(column)).map(str::to_string),
+        true => name_of(&DOMAINS, poe2_domain(ctx, row, column)).map(str::to_string),
         false => ctx.rr.enum_label(row, column).map(|l| l.to_ascii_lowercase()),
     }
 }
@@ -195,7 +214,7 @@ impl ModText {
         let ids: Vec<String> = described.iter().map(|(_, s)| s.id.clone()).collect();
         let ranges: Vec<(i32, i32)> = described.iter().map(|(_, s)| (s.min as i32, s.max as i32)).collect();
         let file = match ctx.rr.is_poe2 {
-            true => translation_file(row.int("Domain")),
+            true => translation_file(poe2_domain(ctx, row, "Domain")),
             false => poe1_translation_file(&domain_label(ctx, row).unwrap_or_default()),
         };
         let mut lines: Vec<(usize, String)> = ctx
@@ -608,11 +627,21 @@ mod tests {
     #[test]
     fn domain_and_generation_names_are_looked_up_by_value() {
         assert_eq!(name_of(&DOMAINS, 1), Some("item"));
-        assert_eq!(name_of(&DOMAINS, 34), Some("tablet"));
+        assert_eq!(name_of(&DOMAINS, 36), Some("tablet"));
         assert_eq!(name_of(&DOMAINS, 7), None);
         assert_eq!(name_of(&GENERATION_TYPES, 2), Some("suffix"));
         assert_eq!(translation_file(4), "chest_stat_descriptions");
         assert_eq!(translation_file(1), "stat_descriptions");
+    }
+
+    #[test]
+    fn domains_before_1_0_are_renumbered() {
+        assert_eq!(renumber_domain(Some("0.5.5.10"), 37), 39);
+        assert_eq!(renumber_domain(Some("4.5.4.11"), 34), 36);
+        assert_eq!(renumber_domain(Some("0.5.5.10"), 38), 41);
+        assert_eq!(renumber_domain(Some("0.5.5.10"), 28), 28);
+        assert_eq!(renumber_domain(Some("1.0.0.1"), 37), 37);
+        assert_eq!(renumber_domain(None, 39), 39);
     }
 
     #[test]
