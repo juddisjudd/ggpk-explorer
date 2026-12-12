@@ -87,6 +87,8 @@ USAGE:
     ggpk-explorer export-locales [OPTIONS] Write per-locale game translation packs (JSON or .json.zst)
     ggpk-explorer refit [OPTIONS]          Re-derive drifted table layouts from an earlier patch
     ggpk-explorer lint [OPTIONS]           Check the schema against the game files and the game client's own reading
+    ggpk-explorer formulas [OPTIONS]       Read hit chance, armour and every derived stat's inputs out of the game client
+    ggpk-explorer calc --class <NAME> [OPTIONS]  Work out a PoE 2 character's stats with the game client's own calculators
     ggpk-explorer patch-check [OPTIONS]    Check a patch, re-fit the tables it moved, compare exports
 
 EXPORT OPTIONS:
@@ -161,6 +163,48 @@ LINT OPTIONS:
         --suggest          Also rank target tables for references the schema leaves untargeted
         --ggpk / --steam   as above
         --poe1 / --poe2    Which game to read (default: the one the install's log names)
+
+FORMULAS OPTIONS:
+    Runs the client's own formula code on sample inputs, solves each named
+    formula's numbers and checks them, then lists what moved since the newest
+    earlier patch kept. The result is kept as client_formulas.json beside the
+    patch's tables.
+        --stat <TEXT>      Also list each derived stat whose id contains TEXT,
+                           with the stats, constants and numbers its code reads
+        --schema <FILE>    Schema that names the Stats and GameConstants rows
+        --ggpk / --steam   as above
+        --poe1 / --poe2    Which game to read (default: the one the install's log names)
+
+CALC OPTIONS:
+    Runs the PoE 2 client's derived-stat calculators on the base stats the game
+    data gives a character: Character.ot, the class's row in Characters, the
+    level, the passives, the items worn and the skill used. The same calculators
+    run for the monster it is checked against. Nothing comes from Path of Building.
+        --class <NAME>     The class, by name (Warrior) or Characters id end (StrFourb)
+        --level <N>        Character level (default 1)
+        --passive <ID>     An allocated passive, by PassiveSkills id or tree number; repeat for more
+        --item <SLOT=BASE> Equip a base item type by name or id (main_hand, off_hand, body_armour,
+                           helmet, gloves, boots, amulet, ring, ring2, belt, jewel); repeat for more
+          --quality <N>    The item's quality
+          --mod <ID[=V,..]> A Mods row on the item, with its rolled values (default: the top of each range)
+          --item-stat <STAT=N> A stat on the item outright
+          --no-implicits   Leave the base type's implicit mods off
+        --skill <GEM>      The skill gem used, by name or GrantedEffects id
+          --gem-level <N>  Its level (default 1)
+          --gem-quality <N> Its quality
+          --stat-set <N>   Which of its stat sets to work out (default: the one its tooltip shows)
+          --support <GEM[=LEVEL]> A support gem on it (default level 1); repeat for more
+        --enemy-level <N>  The monster the sheet and the skill are checked against (default: the
+                           character's level, at most 82, as the client's sheet does)
+        --enemy-stat <STAT=N> A stat on that monster on top of Monster.ot's; repeat for more
+        --area-level <N>   The zone the character stands in, which sets its elemental resistance
+                           penalty (default: the enemy's level)
+        --set <STAT=N>     Give a stat outright, replacing what the data gave it; repeat for more
+        --stat <STAT>      Also show this stat; repeat for more
+        --why <STAT>       Show what the stat's calculator read, with each value and its source
+        --all              Show every derived stat that is not 0
+        --schema <FILE>    as for formulas
+        --ggpk / --steam   as above
 
 PATCH-CHECK OPTIONS:
     Keeps the patch's tables, retires earlier re-fits the community schema now
@@ -1238,6 +1282,528 @@ impl crate::dat::relational::FileSource for SavedTables {
         let name = path.rsplit('/').next()?.to_ascii_lowercase();
         std::fs::read(self.0.join(name)).ok()
     }
+}
+
+/// The stats a character sheet shows, in its order.
+const SHEET: [&str; 18] = [
+    "strength",
+    "dexterity",
+    "intelligence",
+    "maximum_life",
+    "maximum_mana",
+    "maximum_energy_shield",
+    "spirit",
+    "armour",
+    "display_estimated_physical_damage_reduction_%",
+    "evasion_rating",
+    "fire_damage_resistance_%",
+    "cold_damage_resistance_%",
+    "lightning_damage_resistance_%",
+    "chaos_damage_resistance_%",
+    "block_%",
+    "total_life_recovery_per_minute_from_regeneration",
+    "total_mana_recovery_per_minute_from_regeneration",
+    "main_hand_accuracy_rating",
+];
+
+const MONSTER_LEVEL: &str = "character_sheet_monster_level";
+/// The stat that puts the character sheet's reference monster at a level other than the character's; the typo is the game's.
+const MONSTER_LEVEL_OVERRIDE: &str = "character_sheet_monster_level_oveerride_from_parent";
+const ARMOUR_FORMULA: &str = "Armour damage reduction";
+
+/// What an attack's damage is worked out into after each hand's own numbers, in order.
+const ATTACK_SHEET: [&str; 4] = [
+    "hundred_times_attacks_per_second",
+    "hundred_times_average_damage_per_hit",
+    "hundred_times_average_damage_per_skill_use",
+    "hundred_times_damage_per_second",
+];
+
+/// What a spell's damage is worked out into, in order.
+const SPELL_SHEET: [&str; 8] = [
+    "spell_minimum_total_damage",
+    "spell_maximum_total_damage",
+    "spell_critical_strike_chance",
+    "spell_cast_time_ms",
+    "hundred_times_casts_per_second",
+    "hundred_times_average_damage_per_hit",
+    "hundred_times_average_damage_per_skill_use",
+    "hundred_times_damage_per_second",
+];
+
+/// Reads `NAME=V1,V2` into the name and its whole-number values.
+fn name_and_values(given: &str, flag: &str) -> Result<(String, Vec<i64>), String> {
+    let (name, values) = given.split_once('=').unwrap_or((given, ""));
+    let values = values
+        .split(',')
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().parse().map_err(|_| format!("{} {}: {} is not a whole number", flag, name, v)))
+        .collect::<Result<Vec<i64>, String>>()?;
+    Ok((name.trim().to_string(), values))
+}
+
+pub fn run_calc(args: &[String]) -> Result<(), String> {
+    use crate::calc::character::{self, Build};
+    use crate::calc::enemy::{self, EnemySpec};
+    use crate::calc::items::{ItemSpec, Slot};
+    use crate::calc::skills::SkillSpec;
+    use crate::calc::{Engine, Rule};
+    use crate::dat::client_image::Image;
+    use crate::dat::exe_formulas;
+    use crate::dat::relational::RelationalReader;
+    use crate::data_export::source::GameFiles;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    let (mut ggpk, mut steam, mut schema_path): (Option<String>, Option<String>, Option<String>) = (None, None, None);
+    let mut build = Build { level: 1, ..Build::default() };
+    let mut enemy = EnemySpec::default();
+    let (mut shown, mut why, mut all): (Vec<String>, Vec<String>, bool) = (Vec::new(), Vec::new(), false);
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let value = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i).cloned().ok_or_else(|| format!("{} needs a value", arg))
+        };
+        match arg {
+            "--ggpk" => ggpk = Some(value(&mut i)?),
+            "--steam" => steam = Some(value(&mut i)?),
+            "--schema" => schema_path = Some(value(&mut i)?),
+            "--class" => build.class = value(&mut i)?,
+            "--level" => build.level = value(&mut i)?.parse().map_err(|_| "--level needs a whole number".to_string())?,
+            "--passive" => build.passives.push(value(&mut i)?),
+            "--set" => {
+                let given = value(&mut i)?;
+                let (stat, n) = given.split_once('=').ok_or_else(|| format!("--set needs STAT=N, not {}", given))?;
+                build.set.push((stat.trim().to_string(), n.trim().parse().map_err(|_| format!("--set {}: {} is not a whole number", stat, n))?));
+            }
+            "--item" => {
+                let given = value(&mut i)?;
+                let (slot, base) = given.split_once('=').ok_or_else(|| format!("--item needs SLOT=BASE, not {}", given))?;
+                build.items.push(ItemSpec::new(Slot::parse(slot)?, base.trim()));
+            }
+            "--quality" | "--mod" | "--item-stat" | "--no-implicits" => {
+                let flag = arg;
+                let item = build.items.last_mut().ok_or_else(|| format!("{} belongs to an item: give --item first", flag))?;
+                match flag {
+                    "--quality" => item.quality = value(&mut i)?.parse().map_err(|_| "--quality needs a whole number".to_string())?,
+                    "--mod" => item.mods.push(name_and_values(&value(&mut i)?, flag)?),
+                    "--item-stat" => {
+                        let (stat, values) = name_and_values(&value(&mut i)?, flag)?;
+                        item.stats.push((stat, values.first().copied().ok_or("--item-stat needs STAT=N")?));
+                    }
+                    _ => item.no_implicits = true,
+                }
+            }
+            "--skill" => build.skill = Some(SkillSpec { gem: value(&mut i)?, level: 1, ..SkillSpec::default() }),
+            "--gem-level" | "--gem-quality" | "--stat-set" | "--support" => {
+                let flag = arg;
+                let skill = build.skill.as_mut().ok_or_else(|| format!("{} belongs to a skill: give --skill first", flag))?;
+                let given = value(&mut i)?;
+                let number = |s: &str| s.trim().parse::<i64>().map_err(|_| format!("{} needs a whole number, not {}", flag, s));
+                match flag {
+                    "--gem-level" => skill.level = number(&given)?,
+                    "--gem-quality" => skill.quality = number(&given)?,
+                    "--stat-set" => skill.stat_set = Some(number(&given)? as usize),
+                    _ => {
+                        let (name, level) = given.rsplit_once('=').map_or(Ok((given.as_str(), 1)), |(n, l)| number(l).map(|l| (n, l)))?;
+                        skill.supports.push((name.trim().to_string(), level));
+                    }
+                }
+            }
+            "--enemy-level" => enemy.level = Some(value(&mut i)?.parse().map_err(|_| "--enemy-level needs a whole number".to_string())?),
+            "--area-level" => build.area_level = Some(value(&mut i)?.parse().map_err(|_| "--area-level needs a whole number".to_string())?),
+            "--enemy-stat" => {
+                let (stat, values) = name_and_values(&value(&mut i)?, arg)?;
+                enemy.stats.push((stat, values.first().copied().ok_or("--enemy-stat needs STAT=N")?));
+            }
+            "--stat" => shown.push(value(&mut i)?),
+            "--why" => why.push(value(&mut i)?),
+            "--all" => all = true,
+            "--poe2" => {}
+            "--poe1" => return Err("calc reads the PoE 2 client only: PoE 1's calculators read their stats another way".to_string()),
+            "-h" | "--help" => {
+                println!("{}", USAGE);
+                return Ok(());
+            }
+            other => return Err(format!("Unknown option {}\n\n{}", other, USAGE)),
+        }
+        i += 1;
+    }
+    if build.class.is_empty() {
+        return Err(format!("calc needs --class\n\n{}", USAGE));
+    }
+
+    let settings = AppSettings::load();
+    let schema = load_schema(schema_path.or_else(|| settings.schema_local_path.clone()))?;
+    let ggpk = ggpk.or_else(|| if steam.is_some() { None } else { settings.ggpk_path_for(Game::Poe2).cloned() });
+    let steam = steam.or_else(|| if ggpk.is_some() { None } else { settings.steam_path_for(Game::Poe2).cloned() });
+    let game = resolve_game(Some(Game::Poe2), ggpk.as_deref(), steam.as_deref(), None);
+    if !game.is_poe2() {
+        return Err("calc reads the PoE 2 client only".to_string());
+    }
+    let patch = install_root(ggpk.as_deref(), steam.as_deref()).as_deref().and_then(crate::data_export::detect_version);
+    let (reader, steam_loader, index) = open_source(ggpk, steam, None, game)?;
+    let files = GameFiles::new(reader, Arc::new(index), steam_loader, None);
+    keep_tables(&files, game, patch.as_deref());
+
+    let tables = RelationalReader::new(&files, &schema, true);
+    let ids = |name: &str| tables.table(name).map(|t| t.rows().map(|r| r.id().to_string()).collect::<Vec<_>>()).ok_or_else(|| format!("no {} table", name));
+    let stats = ids("Stats")?;
+    let constants_table = tables.table("GameConstants").ok_or("no GameConstants table")?;
+    let constant_ids: Vec<String> = constants_table.rows().map(|r| r.id().to_string()).collect();
+    let constants: HashMap<String, (i64, i64)> = constants_table.rows().map(|r| (r.id().to_string(), (r.int("Value"), r.int("Divisor")))).collect();
+    let ot = crate::dat::relational::FileSource::fetch(&files, character::CHARACTER_OT).ok_or_else(|| format!("no {} in the install", character::CHARACTER_OT))?;
+    if let Some(level) = enemy.level {
+        build.set.push((MONSTER_LEVEL_OVERRIDE.to_string(), level));
+    }
+    build.area_level = build.area_level.or(enemy.level).or(Some(build.level.min(82) as i64));
+    let base = character::base_stats(&tables, &crate::parsers::utils::decode_text_lossy(&ot), &build)?;
+    let monster_ot = crate::dat::relational::FileSource::fetch(&files, enemy::MONSTER_OT).map(|b| crate::parsers::utils::decode_text_lossy(&b));
+    let number: HashMap<&str, u32> = stats.iter().enumerate().map(|(i, id)| (id.as_str(), i as u32 + 1)).collect();
+    let unknown: Vec<&String> = base.values.keys().filter(|k| !number.contains_key(k.as_str())).collect();
+    for stat in shown.iter().chain(&why) {
+        if !number.contains_key(stat.as_str()) {
+            return Err(format!("no stat {:?} in Stats", stat));
+        }
+    }
+    let inputs: HashMap<u32, i32> = base.values.iter().filter_map(|(k, v)| Some((*number.get(k.as_str())?, *v as i32))).collect();
+    let client = crate::dat::exe_layout::ClientFile::new(&files);
+    let exe = client.bytes()?;
+
+    let started = std::time::Instant::now();
+    let image = Image::parse(exe)?;
+    let anchors = exe_formulas::anchors(&image, &constant_ids, &stats)?;
+    let (table_calls, table_paths) = crate::calc::table_calls(&image, &anchors);
+    let (served, table_notes) = crate::calc::load_tables(&files, &table_paths);
+    let (rules, mut rule_notes) = crate::calc::rules::table_rules(&image, &anchors.calculators, &number, &tables);
+    let (enemy_rules, _) = crate::calc::rules::table_rules(&image, &anchors.calculators, &number, &tables);
+    if table_calls.is_none() {
+        rule_notes.push("the client's table calls were not found, so calculators that read a table stop".to_string());
+    }
+    rule_notes.extend(table_notes);
+    let pinned = |given: &[(String, i64)]| -> Vec<(u32, i32)> {
+        given.iter().filter_map(|(s, v)| number.get(s.as_str()).filter(|n| anchors.calculators.contains_key(n)).map(|n| (*n, *v as i32))).collect()
+    };
+    let (pinned_character, pinned_enemy) = (pinned(&build.set), pinned(&enemy.stats));
+    let armour_at = match (&base.skill, &monster_ot) {
+        (Some(_), Some(_)) => {
+            let formulas = match patch.as_deref() {
+                Some(version) => exe_formulas::for_patch(&client, &schema, game, version),
+                None => exe_formulas::read_from(&client, &schema, game),
+            };
+            formulas.ok().and_then(|f| f.formula(ARMOUR_FORMULA).and_then(|f| f.at))
+        }
+        _ => None,
+    };
+    let report = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(scope, || -> Result<Vec<String>, String> {
+                let mut engine = Engine::new(&image, &anchors, &constants)?;
+                if let Some(calls) = table_calls {
+                    engine.serve_tables(calls, &served)?;
+                }
+                for (stat, rule) in rules {
+                    engine.rule(stat, rule);
+                }
+                for &(stat, value) in &pinned_character {
+                    engine.rule(stat, Rule { reads: Vec::new(), work: Box::new(move |_| value) });
+                }
+                engine.set_inputs(inputs.clone());
+                let name = |n: u32| stats.get(n as usize - 1).map_or("?", |s| s.as_str());
+                let mut lines = vec![format!("{} level {} in a level {} area on PoE 2 {}", base.class, build.level, build.area_level.unwrap_or(0), patch.as_deref().unwrap_or("(patch unknown)"))];
+                lines.push(String::new());
+                let wanted: Vec<&str> = SHEET.iter().copied().filter(|s| number.contains_key(s)).chain(shown.iter().map(|s| s.as_str())).collect();
+                let width = wanted.iter().map(|s| s.len()).max().unwrap_or(0);
+                for stat in wanted {
+                    lines.push(format!("    {:width$}  {}", stat, engine.value(number[stat]), width = width));
+                }
+                for item in &base.items {
+                    lines.push(String::new());
+                    let slot = item.slot.map_or("?", |s| s.name());
+                    lines.push(format!("{}: {} ({})", slot, item.name, item.class));
+                    if let Some(w) = &item.weapon {
+                        let damage: Vec<String> = ["physical", "fire", "cold", "lightning", "chaos"]
+                            .iter()
+                            .zip(w.damage)
+                            .filter(|(_, (low, high))| *low != 0 || *high != 0)
+                            .map(|(kind, (low, high))| format!("{} {}-{}", kind, low, high))
+                            .collect();
+                        lines.push(format!("    {}; attack time {} ms; crit {:.2}%", if damage.is_empty() { "no damage".to_string() } else { damage.join(", ") }, w.attack_time, w.crit as f64 / 100.0));
+                    }
+                    if let Some(d) = &item.defences {
+                        lines.push(format!("    armour {}, evasion {}, energy shield {}, block {}%", d.armour, d.evasion, d.energy_shield, d.block));
+                    }
+                    if item.weapon.is_none() && item.defences.is_none() {
+                        lines.extend(item.stats.iter().map(|(stat, v, _)| format!("    {} {}", stat, v)));
+                    }
+                }
+                if let Some(skill) = &base.skill {
+                    lines.push(String::new());
+                    let set = skill.stat_sets.get(skill.stat_set).map_or("?", |s| s.as_str());
+                    lines.push(format!("{} ({}), stat set {} of {} ({}); types {}", skill.name, skill.granted_effect, skill.stat_set, skill.stat_sets.len(), set, skill.types.join(", ")));
+                    let sheet: &[&str] = if skill.is_attack() { &ATTACK_SHEET } else { &SPELL_SHEET };
+                    let hands: Vec<&str> = if skill.is_attack() { ["main_hand", "off_hand"].into_iter().filter(|h| base.values.get(&format!("skill_uses_{}", h)).is_some_and(|v| *v != 0)).collect() } else { vec!["spell"] };
+                    if skill.is_attack() {
+                        for hand in &hands {
+                            let mut value = |stat: String| number.get(stat.as_str()).map_or(0, |n| engine.value(*n) as i64);
+                            let ranges: Vec<String> = ["total", "physical", "fire", "cold", "lightning", "chaos"]
+                                .iter()
+                                .filter_map(|kind| {
+                                    let (low, high) = (value(format!("{}_minimum_{}_damage", hand, kind)), value(format!("{}_maximum_{}_damage", hand, kind)));
+                                    (high > 0 || *kind == "total").then(|| format!("{} {}-{}", kind, low, high))
+                                })
+                                .collect();
+                            let hit: Vec<String> = ["min", "mid", "max"].iter().map(|r| value(format!("display_{}_chance_to_hit_%_at_{}_range", hand, r)).to_string()).collect();
+                            lines.push(format!("    {}: {}", hand.replace('_', " "), ranges.join(", ")));
+                            lines.push(format!(
+                                "        crit {:.2}%, crit damage bonus +{}%, attack time {} ms, accuracy {}, hit chance {}% near, {}% mid, {}% far",
+                                value(format!("{}_critical_strike_chance", hand)) as f64 / 100.0,
+                                value(format!("{}_critical_hit_damage_bonus", hand)),
+                                value(format!("{}_attack_duration_ms", hand)),
+                                value(format!("{}_accuracy_rating", hand)),
+                                hit[0],
+                                hit[1],
+                                hit[2]
+                            ));
+                        }
+                    }
+                    let ailments: Vec<String> = hands.iter().flat_map(|hand| ["ignite", "bleeding", "poison"].into_iter().flat_map(move |a| ["minimum", "maximum"].map(|end| format!("display_{}_roll_{}_{}_damage_per_minute", end, hand, a)))).collect();
+                    let width = sheet.iter().map(|s| s.len()).chain(ailments.iter().map(|s| s.len())).max().unwrap_or(0);
+                    for stat in sheet.iter().filter(|s| number.contains_key(*s)) {
+                        lines.push(format!("    {:width$}  {}", stat, engine.value(number[stat]), width = width));
+                    }
+                    for stat in ailments.iter().filter(|s| number.contains_key(s.as_str())) {
+                        let v = engine.value(number[stat.as_str()]);
+                        if v != 0 {
+                            lines.push(format!("    {:width$}  {}", stat, v, width = width));
+                        }
+                    }
+                }
+                if let Some(ot) = &monster_ot {
+                    let level = enemy.level.unwrap_or(engine.value(number[MONSTER_LEVEL]) as i64);
+                    let (values, _) = enemy::base_stats(ot, level, &enemy);
+                    let mut foe = Engine::new(&image, &anchors, &constants)?;
+                    if let Some(calls) = table_calls {
+                        foe.serve_tables(calls, &served)?;
+                    }
+                    for (stat, rule) in enemy_rules {
+                        foe.rule(stat, rule);
+                    }
+                    for &(stat, value) in &pinned_enemy {
+                        foe.rule(stat, Rule { reads: Vec::new(), work: Box::new(move |_| value) });
+                    }
+                    foe.set_inputs(values.iter().filter_map(|(k, v)| Some((*number.get(k.as_str())?, *v as i32))).collect());
+                    let mut of = |stat: &str| number.get(stat).map_or(0, |n| foe.value(*n) as i64);
+                    lines.push(String::new());
+                    lines.push(format!("Enemy: a level {} monster ({} with default monster stats)", level, enemy::MONSTER_OT));
+                    let width = enemy::SHEET.iter().map(|s| s.len()).max().unwrap_or(0);
+                    for stat in enemy::SHEET {
+                        lines.push(format!("    {:width$}  {}", stat, of(stat), width = width));
+                    }
+                    let defences = enemy::Defences {
+                        armour: of("armour"),
+                        additional_reduction: of("additional_physical_damage_reduction_%_against_hits"),
+                        maximum_reduction: of("virtual_maximum_physical_damage_reduction_%"),
+                        resistances: ["fire", "cold", "lightning", "chaos"].map(|t| of(&format!("{}_damage_resistance_%", t))),
+                    };
+                    let foe_evasion = of("evasion_rating");
+                    let foe_failures: Vec<String> = foe.failures().iter().map(|(n, why)| format!("{}: {}", name(*n), why)).collect();
+                    if let Some(skill) = &base.skill {
+                        let attack = skill.is_attack();
+                        let prefix = if attack { "main_hand" } else { "spell" };
+                        let mut mine = |stat: &str| number.get(stat).map_or(0, |n| engine.value(*n) as i64);
+                        let average: Vec<f64> = enemy::DAMAGE_TYPES.iter().map(|t| (mine(&format!("{}_minimum_{}_damage", prefix, t)) + mine(&format!("{}_maximum_{}_damage", prefix, t))) as f64 / 2.0).collect();
+                        let total: f64 = average.iter().sum();
+                        let penetration = ["fire", "cold", "lightning", "chaos"].map(|t| {
+                            if attack { mine(&format!("main_hand_attack_damage_penetrates_{}_resist_%", t)) } else { mine(&format!("reduce_enemy_{}_resistance_%", t)) }
+                        });
+                        if total > 0.0 {
+                            let kept = enemy::mitigation(&image, armour_at, &defences, average[0].round() as i64, penetration);
+                            let factor: f64 = average.iter().zip(kept.kept).map(|(a, k)| a * k).sum::<f64>() / total;
+                            let hit_chance = if attack { mine("display_main_hand_chance_to_hit_%_at_min_range") as f64 / 100.0 } else { 1.0 };
+                            let reference = mine("character_sheet_reference_evasion");
+                            lines.push(String::new());
+                            lines.push(format!("{} against this enemy:", skill.name));
+                            for (i, t) in enemy::DAMAGE_TYPES.iter().enumerate() {
+                                if average[i] > 0.0 {
+                                    lines.push(format!("    {} ({:.1} on average): {:.0}% gets through, by {}", t, average[i], kept.kept[i] * 100.0, kept.how[i]));
+                                }
+                            }
+                            if attack {
+                                let against = if reference == foe_evasion { format!("its {} evasion", foe_evasion) } else { format!("the reference monster's {} evasion, not this one's {}", reference, foe_evasion) };
+                                lines.push(format!("    hit chance {:.0}%, the character sheet's figure against {}", hit_chance * 100.0, against));
+                            }
+                            let per_hit = mine("hundred_times_average_damage_per_hit") as f64 / 100.0;
+                            lines.push(format!("    average hit {:.1}, after defences and hit chance {:.1}", per_hit, per_hit * factor * hit_chance));
+                            let dps = mine("hundred_times_damage_per_second") as f64 / 100.0;
+                            if dps > 0.0 {
+                                lines.push(format!("    damage per second {:.1}, after defences and hit chance {:.1}", dps, dps * factor * hit_chance));
+                            }
+                        }
+                    }
+                    if !foe_failures.is_empty() {
+                        lines.push(format!("    {} of the enemy's calculators stopped and count as 0:", foe_failures.len()));
+                        lines.extend(foe_failures.iter().take(5).map(|f| format!("        {}", f)));
+                    }
+                }
+                if all {
+                    let mut derived: Vec<u32> = engine.derived().collect();
+                    derived.sort_by_key(|n| name(*n));
+                    lines.push(String::new());
+                    lines.push("Every derived stat that is not 0:".to_string());
+                    for n in derived {
+                        let v = engine.value(n);
+                        if v != 0 {
+                            lines.push(format!("    {}  {}", name(n), v));
+                        }
+                    }
+                }
+                for stat in &why {
+                    let n = number[stat.as_str()];
+                    let v = engine.value(n);
+                    lines.push(String::new());
+                    match engine.reads(n) {
+                        Some(reads) => {
+                            lines.push(format!("{} = {}, from:", stat, v));
+                            for read in reads.clone() {
+                                let source = if engine.is_derived(read) {
+                                    "derived".to_string()
+                                } else {
+                                    base.sources.get(name(read)).map_or("not given".to_string(), |s| s.join(", "))
+                                };
+                                let value = engine.value(read);
+                                if value != 0 || base.values.contains_key(name(read)) {
+                                    lines.push(format!("    {} = {} ({})", name(read), value, source));
+                                }
+                            }
+                        }
+                        None => lines.push(format!("{} = {}: not derived; {}", stat, v, base.sources.get(stat.as_str()).map_or("not given".to_string(), |s| s.join(", ")))),
+                    }
+                }
+                let failures = engine.failures();
+                if !failures.is_empty() {
+                    lines.push(String::new());
+                    lines.push(format!("{} calculator(s) stopped and count as 0:", failures.len()));
+                    for (n, why) in failures.iter().take(5) {
+                        lines.push(format!("    {}: {}", name(*n), why));
+                    }
+                }
+                Ok(lines)
+            })
+            .map_err(|e| e.to_string())?
+            .join()
+            .map_err(|_| "the calculation thread panicked".to_string())?
+    })?;
+    for line in report {
+        println!("{}", line);
+    }
+    if !unknown.is_empty() {
+        println!("\nNot in Stats, so left out: {}", unknown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    for note in &base.notes {
+        println!("{}", note);
+    }
+    for note in rule_notes {
+        println!("{}", note);
+    }
+    println!("\nWorked out in {:.1?}", started.elapsed());
+    Ok(())
+}
+
+pub fn run_formulas(args: &[String]) -> Result<(), String> {
+    use crate::dat::exe_formulas;
+    use crate::data_export::source::GameFiles;
+    use std::sync::Arc;
+
+    let mut ggpk: Option<String> = None;
+    let mut steam: Option<String> = None;
+    let mut schema_path: Option<String> = None;
+    let mut requested_game: Option<Game> = None;
+    let mut stat: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let value = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i).cloned().ok_or_else(|| format!("{} needs a value", arg))
+        };
+        match arg {
+            "--ggpk" => ggpk = Some(value(&mut i)?),
+            "--steam" => steam = Some(value(&mut i)?),
+            "--schema" => schema_path = Some(value(&mut i)?),
+            "--stat" => stat = Some(value(&mut i)?),
+            "--poe1" => requested_game = Some(Game::Poe1),
+            "--poe2" => requested_game = Some(Game::Poe2),
+            "-h" | "--help" => {
+                println!("{}", USAGE);
+                return Ok(());
+            }
+            other => return Err(format!("Unknown option {}\n\n{}", other, USAGE)),
+        }
+        i += 1;
+    }
+
+    let settings = AppSettings::load();
+    let schema = load_schema(schema_path.or_else(|| settings.schema_local_path.clone()))?;
+    let defaults = requested_game.unwrap_or_default();
+    let ggpk = ggpk.or_else(|| if steam.is_some() { None } else { settings.ggpk_path_for(defaults).cloned() });
+    let steam = steam.or_else(|| if ggpk.is_some() { None } else { settings.steam_path_for(defaults).cloned() });
+    let game = resolve_game(requested_game, ggpk.as_deref(), steam.as_deref(), None);
+    let patch = install_root(ggpk.as_deref(), steam.as_deref()).as_deref().and_then(crate::data_export::detect_version);
+    let (reader, steam_loader, index) = open_source(ggpk, steam, None, game)?;
+    let files = GameFiles::new(reader, Arc::new(index), steam_loader, None);
+    keep_tables(&files, game, patch.as_deref());
+
+    let found = exe_formulas::read_from(&crate::dat::exe_layout::ClientFile::new(&files), &schema, game)?;
+    println!("{} {}: {} derived stats, {} GameConstants located", game.label(), patch.as_deref().unwrap_or("(patch unknown)"), found.derived.len(), found.constants);
+    for f in &found.formulas {
+        println!("\n{}", f.name);
+        match &f.problem {
+            Some(problem) => println!("    Not read: {}", problem),
+            None => {
+                println!("    {}", f.text());
+                let cases: Vec<String> = f.cases.iter().map(|(when, value)| format!("with {}: {}", when, value)).collect();
+                let cases = if cases.is_empty() { String::new() } else { format!("; {}", cases.join("; ")) };
+                println!("    Checked on {} inputs, at RVA {:#x}{}", f.checked, f.at.unwrap_or(0), cases);
+            }
+        }
+    }
+    if let Some(text) = stat {
+        let matches: Vec<_> = found.derived.iter().filter(|(id, _)| id.contains(&text)).collect();
+        println!("\n{} derived stat(s) matching {:?}", matches.len(), text);
+        for (id, calc) in matches {
+            println!("    {} (RVA {:#x})", id, calc.at);
+            if !calc.reads.is_empty() {
+                println!("        reads {}", calc.reads.join(", "));
+            }
+            if !calc.constants.is_empty() {
+                println!("        constants {}", calc.constants.join(", "));
+            }
+            if !calc.literals.is_empty() {
+                println!("        numbers {}", calc.literals.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", "));
+            }
+        }
+    }
+    let Some(version) = patch else { return Ok(()) };
+    match crate::dat::table_store::previous(game, &version).and_then(|old| exe_formulas::kept(game, &old).map(|f| (old, f))) {
+        Some((old, before)) => {
+            let moved = exe_formulas::changes(&before, &found);
+            println!("\nSince {}: {}", old, if moved.is_empty() { "no change" } else { "" });
+            for line in moved {
+                println!("    {}", line);
+            }
+        }
+        None => println!("\nNo earlier patch's formulas are kept to compare with"),
+    }
+    match exe_formulas::keep(game, &version, &found) {
+        Ok(path) => println!("Kept in {}", path.display()),
+        Err(e) => println!("Could not keep the formulas: {}", e),
+    }
+    Ok(())
 }
 
 /// Parses `lint` arguments: checks the schema's own claims against the game

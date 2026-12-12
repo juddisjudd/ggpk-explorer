@@ -2,6 +2,7 @@
 
 mod ggpk;
 mod dat;
+mod calc;
 mod ooz;
 pub mod bundles;
 mod ui;
@@ -85,6 +86,20 @@ fn main() -> eframe::Result<()> {
         }
         Some("lint") => {
             if let Err(e) = cli::run_lint(&args[2..]) {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Some("calc") => {
+            if let Err(e) = cli::run_calc(&args[2..]) {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Some("formulas") => {
+            if let Err(e) = cli::run_formulas(&args[2..]) {
                 eprintln!("{}", e);
                 std::process::exit(1);
             }

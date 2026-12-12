@@ -4,7 +4,8 @@
 //! community schema describes those tables again.
 
 use crate::dat::analysis::check_fit;
-use crate::dat::exe_layout::{self, ClientLayouts};
+use crate::dat::exe_formulas;
+use crate::dat::exe_layout::{self, ClientFile, ClientLayouts};
 use crate::dat::overrides::Overrides;
 use crate::dat::reader::DatReader;
 use crate::dat::refit::{is_refit, refit_file, repair_from_client, RefitError};
@@ -44,6 +45,10 @@ pub struct Report {
     pub new_disputes: Option<Vec<String>>,
     /// Tables whose rows are not the size the client expects: the client is from another patch.
     pub mismatched: usize,
+    /// How many of the named formulas were read out of the game client, of how many, or why none were.
+    pub formulas: Option<Result<(usize, usize), String>>,
+    /// What moved in the client's formulas since `previous`; `None` when that patch's were never read.
+    pub formula_changes: Option<Vec<String>>,
 }
 
 impl Report {
@@ -74,6 +79,9 @@ impl Report {
         }
         if !self.retired.is_empty() {
             line.push_str(&format!(", {} re-fit(s) retired", self.retired.len()));
+        }
+        if let Some(moved) = self.formula_changes.as_ref().filter(|m| !m.is_empty()) {
+            line.push_str(&format!(", {} change(s) in the client's formulas", moved.len()));
         }
         if !self.disputed.is_empty() {
             line.push_str(&format!(", {} read differently by the client", self.disputed.len()));
@@ -122,6 +130,16 @@ impl Report {
             out.push(format!("  the client reads {} differently{}:", name, new));
             out.extend(found.iter().map(|line| format!("    {}", line)));
         }
+        match &self.formulas {
+            Some(Ok((read, named))) => out.push(format!("Read {} of {} named formulas out of the game client", read, named)),
+            Some(Err(why)) => out.push(format!("No formulas from the game client: {}", why)),
+            None => {}
+        }
+        match (&self.formula_changes, &self.previous) {
+            (Some(moved), Some(before)) if moved.is_empty() => out.push(format!("  none moved since {}", before)),
+            (Some(moved), _) => out.extend(moved.iter().map(|line| format!("  {}", line))),
+            _ => {}
+        }
         out
     }
 
@@ -141,6 +159,10 @@ impl Report {
             "client_mismatched": self.mismatched,
             "disputed": self.disputed.iter().map(|(n, found)| serde_json::json!({ "table": n, "findings": found })).collect::<Vec<_>>(),
             "disputed_new": self.new_disputes,
+            "formulas_read": self.formulas.as_ref().and_then(|f| f.as_ref().ok()).map(|f| f.0),
+            "formulas_named": self.formulas.as_ref().and_then(|f| f.as_ref().ok()).map(|f| f.1),
+            "formulas_error": self.formulas.as_ref().and_then(|f| f.as_ref().err()),
+            "formula_changes": self.formula_changes,
         })
     }
 
@@ -153,6 +175,11 @@ impl Report {
             (Some(n), _) => Some(Ok(n as usize)),
             (None, Some(why)) => Some(Err(why.to_string())),
             (None, None) => None,
+        };
+        let formulas = match (value["formulas_read"].as_u64(), value["formulas_named"].as_u64(), value["formulas_error"].as_str()) {
+            (Some(read), Some(named), _) => Some(Ok((read as usize, named as usize))),
+            (_, _, Some(why)) => Some(Err(why.to_string())),
+            _ => None,
         };
         Some(Report {
             version: value["version"].as_str()?.to_string(),
@@ -169,6 +196,8 @@ impl Report {
             disputed: rows("disputed").iter().map(|r| (table(r), texts(&r["findings"]))).collect(),
             new_disputes: value["disputed_new"].as_array().map(|_| texts(&value["disputed_new"])),
             mismatched: value["client_mismatched"].as_u64().unwrap_or(0) as usize,
+            formulas,
+            formula_changes: value["formula_changes"].as_array().map(|_| texts(&value["formula_changes"])),
         })
     }
 
@@ -230,10 +259,17 @@ pub fn run(
     let previous = table_store::previous(game, version);
     let old = previous.as_deref().and_then(|v| StoredTables::open(game, v));
     let old = previous.zip(old.as_ref().map(|o| o as &dyn FileSource));
-    let client = exe_layout::for_patch(files, game, version);
+    let exe = ClientFile::new(files);
+    let client = exe_layout::layouts_for(&exe, game, version);
     let mut report = check(&tables, game, version, community, overrides_path, write, old, client.as_ref().ok())?;
     report.kept = kept;
     report.client = Some(client.map(|c| c.tables.len()));
+    let formulas = exe_formulas::for_patch(&exe, community, game, version);
+    if let Ok(now) = &formulas {
+        let before = report.previous.as_deref().and_then(|v| exe_formulas::kept(game, v));
+        report.formula_changes = before.map(|before| exe_formulas::changes(&before, now));
+    }
+    report.formulas = Some(formulas.map(|f| (f.formulas.iter().filter(|f| f.problem.is_none()).count(), f.formulas.len())));
     report.compare_with_previous(game);
     let record = report_path(game, version);
     if let Some(dir) = record.parent() {
@@ -413,6 +449,8 @@ mod tests {
             disputed: vec![("NPCTalk".to_string(), vec!["byte 300: the client reads a key to WorldAreas".to_string()])],
             new_disputes: Some(Vec::new()),
             mismatched: 2,
+            formulas: Some(Ok((2, 3))),
+            formula_changes: Some(vec!["Hit chance: b was 0.3, now 0.25".to_string()]),
         };
         let back = Report::from_json(&report.to_json()).unwrap();
         assert_eq!(back.lines(), Report { kept: None, ..report }.lines());
@@ -420,6 +458,7 @@ mod tests {
         assert_eq!(back.new_disputes, Some(Vec::new()));
         assert!(back.headline().contains("1 re-fitted from 0.5.5.3, 1 repaired from the game client"), "{}", back.headline());
         assert!(back.headline().ends_with("1 read differently by the client (none new since 0.5.5.3)"), "{}", back.headline());
+        assert!(back.lines().ends_with(&["Read 2 of 3 named formulas out of the game client".to_string(), "  Hit chance: b was 0.3, now 0.25".to_string()]));
     }
 
     #[test]
@@ -452,6 +491,7 @@ mod tests {
         let report = Report::from_json(&old).unwrap();
         assert_eq!(report.broken, vec!["MapDeviceLayouts".to_string()]);
         assert!(report.client.is_none() && report.disputed.is_empty() && report.new_disputes.is_none());
+        assert!(report.formulas.is_none() && report.formula_changes.is_none());
     }
 }
 

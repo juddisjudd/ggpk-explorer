@@ -1,11 +1,12 @@
 //! Table layouts read out of the game client, which hard-codes every table's row size and pointer columns.
 
+use crate::dat::client_image::{le16, Image};
 use crate::dat::reader::get_column_size;
 use crate::dat::schema::{Column, Table, TableReference};
 use crate::dat::table_store;
 use crate::data_export::source::GameFiles;
 use crate::settings::Game;
-use iced_x86::{Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
+use iced_x86::{Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,6 @@ const ROW_SUFFIX: [u8; 10] = [b'_', 0, b'R', 0, b'o', 0, b'w', 0, 0, 0];
 const VOLATILE: [Register; 7] = [Register::RAX, Register::RCX, Register::RDX, Register::R8, Register::R9, Register::R10, Register::R11];
 // The small PathOfExile_x64.exe beside the client is only a launcher.
 const MIN_CLIENT_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_FUNCTION_BYTES: u32 = 1 << 20;
 const MAX_GETTER_BYTES: u32 = 0x400;
 const MAX_HELPER_BYTES: u32 = 0x200;
 const MAX_PATH_UNITS: usize = 260;
@@ -182,6 +182,33 @@ pub fn client_binary(root: &Path) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
+/// The game client, from the install or else the patch's on the CDN, fetched at most once however many readers ask.
+pub struct ClientFile<'f> {
+    files: &'f GameFiles,
+    bytes: std::cell::OnceCell<Result<Vec<u8>, String>>,
+}
+
+impl<'f> ClientFile<'f> {
+    pub fn new(files: &'f GameFiles) -> Self {
+        Self { files, bytes: std::cell::OnceCell::new() }
+    }
+
+    pub fn files(&self) -> &'f GameFiles {
+        self.files
+    }
+
+    pub fn bytes(&self) -> Result<&[u8], String> {
+        let fetched = self.bytes.get_or_init(|| match self.files.install_root().as_deref().and_then(client_binary) {
+            Some(exe) => std::fs::read(&exe).map_err(|e| format!("{}: {}", exe.display(), e)),
+            None => {
+                let cdn = self.files.cdn.as_ref().ok_or("no game client beside this install")?;
+                cdn.fetch_client().map_err(|e| e.to_string())
+            }
+        });
+        fetched.as_deref().map_err(|e| e.clone())
+    }
+}
+
 /// The layouts kept beside a patch's tables.
 pub fn kept(game: Game, version: &str) -> Option<ClientLayouts> {
     serde_json::from_str(&std::fs::read_to_string(stored_path(game, version)).ok()?).ok()
@@ -189,18 +216,16 @@ pub fn kept(game: Game, version: &str) -> Option<ClientLayouts> {
 
 /// A patch's layouts: the kept copy, else read from the client in the install or on the CDN and kept.
 pub fn for_patch(files: &GameFiles, game: Game, version: &str) -> Result<ClientLayouts, String> {
+    layouts_for(&ClientFile::new(files), game, version)
+}
+
+/// [`for_patch`] with a client another reader may already have fetched.
+pub fn layouts_for(client: &ClientFile, game: Game, version: &str) -> Result<ClientLayouts, String> {
     let path = stored_path(game, version);
     if let Some(kept) = kept(game, version) {
         return Ok(kept);
     }
-    let binary = match files.install_root().as_deref().and_then(client_binary) {
-        Some(exe) => std::fs::read(&exe).map_err(|e| format!("{}: {}", exe.display(), e))?,
-        None => {
-            let cdn = files.cdn.as_ref().ok_or("no game client beside this install")?;
-            cdn.fetch_client().map_err(|e| e.to_string())?
-        }
-    };
-    let layouts = ClientLayouts::read(&binary)?;
+    let layouts = ClientLayouts::read(client.bytes()?)?;
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -291,98 +316,8 @@ impl ClientLayouts {
     }
 }
 
-fn le16(data: &[u8], at: usize) -> Option<u16> {
-    data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn le32(data: &[u8], at: usize) -> Option<u32> {
-    data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-struct Section {
-    rva: u32,
-    len: u32,
-    file: u32,
-    code: bool,
-}
-
-struct Image<'a> {
-    data: &'a [u8],
-    sections: Vec<Section>,
-    /// `.pdata`: each function's start, end and unwind record.
-    functions: Vec<(u32, u32, u32)>,
-}
-
-impl<'a> Image<'a> {
-    fn parse(data: &'a [u8]) -> Result<Self, String> {
-        let bad = || "not a 64-bit Windows program".to_string();
-        let pe = le32(data, 0x3C).ok_or_else(bad)? as usize;
-        let optional = pe + 24;
-        if data.get(pe..pe + 4) != Some(b"PE\0\0".as_slice()) || le16(data, pe + 4) != Some(0x8664) || le16(data, optional) != Some(0x20B) {
-            return Err(bad());
-        }
-        let count = le16(data, pe + 6).ok_or_else(bad)? as usize;
-        let first = optional + le16(data, pe + 20).ok_or_else(bad)? as usize;
-        let sections = (0..count)
-            .map(|i| {
-                let at = first + i * 40;
-                Some(Section { rva: le32(data, at + 12)?, len: le32(data, at + 16)?, file: le32(data, at + 20)?, code: le32(data, at + 36)? & 0x2000_0000 != 0 })
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(bad)?;
-        let mut image = Image { data, sections, functions: Vec::new() };
-        let exceptions = optional + 112 + 3 * 8;
-        let (rva, len) = (le32(data, exceptions).ok_or_else(bad)?, le32(data, exceptions + 4).ok_or_else(bad)?);
-        let start = image.offset(rva).ok_or_else(bad)?;
-        image.functions = (0..len as usize / 12)
-            .filter_map(|i| {
-                let at = start + i * 12;
-                Some((le32(data, at)?, le32(data, at + 4)?, le32(data, at + 8)?))
-            })
-            .collect();
-        Ok(image)
-    }
-
-    fn offset(&self, rva: u32) -> Option<usize> {
-        let s = self.sections.iter().find(|s| rva >= s.rva && rva - s.rva < s.len)?;
-        Some(s.file as usize + (rva - s.rva) as usize).filter(|at| *at < self.data.len())
-    }
-
-    fn bytes(&self, section: &Section) -> &'a [u8] {
-        let start = (section.file as usize).min(self.data.len());
-        &self.data[start..(start + section.len as usize).min(self.data.len())]
-    }
-
-    /// The function holding `rva`, following chained unwind records back to the function they continue.
-    fn function(&self, rva: u32) -> Option<(u32, u32)> {
-        let mut i = self.functions.partition_point(|f| f.0 <= rva).checked_sub(1)?;
-        if rva >= self.functions[i].1 {
-            return None;
-        }
-        for _ in 0..8 {
-            let Some(unwind) = self.offset(self.functions[i].2) else { break };
-            let (Some(flags), Some(codes)) = (self.data.get(unwind), self.data.get(unwind + 2)) else { break };
-            if (flags >> 3) & 4 == 0 {
-                break;
-            }
-            let Some(parent) = le32(self.data, unwind + 4 + ((*codes as usize + 1) & !1) * 2) else { break };
-            match self.functions.binary_search_by_key(&parent, |f| f.0) {
-                Ok(found) => i = found,
-                Err(_) => break,
-            }
-        }
-        Some((self.functions[i].0, self.functions[i].1))
-    }
-
-    /// Instructions addressed by RVA, so every branch and RIP-relative target is an RVA too.
-    fn decode(&self, begin: u32, end: u32) -> Vec<Instruction> {
-        let Some(start) = self.offset(begin) else { return Vec::new() };
-        let len = end.saturating_sub(begin).min(MAX_FUNCTION_BYTES) as usize;
-        let Some(code) = self.data.get(start..start + len) else { return Vec::new() };
-        Decoder::with_ip(64, code, begin as u64, DecoderOptions::NONE).into_iter().collect()
-    }
-
-    fn wide_string(&self, rva: u32) -> Option<String> {
+impl Image<'_> {
+    pub(crate) fn wide_string(&self, rva: u32) -> Option<String> {
         let start = self.offset(rva)?;
         let units: Vec<u16> = (0..MAX_PATH_UNITS).map_while(|i| le16(self.data, start + i * 2)).take_while(|u| *u != 0).collect();
         units.iter().all(|u| (0x20..0x7F).contains(u)).then(|| units.iter().map(|u| *u as u8 as char).collect())
@@ -419,23 +354,6 @@ impl<'a> Image<'a> {
                     out.push(candidates);
                 }
                 at += ROW_SUFFIX.len();
-            }
-        }
-        out
-    }
-
-    /// Where code names each target through a RIP-relative displacement.
-    fn references(&self, targets: &HashSet<u32>) -> HashMap<u32, Vec<u32>> {
-        let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
-        let (Some(low), Some(high)) = (targets.iter().min().copied(), targets.iter().max().copied()) else { return out };
-        for section in self.sections.iter().filter(|s| s.code) {
-            let code = self.bytes(section);
-            for (i, window) in code.windows(4).enumerate() {
-                let rel = i32::from_le_bytes([window[0], window[1], window[2], window[3]]) as i64;
-                let target = section.rva as i64 + i as i64 + 4 + rel;
-                if target >= low as i64 && target <= high as i64 && targets.contains(&(target as u32)) {
-                    out.entry(target as u32).or_default().push(section.rva + i as u32);
-                }
             }
         }
         out
@@ -1059,8 +977,9 @@ mod real_data_tests {
 #[cfg(test)]
 mod machine_code_tests {
     use super::*;
+    use crate::dat::client_image::Section;
     use iced_x86::code_asm::*;
-    use iced_x86::BlockEncoderOptions;
+    use iced_x86::{BlockEncoderOptions, Decoder, DecoderOptions};
 
     const BASE: u64 = 0x1000;
 
@@ -1208,8 +1127,9 @@ mod machine_code_tests {
         let at = |label: &CodeLabel| built.label_ip(label).unwrap() as u32;
         let code = &built.inner.code_buffer;
         let image = Image {
+            base: 0,
             data: code,
-            sections: vec![Section { rva: BASE as u32, len: code.len() as u32, file: 0, code: true }],
+            sections: vec![Section { rva: BASE as u32, len: code.len() as u32, memory: code.len() as u32, file: 0, code: true }],
             functions: vec![(at(&getter), at(&helper), at(&unwind)), (at(&helper), at(&fixup), at(&unwind)), (at(&fixup), at(&path), at(&unwind))],
         };
         let mut fixups = Fixups { image: &image, getters: HashMap::new(), helpers: HashMap::new(), sizes: [("stats".to_string(), 106)].into() };
