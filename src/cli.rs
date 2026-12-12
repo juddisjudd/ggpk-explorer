@@ -136,6 +136,8 @@ EXPORT-TREE OPTIONS:
     game's keyword links and the keyword popups they reach.
     -o, --out <DIR>        Output folder (default: ./pob-tree)
         --only <A,B,...>   Run only these modules (tree, ruthless, assets)
+        --campaign-rewards Keep PoE 2's campaign reward passives on the tree (free nodes, choices as
+                           options), as the game shows them; PoB's own tree leaves them to its config
     -l, --list             List module names and exit
     Plus --ggpk / --steam / --cdn / --schema / --flat / --version / --poe1 / --poe2 as above.
 
@@ -344,6 +346,8 @@ fn run_export_command(args: &[String], kind: DataKind) -> Result<(), String> {
             "--images" => options.images = true,
             "--trade-stats" => options.trade_stats = true,
             "--flat" => options.flat = true,
+            "--campaign-rewards" if kind != DataKind::Tree => return Err(format!("{} applies to export-tree only", arg)),
+            "--campaign-rewards" => options.campaign_rewards = true,
             "--zst" => options.zst = true,
             "--strip-null" => options.strip_null = true,
             "--version" => options.version = Some(value(&mut i)?),

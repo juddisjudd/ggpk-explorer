@@ -891,6 +891,14 @@ struct Lookups {
     ascendancy_overrides: HashMap<usize, Ref>,
     ascendancy_by_name: HashMap<String, Ref>,
     variants: HashMap<usize, Vec<usize>>,
+    campaign: HashMap<usize, Campaign>,
+}
+
+/// A campaign reward's row in PassiveSkillQuestStaticRewards: where it is earned, when, and the art the passive screen draws for it.
+struct Campaign {
+    hint: String,
+    unlock: String,
+    icon: String,
 }
 
 impl Lookups {
@@ -942,6 +950,22 @@ impl Lookups {
                 }
             }
         }
+        let mut campaign = HashMap::new();
+        if let Some(table) = ctx.options.campaign_rewards.then(|| ctx.optional_table("PassiveSkillQuestStaticRewards")).flatten() {
+            let passive = table.require(&["PassiveSkill1", "PassiveSkill"])?;
+            let unlock = table.column_or_after(&["UnlockText"], "QuestFlag1", 1);
+            let hint = table.column_or_after(&["QuestText"], "QuestFlag2", 1);
+            let icon = table.column_or_after(&["Icon"], "QuestFlag2", 3);
+            let text = |row: &Row<'_>, col: Option<usize>| match col.and_then(|c| row.cell(c)) {
+                Some(crate::dat::reader::DatValue::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            for row in table.rows() {
+                if let Some(p) = row.key(passive) {
+                    campaign.entry(p).or_insert(Campaign { hint: text(&row, hint), unlock: text(&row, unlock), icon: text(&row, icon) });
+                }
+            }
+        }
         Ok(Self {
             blight_results,
             blight_recipes,
@@ -950,8 +974,25 @@ impl Lookups {
             ascendancy_overrides: overrides("AscendancyPassiveSkillOverrides")?,
             ascendancy_by_name,
             variants,
+            campaign,
         })
     }
+}
+
+/// A campaign reward's icon as the passive screen draws it, allocated and not, under the allocated texture's name.
+fn campaign_art(b: &Builder, reward: &Campaign) -> Result<Option<String>, String> {
+    if reward.icon.is_empty() {
+        return Ok(None);
+    }
+    let allocated = b.ui_path(&reward.icon)?;
+    let unallocated = b.ui_path(&format!("{}Unallocated", reward.icon)).unwrap_or_else(|_| allocated.clone());
+    b.add(SKILLS, &allocated, "normalActive", None);
+    b.add(SKILLS_DISABLED, &unallocated, "normalInactive", Some(&allocated));
+    Ok(Some(allocated))
+}
+
+fn reminder(reward: &Campaign) -> Vec<&str> {
+    [reward.hint.as_str(), reward.unlock.as_str()].into_iter().filter(|line| !line.is_empty()).collect()
 }
 
 /// Everything the script sets on a node that has a PassiveSkills row.
@@ -976,10 +1017,13 @@ fn fill_node(
         return Ok(false);
     }
     // Campaign rewards: PoB applies them from its Quest Rewards config, and GGG's export leaves them out.
-    if c.free.is_some_and(|col| row.bool(col)) && c.quest_flag.is_some_and(|col| row.key(col).is_some()) {
+    let campaign_reward = c.free.is_some_and(|col| row.bool(col)) && c.quest_flag.is_some_and(|col| row.key(col).is_some());
+    if campaign_reward && !b.ctx.options.campaign_rewards {
         return Ok(false);
     }
-    let icon = row.string(c.icon);
+    let campaign = lookups.campaign.get(&row.index).filter(|_| campaign_reward);
+    let campaign_icon = campaign.map(|reward| campaign_art(b, reward)).transpose()?.flatten();
+    let icon = campaign_icon.clone().unwrap_or_else(|| row.string(c.icon));
     node.set("name", escape_ggg_string(&name)).set("stringId", row.str(c.id)).set("icon", icon.as_str());
     let flavour = row.str(c.flavour);
     if !flavour.is_empty() {
@@ -1003,7 +1047,7 @@ fn fill_node(
         node.set("isJewelSocket", true);
         b.add(SKILLS, &icon, "socketActive", None);
         b.add(SKILLS_DISABLED, &icon, "socketInactive", None);
-    } else {
+    } else if campaign_icon.is_none() {
         b.add(SKILLS, &icon, "normalActive", None);
         b.add(SKILLS_DISABLED, &icon, "normalInactive", None);
     }
@@ -1083,25 +1127,35 @@ fn fill_node(
     }
     node.set("stats", Table::list(stat_lines(b, row)));
     let variants = c.variant_type.and_then(|col| row.key(col)).and_then(|kind| lookups.variants.get(&kind));
-    if let (Some(variants), false, Some(_)) = (variants, attribute, &ascendancy) {
+    if let (Some(variants), false, true) = (variants, attribute, ascendancy.is_some() || campaign_reward) {
         let (active, inactive) = if notable { ("notableActive", "notableInactive") } else { ("normalActive", "normalInactive") };
         let options: Vec<Table> = variants
             .iter()
             .filter_map(|&i| b.passives.row(i))
             .filter(|v| !is_dnt(v.str(c.name)))
             .map(|v| {
-                let icon = v.string(c.icon);
-                b.add(SKILLS, &icon, active, None);
-                b.add(SKILLS_DISABLED, &icon, inactive, None);
+                let option_reward = lookups.campaign.get(&v.index).filter(|_| campaign_reward);
+                let icon = match option_reward.map(|reward| campaign_art(b, reward)).transpose()?.flatten() {
+                    Some(icon) => icon,
+                    None => {
+                        let icon = v.string(c.icon);
+                        b.add(SKILLS, &icon, active, None);
+                        b.add(SKILLS_DISABLED, &icon, inactive, None);
+                        icon
+                    }
+                };
                 let mut option = Table::new();
                 option
                     .set("effectId", v.int(c.graph_id))
                     .set("name", escape_ggg_string(v.str(c.name)))
                     .set("icon", icon.as_str())
                     .set("stats", Table::list(stat_lines(b, v)));
-                option
+                if let Some(reward) = option_reward.or(campaign) {
+                    option.set("reminderText", Table::list(reminder(reward)));
+                }
+                Ok(option)
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         if !options.is_empty() {
             node.set("isMultipleChoiceVariant", true).set("options", Table::list(options));
         }
@@ -1188,6 +1242,12 @@ fn fill_node(
     }
     if c.free.is_some_and(|col| row.bool(col)) {
         node.set("isFreeAllocate", true);
+    }
+    if campaign_reward {
+        node.set("isCampaignReward", true);
+        if let Some(reward) = campaign {
+            node.set("reminderText", Table::list(reminder(reward)));
+        }
     }
     if c.apply_to_armour.is_some_and(|col| row.bool_at(col)) {
         node.set("applyToArmour", true);

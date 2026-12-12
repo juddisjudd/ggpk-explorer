@@ -40,6 +40,8 @@ pub struct DataExportOptions {
     pub table_formats: crate::table_export::Formats,
     /// Compress locale packs with zstd (`.json.zst`).
     pub zst: bool,
+    /// Keep PoE 2's campaign reward passives on the tree, where the game shows them, instead of leaving them to PoB's config.
+    pub campaign_rewards: bool,
 }
 
 impl DataExportOptions {

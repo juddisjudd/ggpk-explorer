@@ -139,6 +139,7 @@ impl DataExportWindow {
             strip_null: self.strip_null && matches!(self.kind, ExportKind::Semantic | ExportKind::Tables),
             table_formats: self.table_formats,
             zst: false,
+            campaign_rewards: false,
         }
     }
 
