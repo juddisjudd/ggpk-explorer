@@ -47,6 +47,15 @@ const LEGION_ART: [&str; 13] = [
     "Art/2DArt/UIImages/InGame/PassiveSkillScreenVaalJewelCircle2",
 ];
 
+/// Prospero's Blade's two coin sockets: the passive screen names this art itself, no table points to it.
+const PROSPERO_COIN_ART: [&str; 5] = [
+    "Art/2DArt/UIImages/InGame/AssassinCoinPassiveSkillScreenJewelSocketNormal",
+    "Art/2DArt/UIImages/InGame/AssassinCoinPassiveSkillScreenJewelSocketCanAllocate",
+    "Art/2DArt/UIImages/InGame/AssassinCoinPassiveSkillScreenJewelSocketActive",
+    "Art/2DArt/UIImages/InGame/SocketedShadowProsperosCoin1",
+    "Art/2DArt/UIImages/InGame/SocketedShadowProsperosCoin2",
+];
+
 /// The connection art cut into orbit PNGs, and the three states of each.
 const ORBIT_ART: [&str; 3] = ["Character", "CharacterAscendancy", "CharacterPlanned"];
 const ORBIT_STATES: [(&str, &str, &str); 3] =
@@ -452,6 +461,10 @@ fn build(ctx: &Ctx) -> Result<Built, String> {
     for art in LEGION_ART {
         let path = b.ui_path(art)?;
         b.add(LEGION, &path, "legion", Some(&path));
+    }
+    for art in PROSPERO_COIN_ART {
+        let path = b.ui_path(art)?;
+        b.add(JEWEL_SOCKETS, &path, "jewelpassive", Some(&path));
     }
 
     let ascendancy_table = ctx.table("Ascendancy")?;
