@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 use crate::dat::psg::PsgFile;
-use crate::skill_tree::atlas_node_db::{tree_context_for_graph_type, SkillGraphDatabase, SkillGraphNodeInfo};
+use crate::skill_tree::atlas_node_db::{tree_context_for_graph_type, SkillGraphDatabase, SkillGraphNodeInfo, ATLAS_MAIN_TREE_BACKDROPS};
 use crate::skill_tree::art::{
     is_connector_sheet, poe1_atlas_backdrop_layer_path, poe1_atlas_league_backdrop, poe1_atlas_league_offset,
     FrameArt, NodeFrameKind, SkillTreeArtSet, ATLAS_START, BACKGROUND_TILE, BREACH_BACKDROP, BREACH_START,
@@ -9,8 +9,7 @@ use crate::skill_tree::art::{
     POE1_ATLAS_LEGACY_BG_WORLD_SCALE, POE1_ATLAS_START_HEIGHT_HALF, POE1_ATLAS_WORMHOLE_ACTIVE_ICON,
     POE1_ATLAS_WORMHOLE_DEFAULT_ICON, POE1_ATLAS_WORMHOLE_FRAME_ACTIVE, POE1_ATLAS_WORMHOLE_FRAME_NORMAL,
     POE1_BASE_CLASS_ILLUSTRATIONS, POE1_BLIGHTED_ACTIVE, POE1_BLIGHTED_NORMAL, POE1_START_INACTIVE,
-    POE2_ATLAS_BG_TILE, POE2_ATLAS_GENERAL_START, POE2_ATLAS_MAIN_BG_ROOT_Y_OFFSET_FRAC,
-    POE2_ATLAS_MAIN_BG_WORLD_SCALE, POE2_ATLAS_SUBTREE_BG_DEFAULT_SCALE,
+    POE2_ATLAS_BG_TILE, POE2_ATLAS_GENERAL_START, POE2_ATLAS_SUBTREE_BG_DEFAULT_SCALE,
 };
 use crate::skill_tree::{poe1_atlas_kind, Poe1AtlasKind};
 use crate::skill_tree::geom;
@@ -1321,11 +1320,13 @@ impl<'a> PsgViewer<'a> {
             if info.atlas_subtree_background.is_some() {
                 continue;
             }
-            let Some(tex) = self.find_texture(crate::skill_tree::atlas_node_db::ATLAS_MAIN_TREE_BG_PATH) else { continue };
-            let orig = self.texture_orig_size(crate::skill_tree::atlas_node_db::ATLAS_MAIN_TREE_BG_PATH, tex);
-            let size = orig * POE2_ATLAS_MAIN_BG_WORLD_SCALE;
+            let Some((bg, tex)) = ATLAS_MAIN_TREE_BACKDROPS.iter().find_map(|b| self.find_texture(b.path).map(|t| (b, t))) else {
+                continue;
+            };
+            let orig = self.texture_orig_size(bg.path, tex);
+            let size = orig * bg.world_scale;
             let center = if let Some(rp) = node_pos(layout, &root) {
-                pos2(rp.x, rp.y - size.y * POE2_ATLAS_MAIN_BG_ROOT_Y_OFFSET_FRAC)
+                pos2(rp.x, rp.y - size.y * bg.root_y_offset_frac)
             } else if let Some(b) = bbox.get(&root) {
                 b.center()
             } else {

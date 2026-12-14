@@ -67,6 +67,7 @@ pub struct ExtraTables {
     pub character_attributes: Vec<String>,
     /// One sheet per ascendancy panel: the base game's and each bloodline's.
     pub ascendancy_panels: Vec<AscendancyPanel>,
+    pub atlas_main_backdrop: Option<&'static crate::skill_tree::atlas_node_db::MainTreeBackdrop>,
 }
 
 /// The art one ascendancy panel draws with, as PoE 1's tree export sheets it.
@@ -543,5 +544,7 @@ pub fn load(source: &TreeExportSource, db: &SkillGraphDatabase, psg_path: &str) 
         }
     }
 
+    out.atlas_main_backdrop =
+        crate::skill_tree::atlas_node_db::ATLAS_MAIN_TREE_BACKDROPS.iter().find(|b| source.resolve_texture(b.path).is_some());
     out
 }

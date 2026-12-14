@@ -99,7 +99,7 @@ pub fn collect_needed_texture_paths(
         }
         (1, false) => {
             paths.push(art::POE2_ATLAS_BG_TILE.to_string());
-            paths.push(atlas_node_db::ATLAS_MAIN_TREE_BG_PATH.to_string());
+            paths.extend(atlas_node_db::ATLAS_MAIN_TREE_BACKDROPS.iter().map(|b| b.path.to_string()));
             paths.push(art::POE2_ATLAS_GENERAL_START.to_string());
             for d in &db.decorators {
                 paths.push(d.background.clone());

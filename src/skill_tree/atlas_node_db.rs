@@ -260,6 +260,22 @@ pub fn tree_context_for_graph_type(graph_type: u8) -> &'static str {
 /// context mapping (also not reliably DAT-joinable).
 pub const ATLAS_MAIN_TREE_BG_PATH: &str =
     "art/textures/interface/2d/2dart/uiimages/ingame/atlasscreen/precursortheme/atlasmaintreebg.dds";
+pub const ATLAS_MAIN_TREE_BG2_PATH: &str =
+    "art/textures/interface/2d/2dart/uiimages/ingame/atlasscreen/precursortheme/atlasmaintreebg2.dds";
+
+#[derive(Debug)]
+pub struct MainTreeBackdrop {
+    pub path: &'static str,
+    pub side_px: f32,
+    pub world_scale: f32,
+    pub root_y_offset_frac: f32,
+}
+
+// 1.0 draws its smaller generic tree on atlasmaintreebg2 and keeps the old image; the scale and offset are fitted to the node sockets in its art.
+pub const ATLAS_MAIN_TREE_BACKDROPS: [MainTreeBackdrop; 2] = [
+    MainTreeBackdrop { path: ATLAS_MAIN_TREE_BG2_PATH, side_px: 3808.0, world_scale: 1.57, root_y_offset_frac: 0.395 },
+    MainTreeBackdrop { path: ATLAS_MAIN_TREE_BG_PATH, side_px: 3848.0, world_scale: 3.0, root_y_offset_frac: 0.403 },
+];
 
 /// The community schema bundles both PoE1 and PoE2 definitions for tables
 /// that exist in both games (distinguished by `validFor`: 1 or 2), with the

@@ -20,7 +20,9 @@ use crate::dat::psg::PsgFile;
 use crate::dat::schema::Schema;
 use crate::export::ExportStatus;
 use crate::ggpk::reader::GgpkReader;
-use crate::skill_tree::atlas_node_db::{tree_context_for_graph_type, SkillGraphDatabase, SkillGraphNodeInfo, ATLAS_MAIN_TREE_BG_PATH};
+use crate::skill_tree::atlas_node_db::{
+    tree_context_for_graph_type, MainTreeBackdrop, SkillGraphDatabase, SkillGraphNodeInfo, ATLAS_MAIN_TREE_BACKDROPS,
+};
 use crate::bundles::extract::{dds_path_candidates, decompress_bundle, extract_bundle_file_sync};
 use crate::skill_tree::art::{FrameArt, NodeFrameKind};
 use crate::skill_tree::layout::{self as skill_tree_layout, ASCENDANCY_PLATE_SIZE, CLASS_ILLUSTRATION_SIZE, CLASS_START_MOUNT_RADIUS, CLASS_START_RING_RADIUS, MAIN_CIRCLE_SIZE};
@@ -519,10 +521,13 @@ struct AtlasBackdrop {
     h: f64,
 }
 
-fn atlas_backdrops(psg: &PsgFile, db: &SkillGraphDatabase, calc: &HashMap<u32, NodeCalc>) -> Vec<AtlasBackdrop> {
-    use crate::skill_tree::art::{
-        POE2_ATLAS_MAIN_BG_ROOT_Y_OFFSET_FRAC, POE2_ATLAS_MAIN_BG_WORLD_SCALE, POE2_ATLAS_SUBTREE_BG_DEFAULT_SCALE,
-    };
+fn atlas_backdrops(
+    psg: &PsgFile,
+    db: &SkillGraphDatabase,
+    calc: &HashMap<u32, NodeCalc>,
+    main_bg: Option<&MainTreeBackdrop>,
+) -> Vec<AtlasBackdrop> {
+    use crate::skill_tree::art::POE2_ATLAS_SUBTREE_BG_DEFAULT_SCALE;
     if psg.graph_type == 2 {
         if calc.is_empty() {
             return Vec::new();
@@ -565,12 +570,13 @@ fn atlas_backdrops(psg: &PsgFile, db: &SkillGraphDatabase, calc: &HashMap<u32, N
                 });
             }
             None => {
-                let side = 3848.0 * POE2_ATLAS_MAIN_BG_WORLD_SCALE as f64;
+                let bg = main_bg.unwrap_or(&ATLAS_MAIN_TREE_BACKDROPS[1]);
+                let side = (bg.side_px * bg.world_scale) as f64;
                 out.push(AtlasBackdrop {
-                    sprite: format!("atlasBackground:{}", art_name(ATLAS_MAIN_TREE_BG_PATH)),
-                    path: ATLAS_MAIN_TREE_BG_PATH.to_string(),
+                    sprite: format!("atlasBackground:{}", art_name(bg.path)),
+                    path: bg.path.to_string(),
                     x: c.x,
-                    y: c.y - side * POE2_ATLAS_MAIN_BG_ROOT_Y_OFFSET_FRAC as f64,
+                    y: c.y - side * bg.root_y_offset_frac as f64,
                     w: side,
                     h: side,
                 });
@@ -1444,7 +1450,7 @@ pub fn build_tree(psg: &PsgFile, db: &SkillGraphDatabase, tables: &tables::Extra
         texture_paths.extend(c.images.iter().map(|(_, p)| p.clone()));
     }
 
-    let backdrops = atlas_backdrops(psg, db, &calc);
+    let backdrops = atlas_backdrops(psg, db, &calc, tables.atlas_main_backdrop);
     let mut atlas_extras: Vec<(String, String)> = Vec::new();
     let mut start_emblems: Vec<J> = Vec::new();
     let mut atlas_decorators: Vec<J> = Vec::new();
