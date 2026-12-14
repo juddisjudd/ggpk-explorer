@@ -395,9 +395,9 @@ impl ExplorerApp {
                                                     Ok(decompressed) => {
                                                         eprintln!("Parsing Decompressed Index...");
                                                         match crate::bundles::index::Index::read(&decompressed) {
-                                                            Ok(index) => {
+                                                            Ok(mut index) => {
                                                                 println!("Bundle Index parsing took {:?}", start_scan.elapsed());
-                                                                
+                                                                index.add_ggpk_streamed_textures(&reader);
 
                                                                 eprintln!("Saving Index to cache...");
                                                                 if let Err(e) = index.save_to_cache(&cache_path) {
@@ -612,6 +612,7 @@ impl ExplorerApp {
 
                 let mut index = crate::bundles::index::Index::read(&decompressed)
                     .map_err(|e| format!("Index parse error: {}", e))?;
+                steam.add_streamed_textures_to_index(&mut index);
 
                 // Path enrichment from dat files
                 if let Some(ref schema) = schema_for_enrich {

@@ -71,7 +71,9 @@ pub fn real_source() -> (crate::ggpk::reader::GgpkReader, crate::bundles::index:
     // A CLI run on a new patch deletes the cache, and only the GUI writes it back.
     let index = crate::bundles::index::Index::load_from_cache(&cache).unwrap_or_else(|_| {
         let record = reader.read_file_by_path("Bundles2/_.index.bin").unwrap().expect("the GGPK has no bundle index");
-        crate::cli::read_index_bundle(reader.get_data_slice(record.data_offset, record.data_length).unwrap()).unwrap()
+        let mut index = crate::cli::read_index_bundle(reader.get_data_slice(record.data_offset, record.data_length).unwrap()).unwrap();
+        index.add_ggpk_streamed_textures(&reader);
+        index
     });
     (reader, index)
 }

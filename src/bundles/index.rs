@@ -37,6 +37,9 @@ pub struct Index {
 /// `crate::bundles::steam::LOOSE_FILE_SENTINEL` (loose file on disk).
 pub const GGPK_LOOSE_FILE_SENTINEL: u32 = u32::MAX - 1;
 
+/// Since PoE 2 1.0 a streamed texture's full mips sit in one of these, best quality first, and the main index keeps only its `.dds.header` stub.
+const STREAMED_TEXTURE_INDEXES: [&str; 2] = ["_.index.high.bin", "_.index.low.bin"];
+
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum HashAlgorithm {
@@ -48,40 +51,10 @@ enum HashAlgorithm {
 impl Index {
     pub fn read(data: &[u8]) -> io::Result<Self> {
         let mut cursor = Cursor::new(data);
-        
+        let bundles = read_bundle_list(&mut cursor)?;
+        let mut files_map = read_file_list(&mut cursor)?;
+        println!("Index::read: Found {} files", files_map.len());
 
-        let bundle_count = read_i32(&mut cursor)?;
-        let mut bundles = Vec::with_capacity(bundle_count as usize);
-        
-        for _ in 0..bundle_count {
-            let name_len = read_i32(&mut cursor)?;
-            let mut name_buf = vec![0u8; name_len as usize];
-            cursor.read_exact(&mut name_buf)?;
-            let name = String::from_utf8_lossy(&name_buf).to_string();
-            
-            let uncompressed_size = read_u32(&mut cursor)?;
-            bundles.push(BundleInfo { name, uncompressed_size });
-        }
-        
-        let file_count = read_i32(&mut cursor)?;
-        println!("Index::read: Found {} files", file_count);
-        let mut files_map = HashMap::with_capacity(file_count as usize);
-        
-        for _ in 0..file_count {
-            let path_hash = read_u64(&mut cursor)?;
-            let bundle_index = read_u32(&mut cursor)?;
-            let file_offset = read_u32(&mut cursor)?;
-            let file_size = read_u32(&mut cursor)?;
-            
-            files_map.insert(path_hash, FileInfo { 
-                path_hash, 
-                bundle_index, 
-                file_offset, 
-                file_size,
-                path: String::new(),
-            });
-        }
-        
         let directory_count = read_i32(&mut cursor)?;
         let mut directories = Vec::with_capacity(directory_count as usize);
         
@@ -169,6 +142,60 @@ impl Index {
                 path,
             });
             added += 1;
+        }
+        added
+    }
+
+    /// Adds the full textures of the first streamed-texture index whose bundles are installed; `read` gives a `Bundles2` file's stored bytes.
+    pub fn add_streamed_textures(&mut self, read: impl Fn(&str) -> Option<Vec<u8>>, has_bundle: impl Fn(&str) -> bool) -> usize {
+        for name in STREAMED_TEXTURE_INDEXES {
+            let Some(stored) = read(name) else { continue };
+            let (bundles, files) = match read_streamed_index(&stored) {
+                Ok(streamed) => streamed,
+                Err(e) => {
+                    println!("Could not read Bundles2/{}: {}", name, e);
+                    continue;
+                }
+            };
+            if !bundles.first().is_some_and(|bundle| has_bundle(&bundle.name)) {
+                continue;
+            }
+            let added = self.name_streamed_textures(bundles, files);
+            println!("Added {} streamed textures from Bundles2/{}", added, name);
+            return added;
+        }
+        0
+    }
+
+    pub fn add_ggpk_streamed_textures(&mut self, reader: &crate::ggpk::reader::GgpkReader) -> usize {
+        let record = |path: String| reader.read_file_by_path(&path).ok().flatten();
+        self.add_streamed_textures(
+            |name| record(format!("Bundles2/{}", name)).and_then(|r| reader.get_data_slice(r.data_offset, r.data_length).ok().map(<[u8]>::to_vec)),
+            |bundle| record(format!("Bundles2/{}.bundle.bin", bundle)).is_some(),
+        )
+    }
+
+    /// The streamed index lists no paths, so each texture takes the name of the `.dds.header` stub beside it.
+    fn name_streamed_textures(&mut self, bundles: Vec<BundleInfo>, files: HashMap<u64, FileInfo>) -> usize {
+        let first_bundle = self.bundles.len() as u32;
+        self.bundles.extend(bundles);
+        let named: Vec<(u64, String)> = self
+            .files
+            .values()
+            .filter_map(|f| {
+                let stub = f.path.len().checked_sub(".header".len())?;
+                if !f.path.get(stub.checked_sub(".dds".len())?..)?.eq_ignore_ascii_case(".dds.header") {
+                    return None;
+                }
+                let path = &f.path[..stub];
+                let hash = murmur_hash64a(path.to_ascii_lowercase().as_bytes());
+                (files.contains_key(&hash) && !self.files.contains_key(&hash)).then(|| (hash, path.to_string()))
+            })
+            .collect();
+        let added = named.len();
+        for (hash, path) in named {
+            let streamed = &files[&hash];
+            self.files.insert(hash, FileInfo { bundle_index: first_bundle + streamed.bundle_index, path, ..streamed.clone() });
         }
         added
     }
@@ -380,6 +407,39 @@ pub fn fnv1a64(key: &[u8]) -> u64 {
 }
 
 
+fn read_bundle_list<R: Read>(reader: &mut R) -> io::Result<Vec<BundleInfo>> {
+    let count = read_i32(reader)?;
+    let mut bundles = Vec::with_capacity(count.max(0) as usize);
+    for _ in 0..count {
+        let mut name = vec![0u8; read_i32(reader)?.max(0) as usize];
+        reader.read_exact(&mut name)?;
+        let uncompressed_size = read_u32(reader)?;
+        bundles.push(BundleInfo { name: String::from_utf8_lossy(&name).to_string(), uncompressed_size });
+    }
+    Ok(bundles)
+}
+
+fn read_file_list<R: Read>(reader: &mut R) -> io::Result<HashMap<u64, FileInfo>> {
+    let count = read_i32(reader)?;
+    let mut files = HashMap::with_capacity(count.max(0) as usize);
+    for _ in 0..count {
+        let path_hash = read_u64(reader)?;
+        let bundle_index = read_u32(reader)?;
+        let file_offset = read_u32(reader)?;
+        let file_size = read_u32(reader)?;
+        files.insert(path_hash, FileInfo { path_hash, bundle_index, file_offset, file_size, path: String::new() });
+    }
+    Ok(files)
+}
+
+/// A streamed-texture index is stored as a bundle and holds only the bundle and file lists, with no paths.
+fn read_streamed_index(stored: &[u8]) -> io::Result<(Vec<BundleInfo>, HashMap<u64, FileInfo>)> {
+    let mut cursor = Cursor::new(stored);
+    let data = crate::bundles::bundle::Bundle::read_header(&mut cursor)?.decompress(&mut cursor)?;
+    let mut cursor = Cursor::new(&data[..]);
+    Ok((read_bundle_list(&mut cursor)?, read_file_list(&mut cursor)?))
+}
+
 fn read_i32<R: Read>(reader: &mut R) -> io::Result<i32> {
     let mut buf = [0u8; 4];
     reader.read_exact(&mut buf)?;
@@ -413,5 +473,35 @@ impl Index {
         self.files.retain(|_, f| !is_shader_cache_path(&f.path));
         self.files.shrink_to_fit();
         before - self.files.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, bundle_index: u32) -> FileInfo {
+        let path_hash = murmur_hash64a(path.to_ascii_lowercase().as_bytes());
+        FileInfo { path_hash, bundle_index, file_offset: 7, file_size: 9, path: path.to_string() }
+    }
+
+    #[test]
+    fn streamed_textures_take_their_stubs_names() {
+        let stub = file("art/a_colour.dds.header", 0);
+        let other = file("art/b.txt", 0);
+        let mut index = Index {
+            bundles: vec![BundleInfo { name: "Tiny.V0".to_string(), uncompressed_size: 1 }],
+            files: [(stub.path_hash, stub), (other.path_hash, other)].into_iter().collect(),
+        };
+        let full = file("art/a_colour.dds", 1);
+        let unnamed = file("art/minimap.dds", 0);
+        let streamed = [(full.path_hash, FileInfo { path: String::new(), ..full.clone() }), (unnamed.path_hash, unnamed.clone())].into_iter().collect();
+        let bundles = ["HighQ/a", "HighQ/b"].map(|name| BundleInfo { name: name.to_string(), uncompressed_size: 1 }).to_vec();
+
+        assert_eq!(index.name_streamed_textures(bundles, streamed), 1);
+        let added = &index.files[&full.path_hash];
+        assert_eq!((added.path.as_str(), added.bundle_index, added.file_offset, added.file_size), ("art/a_colour.dds", 2, 7, 9));
+        assert_eq!(index.bundles[added.bundle_index as usize].name, "HighQ/b");
+        assert!(!index.files.contains_key(&unnamed.path_hash));
     }
 }

@@ -97,6 +97,13 @@ impl SteamBundleLoader {
         std::fs::read(&path)
     }
 
+    pub fn add_streamed_textures_to_index(&self, index: &mut Index) -> usize {
+        index.add_streamed_textures(
+            |name| std::fs::read(self.bundles2_dir.join(name)).ok(),
+            |bundle| self.bundles2_dir.join(format!("{}.bundle.bin", bundle)).is_file(),
+        )
+    }
+
     /// Reads a raw (compressed) bundle file from the Bundles2 directory.
     pub fn fetch_bundle(&self, bundle_name: &str) -> io::Result<Vec<u8>> {
         let name = if bundle_name.ends_with(".bundle.bin") {

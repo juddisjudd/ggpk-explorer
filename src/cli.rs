@@ -859,6 +859,7 @@ fn open_source(
             .get_data_slice(record.data_offset, record.data_length)
             .map_err(|e| format!("Failed to read the bundle index: {}", e))?;
         let mut index = read_index_bundle(data)?;
+        index.add_ggpk_streamed_textures(&reader);
         // PoE 1 keeps its UI art beside the bundles rather than inside them.
         index.add_ggpk_loose_files(&reader);
         return Ok((Some(reader), None, index));
@@ -870,7 +871,8 @@ fn open_source(
         sync_caches_to_install(None, Some(&dir), game);
         let loader = crate::bundles::steam::SteamBundleLoader::new(std::path::PathBuf::from(&dir));
         let bytes = loader.load_index_bytes().map_err(|e| format!("Failed to read _.index.bin: {}", e))?;
-        let index = read_index_bundle(&bytes)?;
+        let mut index = read_index_bundle(&bytes)?;
+        loader.add_streamed_textures_to_index(&mut index);
         return Ok((None, Some(loader), index));
     }
 

@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-/// Filename for the cached, parsed `Bundles2/_.index.bin` (bincode).
-pub const INDEX_CACHE_FILENAME: &str = "bundles2.cache";
+/// Filename for the cached, parsed `Bundles2/_.index.bin` with its streamed textures (bincode); the `.v2.` drops caches built without them.
+pub const INDEX_CACHE_FILENAME: &str = "bundles2.v2.cache";
+/// Index caches from before the streamed textures, removed with the rest.
+const RETIRED_INDEX_CACHE_FILENAMES: [&str; 1] = ["bundles2.cache"];
 /// Filename for the cached tree-view node list built from the index.
 /// The `.v2.` marks the tree node schema version — bump it if `TreeView`'s
 /// cached node layout changes so old caches are ignored rather than
@@ -313,6 +315,9 @@ impl AppSettings {
     }
 
     pub fn sync_cache_to_patch(version: &str, game: Game) -> std::io::Result<bool> {
+        for retired in RETIRED_INDEX_CACHE_FILENAMES {
+            let _ = std::fs::remove_file(Self::cache_dir(game).join(retired));
+        }
         let stamped = std::fs::read_to_string(Self::cache_dir(game).join(CACHE_STAMP_FILENAME)).ok();
         let stamped = stamped.as_deref().map(str::trim);
         if stamped == Some(version) {
