@@ -122,7 +122,7 @@ fn find_id_offset(old: &DatReader, old_id_offset: usize, new: &DatReader, client
     let candidates: Vec<usize> = match client {
         // The id is a string and the client fixes up every string, so it sits on one of those.
         Some(client) => client.pointers.iter().filter(|p| p.kind == Kind::String).map(|p| p.offset).collect(),
-        None => (0..row_len.saturating_sub(step)).step_by(step).collect(),
+        None => (0..=row_len.saturating_sub(step)).step_by(step).filter(|&o| o + step <= row_len).collect(),
     };
     candidates
         .into_iter()

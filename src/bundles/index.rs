@@ -56,6 +56,9 @@ impl Index {
         println!("Index::read: Found {} files", files_map.len());
 
         let directory_count = read_i32(&mut cursor)?;
+        if directory_count < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Negative directory count"));
+        }
         let mut directories = Vec::with_capacity(directory_count as usize);
         
         for _ in 0..directory_count {
@@ -266,11 +269,7 @@ impl Index {
                 ptr += str_len + 1; // +1 for null
 
                 if base {
-                    if idx < temp.len() {
-                         temp.push(full_path_bytes);
-                    } else {
-                         temp.push(full_path_bytes);
-                    }
+                    temp.push(full_path_bytes);
                 } else {
                     // File Mode
                     let path_str = String::from_utf8_lossy(&full_path_bytes).to_string();

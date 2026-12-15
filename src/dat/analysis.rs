@@ -230,7 +230,11 @@ impl<'a> Scan<'a> {
         if with_items.is_empty() {
             return None;
         }
-        let fits = |es: usize| with_items.iter().all(|(c, off)| off + c * es <= self.var.len());
+        let fits = |es: usize| {
+            with_items
+                .iter()
+                .all(|(c, off)| c.checked_mul(es).and_then(|n| off.checked_add(n)).is_some_and(|end| end <= self.var.len()))
+        };
         if !fits(1) {
             return None;
         }

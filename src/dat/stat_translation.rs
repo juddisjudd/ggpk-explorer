@@ -425,7 +425,7 @@ fn render(sub: &CsdSubEntry, raw_values: &[(i32, i32)], formatters: &Formatters)
     let mut fmts: Vec<ValueFmt> = raw_values.iter().map(|&(a, b)| ValueFmt::from_range(a, b)).collect();
     let mut names: Vec<Option<String>> = vec![None; fmts.len()];
     for param in &sub.parameters {
-        let idx = (param.value as usize).saturating_sub(1);
+        let Some(idx) = (param.value as usize).checked_sub(1) else { continue };
         let Some(f) = fmts.get_mut(idx) else { continue };
         match formatter_names(formatters, param, raw_values) {
             // A range shows its lowest, as PoE 1's per-value descriptions did.

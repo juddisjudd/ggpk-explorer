@@ -64,10 +64,22 @@ impl CdnBundleLoader {
 
         let data = self.download(&url)?;
 
-        // 3. Save to Cache
+        // 3. Save to Cache atomically so concurrent or interrupted downloads cannot corrupt it.
         let _ = fs::create_dir_all(&cache_dir);
-        let mut f = fs::File::create(&cache_path)?;
-        f.write_all(&data)?;
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = cache_dir.join(format!("{}.tmp.{}.{}", safe_name, std::process::id(), seq));
+        if let Ok(mut f) = fs::File::create(&tmp_path) {
+            if f.write_all(&data).is_ok() && f.sync_data().is_ok() {
+                drop(f);
+                if fs::rename(&tmp_path, &cache_path).is_err() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            } else {
+                drop(f);
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
         
         Ok(data)
     }

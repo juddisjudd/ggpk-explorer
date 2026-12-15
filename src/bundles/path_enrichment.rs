@@ -125,17 +125,16 @@ pub fn enrich_paths_from_dat(
             None => continue,
         };
 
-        // Find the dat file in the index — try .dat64 first, then .dat
         let dat_path_candidates = [
+            format!("Data/{}.datc64", table_name),
             format!("Data/{}.dat64", table_name),
             format!("Data/{}.dat", table_name),
         ];
-        let dat_info = dat_path_candidates.iter().find_map(|p| {
-            index.files.iter().find(|(_, v)| v.path.eq_ignore_ascii_case(p))
-                .map(|(k, v)| (*k, v.clone()))
-        });
-        let (_, dat_file_info) = match dat_info {
-            Some(x) => x,
+        let dat_file_info = match dat_path_candidates
+            .iter()
+            .find_map(|p| crate::bundles::extract::find_file_info_by_path(index, p))
+        {
+            Some(x) => x.clone(),
             None => continue,
         };
 

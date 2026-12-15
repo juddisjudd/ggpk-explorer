@@ -23,6 +23,10 @@ pub fn extract_bundle_file_sync(
     reader: Option<&GgpkReader>,
     steam_loader: Option<&SteamBundleLoader>,
 ) -> Option<Vec<u8>> {
+    if file_info.bundle_index == LOOSE_FILE_SENTINEL {
+        let path = steam_loader?.loose_file_path(&file_info.path)?;
+        return std::fs::read(path).ok();
+    }
     if file_info.bundle_index == GGPK_LOOSE_FILE_SENTINEL {
         return read_ggpk_record(reader?, &file_info.path);
     }
@@ -61,7 +65,8 @@ pub fn extract_many(paths: &[String], index: &Index, reader: Option<&GgpkReader>
                     let info = infos[i]?;
                     let data = match &unpacked {
                         Some(unpacked) => slice_file(unpacked, info)?.to_vec(),
-                        None => read_file(info, index, reader, steam_loader, None).ok()?,
+                        None if loose => read_file(info, index, reader, steam_loader, None).ok()?,
+                        None => reader.and_then(|r| read_ggpk_record(r, &info.path))?,
                     };
                     Some((i, data))
                 })
@@ -83,10 +88,10 @@ pub fn fetch_bundle_raw(
 ) -> Option<Vec<u8>> {
     let from_ggpk = reader.and_then(|reader| {
         let candidates = [
-            format!("Bundles2/{}", bundle_info.name),
             format!("Bundles2/{}.bundle.bin", bundle_info.name),
-            bundle_info.name.clone(),
+            format!("Bundles2/{}", bundle_info.name),
             format!("{}.bundle.bin", bundle_info.name),
+            bundle_info.name.clone(),
         ];
         candidates.iter().find_map(|c| read_ggpk_record(reader, c))
     });
@@ -101,7 +106,18 @@ pub fn decompress_bundle(
     steam_loader: Option<&SteamBundleLoader>,
 ) -> Option<Vec<u8>> {
     let bundle_info = index.bundles.get(bundle_index as usize)?;
-    decompress(fetch_bundle_raw(bundle_info, reader, steam_loader)?)
+    if let Some(reader) = reader {
+        let candidates = [
+            format!("Bundles2/{}.bundle.bin", bundle_info.name),
+            format!("Bundles2/{}", bundle_info.name),
+            format!("{}.bundle.bin", bundle_info.name),
+            bundle_info.name.clone(),
+        ];
+        if let Some(slice) = candidates.iter().find_map(|c| read_ggpk_slice(reader, c)) {
+            return decompress_slice(slice);
+        }
+    }
+    decompress_slice(&steam_loader?.fetch_bundle(&bundle_info.name).ok()?)
 }
 
 /// The viewer's read of a file: the GGPK or Steam install first, then the
@@ -195,15 +211,23 @@ pub fn resolve_texture_path<'a>(index: &'a Index, path: &str) -> Option<&'a File
         .find_map(|candidate| find_file_info_by_path(index, candidate))
 }
 
-fn read_ggpk_record(reader: &GgpkReader, path: &str) -> Option<Vec<u8>> {
+fn read_ggpk_slice<'a>(reader: &'a GgpkReader, path: &str) -> Option<&'a [u8]> {
     let rec = reader.read_file_by_path(path).ok().flatten()?;
-    reader.get_data_slice(rec.data_offset, rec.data_length).ok().map(|d| d.to_vec())
+    reader.get_data_slice(rec.data_offset, rec.data_length).ok()
+}
+
+fn read_ggpk_record(reader: &GgpkReader, path: &str) -> Option<Vec<u8>> {
+    read_ggpk_slice(reader, path).map(<[u8]>::to_vec)
+}
+
+fn decompress_slice(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut cursor = std::io::Cursor::new(raw);
+    let header = Bundle::read_header(&mut cursor).ok()?;
+    header.decompress_from_slice(raw).ok()
 }
 
 fn decompress(raw: Vec<u8>) -> Option<Vec<u8>> {
-    let mut cursor = std::io::Cursor::new(raw);
-    let header = Bundle::read_header(&mut cursor).ok()?;
-    header.decompress(&mut cursor).ok()
+    decompress_slice(&raw)
 }
 
 fn slice_file<'a>(bundle: &'a [u8], file_info: &FileInfo) -> Option<&'a [u8]> {

@@ -32,8 +32,11 @@ impl Bundle {
         let chunk_size = LittleEndian::read_u32(&header[40..44]);
         // unk28 at 44..60
 
+        let block_bytes = (block_count as usize)
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Block count overflow"))?;
         let mut block_sizes = Vec::with_capacity(block_count as usize);
-        let mut block_sizes_buf = vec![0u8; (block_count * 4) as usize];
+        let mut block_sizes_buf = vec![0u8; block_bytes];
         reader.read_exact(&mut block_sizes_buf)?;
 
         for i in 0..block_count {
@@ -76,15 +79,15 @@ impl Bundle {
             let mut compressed_data = vec![0u8; block_size as usize];
             reader.read_exact(&mut compressed_data)?;
 
-            // Determine decompressed size for this block
-            // Usually 256KB, except last one.
+            let src_len = i32::try_from(block_size)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Compressed block too large"))?;
             let remaining = self.uncompressed_size as usize - output_offset;
             let dst_len = std::cmp::min(remaining, self.chunk_size as usize);
 
             let ret = unsafe {
                 Ooz_Decompress(
                     compressed_data.as_ptr(),
-                    block_size as i32,
+                    src_len,
                     output_ptr.add(output_offset),
                     dst_len,
                     0,
@@ -140,6 +143,8 @@ impl Bundle {
                 ));
             }
             let compressed_data = &data[input_offset..input_end];
+            let src_len = i32::try_from(block_size)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Compressed block too large"))?;
 
             let remaining = self.uncompressed_size as usize - output_offset;
             let dst_len = std::cmp::min(remaining, self.chunk_size as usize);
@@ -147,7 +152,7 @@ impl Bundle {
             let ret = unsafe {
                 Ooz_Decompress(
                     compressed_data.as_ptr(),
-                    block_size as i32,
+                    src_len,
                     output_ptr.add(output_offset),
                     dst_len,
                     0,
