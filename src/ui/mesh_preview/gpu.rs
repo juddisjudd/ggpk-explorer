@@ -85,6 +85,7 @@ struct Scene {
     moving: Option<Arc<Vec<f32>>>,
     draws: Vec<Draw>,
     clip: [f32; 16],
+    depth_range: [f32; 2],
     light_clip: [f32; 16],
     eye: [f32; 3],
     key: [f32; 3],
@@ -164,6 +165,7 @@ struct Targets {
     msaa_buffers: [glow::Renderbuffer; 2],
     resolve: glow::Framebuffer,
     picture: glow::Texture,
+    depth: glow::Texture,
 }
 
 /// Particle models on the card, sent once for the effects that own them, with each model's run of corners.
@@ -255,6 +257,7 @@ pub(super) fn draw(painter: &egui::Painter, view: View) -> bool {
         moving,
         draws: view.draws,
         clip: clip_matrix(cam, view.rect, view.target, view.radius),
+        depth_range: depth_range(cam, view.target, view.radius),
         light_clip: light_matrix(view.key, view.centre, view.reach),
         eye: cam.eye,
         key: view.key,
@@ -291,14 +294,19 @@ fn row(axis: [f32; 3], scale: f32, origin: [f32; 3], shift: f32) -> [f32; 4] {
     [axis[0], axis[1], axis[2], shift - dot(axis, origin)]
 }
 
-/// Places points where the software picture's camera puts them, with depth spread from beside the camera out past the floor's far edge.
-fn clip_matrix(cam: &Camera, rect: Rect, centre: [f32; 3], radius: f32) -> [f32; 16] {
-    let (half_w, half_h) = (rect.width() * 0.5, rect.height() * 0.5);
-    let pan = cam.center - rect.center();
+fn depth_range(cam: &Camera, centre: [f32; 3], radius: f32) -> [f32; 2] {
     let to_centre = [0, 1, 2].map(|i| centre[i] - cam.eye[i]);
     let dist = dot(to_centre, to_centre).sqrt();
     let near = (dist * 0.01).max(radius * 0.001).max(1e-4);
     let far = dist + radius * 600.0;
+    [near, far]
+}
+
+/// Places points where the software picture's camera puts them, with depth spread from beside the camera out past the floor's far edge.
+fn clip_matrix(cam: &Camera, rect: Rect, centre: [f32; 3], radius: f32) -> [f32; 16] {
+    let (half_w, half_h) = (rect.width() * 0.5, rect.height() * 0.5);
+    let pan = cam.center - rect.center();
+    let [near, far] = depth_range(cam, centre, radius);
     let (a, b) = ((far + near) / (far - near), -2.0 * far * near / (far - near));
     let mix = |axis: [f32; 3], scale: f32, lean: f32| [0, 1, 2].map(|i| axis[i] * scale + cam.fwd[i] * lean);
     columns([
@@ -589,6 +597,9 @@ uniform int u_model;
 uniform int u_bend;
 uniform float u_bend_amount;
 uniform sampler2D u_picture;
+uniform sampler2D u_depth;
+uniform vec2 u_depth_range;
+uniform vec3 u_soft_particle;
 uniform vec2 u_screen;
 uniform sampler2D u_tex0;
 uniform sampler2D u_tex1;
@@ -598,6 +609,7 @@ uniform int u_layers;
 uniform vec4 u_kind[8];
 uniform vec4 u_how[8];
 uniform vec4 u_uv[8];
+uniform vec2 u_offset[8];
 uniform vec4 u_turn[8];
 uniform vec2 u_cells[8];
 uniform float u_remap[64];
@@ -644,9 +656,10 @@ vec3 apply3(int op, vec3 x, vec3 v, float s) {
 
 // The game's SmoothStep node: a power curve through the centre, steeper as steepness nears 1.
 float smooth_step(float x, float centre, float steepness) {
-    float c = clamp(centre, 1e-4, 1.0 - 1e-4);
+    float c = max(centre, 1e-4);
     float power = clamp(2.0 / max(1e-3, 1.0 - steepness) - 1.0, -1e5, 1e5);
-    float y = 1.0 - c - pow(clamp((1.0 - max(c, x)) / (1.0 - c), 0.0, 1.0), power) * (1.0 - c) + pow(clamp(min(c, x) / c, 0.0, 1.0), power) * c;
+    float high = c < 1.0 ? clamp((1.0 - max(c, x)) / (1.0 - c), 0.0, 1.0) : 1.0;
+    float y = 1.0 - c - pow(high, power) * (1.0 - c) + pow(clamp(min(c, x) / c, 0.0, 1.0), power) * c;
     return isnan(y) ? c : clamp(y, 0.0, 1.0);
 }
 
@@ -658,6 +671,11 @@ vec2 outward() {
     if (abs(spread) < 1e-12) return vec2(0.0);
     vec2 d = v_uv - 0.5;
     return vec2(down.y * d.x - down.x * d.y, across.x * d.y - across.y * d.x) / spread;
+}
+
+float linear_depth(float d) {
+    float ndc = d * 2.0 - 1.0;
+    return (2.0 * u_depth_range.x * u_depth_range.y) / max(1e-5, (u_depth_range.y + u_depth_range.x) - ndc * (u_depth_range.y - u_depth_range.x));
 }
 
 void main() {
@@ -677,7 +695,7 @@ void main() {
         vec4 turn = u_turn[i];
         float angle = mix(turn.z, turn.w, seed2);
         vec2 uv = mat2(cos(angle), sin(angle), -sin(angle), cos(angle)) * (v_uv - 0.5) + 0.5;
-        uv = uv * u_uv[i].xy + u_uv[i].zw * u_time + turn.xy * (vec2(seed, seed2) * 2.0 - 1.0);
+        uv = uv * u_uv[i].xy + u_uv[i].zw * u_time + u_offset[i] + turn.xy * (vec2(seed, seed2) * 2.0 - 1.0);
         vec4 value;
         int shape = int(kind.y + 0.5);
         if (kind.x > 0.5) {
@@ -734,6 +752,13 @@ void main() {
     if (u_alpha_step.x > 0.5) alpha = smooth_step(alpha, u_alpha_step.y, u_alpha_step.z);
     colour *= v_colour.rgb;
     alpha *= clamp(v_colour.a * u_alpha_scale, 0.0, 1.0);
+    if (u_soft_particle.x > 0.0) {
+        float scene_d = linear_depth(texture(u_depth, gl_FragCoord.xy / u_screen).r);
+        float frag_d = linear_depth(gl_FragCoord.z);
+        // The game's DepthDistance measures the gap along the view ray, not along the view axis.
+        float gap = length(v_world - u_eye) * (scene_d / max(frag_d, 1e-5) - 1.0);
+        alpha *= smooth_step(gap / u_soft_particle.x, u_soft_particle.y, u_soft_particle.z);
+    }
     if (alpha < 0.002) discard;
     if (u_bend != 0) {
         vec2 push = alpha * (u_bend == 1 ? (albedo.rg * 2.0 - 1.0) * u_bend_amount * u_screen.y * 0.03 : outward() * u_bend_amount * 0.002);
@@ -785,12 +810,13 @@ void main() {
 }
 "#;
 
-const EFFECT_UNIFORMS: [&str; 28] = [
-    "u_clip", "u_eye", "u_model", "u_tex0", "u_tex1", "u_tex2", "u_tex3", "u_layers", "u_kind", "u_how", "u_uv", "u_turn", "u_cells", "u_remap", "u_ramp", "u_ramp_mode", "u_erosion", "u_alpha_scale", "u_soft_edge", "u_blend", "u_time", "u_sprite_cells", "u_luminance_alpha", "u_alpha_step", "u_bend", "u_bend_amount", "u_picture", "u_screen",
+const EFFECT_UNIFORMS: [&str; 32] = [
+    "u_clip", "u_eye", "u_model", "u_tex0", "u_tex1", "u_tex2", "u_tex3", "u_layers", "u_kind", "u_how", "u_uv", "u_offset", "u_turn", "u_cells", "u_remap", "u_ramp", "u_ramp_mode", "u_erosion", "u_alpha_scale", "u_soft_edge", "u_blend", "u_time", "u_sprite_cells", "u_luminance_alpha", "u_alpha_step", "u_bend", "u_bend_amount", "u_picture", "u_depth", "u_depth_range", "u_soft_particle", "u_screen",
 ];
 
 /// The unit the haze pass reads the picture behind it from.
 const PICTURE_UNIT: u32 = 7;
+const DEPTH_UNIT: u32 = 8;
 
 unsafe fn compile(gl: &glow::Context, header: &str, vertex: &str, fragment: &str, uniforms: &[&'static str]) -> Result<Program, String> {
     let program = gl.create_program()?;
@@ -960,6 +986,7 @@ impl Renderer {
             old.msaa_buffers.into_iter().for_each(|b| gl.delete_renderbuffer(b));
             gl.delete_framebuffer(old.resolve);
             gl.delete_texture(old.picture);
+            gl.delete_texture(old.depth);
         }
         let samples = gl.get_parameter_i32(glow::MAX_SAMPLES).clamp(0, 4);
         let msaa = gl.create_framebuffer()?;
@@ -971,16 +998,22 @@ impl Renderer {
             gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, attachment, glow::RENDERBUFFER, Some(buffer));
         }
         gl.bind_renderbuffer(glow::RENDERBUFFER, None);
-        let (resolve, picture) = (gl.create_framebuffer()?, gl.create_texture()?);
-        self.targets = Some(Targets { size, msaa, msaa_buffers, resolve, picture });
+        let (resolve, picture, depth) = (gl.create_framebuffer()?, gl.create_texture()?, gl.create_texture()?);
+        self.targets = Some(Targets { size, msaa, msaa_buffers, resolve, picture, depth });
         check_framebuffer(gl, "picture")?;
         gl.bind_texture(glow::TEXTURE_2D, Some(picture));
         gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size.0, size.1, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
         for (parameter, value) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
             gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
         }
+        gl.bind_texture(glow::TEXTURE_2D, Some(depth));
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, size.0, size.1, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, None);
+        for (parameter, value) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+        }
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(resolve));
         gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(picture), 0);
+        gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::DEPTH_ATTACHMENT, glow::TEXTURE_2D, Some(depth), 0);
         check_framebuffer(gl, "resolved picture")
     }
 
@@ -1150,12 +1183,23 @@ impl Renderer {
             gl.uniform_1_i32(program.at(name), 3 + i as i32);
         }
         gl.uniform_1_i32(program.at("u_picture"), PICTURE_UNIT as i32);
+        gl.uniform_1_i32(program.at("u_depth"), DEPTH_UNIT as i32);
+        gl.uniform_2_f32(program.at("u_depth_range"), scene.depth_range[0], scene.depth_range[1]);
         gl.uniform_3_f32(program.at("u_eye"), scene.eye[0], scene.eye[1], scene.eye[2]);
         gl.uniform_2_f32(program.at("u_screen"), targets.size.0 as f32, targets.size.1 as f32);
         gl.depth_mask(false);
         gl.enable(glow::DEPTH_TEST);
         gl.depth_func(glow::LESS);
         gl.enable(glow::BLEND);
+        let soft = effects.draws.iter().any(|d| d.look.soft_particle.is_some());
+        if soft {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(targets.msaa));
+            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(targets.resolve));
+            gl.blit_framebuffer(0, 0, targets.size.0, targets.size.1, 0, 0, targets.size.0, targets.size.1, glow::DEPTH_BUFFER_BIT, glow::NEAREST);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(targets.msaa));
+            gl.active_texture(glow::TEXTURE0 + DEPTH_UNIT);
+            gl.bind_texture(glow::TEXTURE_2D, Some(targets.depth));
+        }
         let haze = effects.draws.iter().any(|d| d.look.bend.is_some());
         for bending in [false, true] {
             if bending {
@@ -1171,6 +1215,10 @@ impl Renderer {
             }
             self.draw_effect_pass(gl, program, effects, cards, textures, bending);
         }
+        if soft {
+            gl.active_texture(glow::TEXTURE0 + DEPTH_UNIT);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
         gl.active_texture(glow::TEXTURE0 + PICTURE_UNIT);
         gl.bind_texture(glow::TEXTURE_2D, None);
         gl.bind_buffer(glow::ARRAY_BUFFER, None);
@@ -1180,7 +1228,7 @@ impl Renderer {
     unsafe fn draw_effect_pass(&self, gl: &glow::Context, program: &Program, effects: &EffectScene, cards: Option<glow::VertexArray>, textures: &[[Option<glow::Texture>; MAX_LAYERS]], bending: bool) {
         for (draw, units) in effects.draws.iter().zip(textures).filter(|(d, _)| d.look.bend.is_some() == bending) {
             let look = &draw.look;
-            let (mut kind, mut how, mut uv, mut turn, mut cells, mut remap) = ([0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [1.0_f32; MAX_LAYERS * 2], [0.0_f32; MAX_LAYERS * 8]);
+            let (mut kind, mut how, mut uv, mut offset, mut turn, mut cells, mut remap) = ([0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 4], [0.0_f32; MAX_LAYERS * 2], [0.0_f32; MAX_LAYERS * 4], [1.0_f32; MAX_LAYERS * 2], [0.0_f32; MAX_LAYERS * 8]);
             let mut unit = 0;
             for (i, layer) in look.layers.iter().enumerate().take(MAX_LAYERS) {
                 let loaded = units[i].is_some() && unit < MAX_TEXTURES;
@@ -1189,6 +1237,7 @@ impl Renderer {
                 kind[i * 4..i * 4 + 4].copy_from_slice(&[loaded as u8 as f32, shape, layer.channel as f32, layer.target as f32]);
                 how[i * 4..i * 4 + 4].copy_from_slice(&[layer.op as f32, layer.scalar, layer.srgb as u8 as f32, unit as f32]);
                 uv[i * 4..i * 4 + 4].copy_from_slice(&[layer.tiling[0], layer.tiling[1], layer.scroll[0], layer.scroll[1]]);
+                offset[i * 2..i * 2 + 2].copy_from_slice(&layer.offset);
                 turn[i * 4..i * 4 + 4].copy_from_slice(&[layer.jitter[0], layer.jitter[1], layer.rotation[0], layer.rotation[1]]);
                 cells[i * 2..i * 2 + 2].copy_from_slice(&layer.frames);
                 remap[i * 8..i * 8 + 8].copy_from_slice(&layer.remap);
@@ -1202,6 +1251,7 @@ impl Renderer {
             gl.uniform_4_f32_slice(program.at("u_kind"), &kind);
             gl.uniform_4_f32_slice(program.at("u_how"), &how);
             gl.uniform_4_f32_slice(program.at("u_uv"), &uv);
+            gl.uniform_2_f32_slice(program.at("u_offset"), &offset);
             gl.uniform_4_f32_slice(program.at("u_turn"), &turn);
             gl.uniform_2_f32_slice(program.at("u_cells"), &cells);
             gl.uniform_1_f32_slice(program.at("u_remap"), &remap);
@@ -1217,6 +1267,8 @@ impl Renderer {
             gl.uniform_1_f32(program.at("u_erosion"), look.erosion.clamp(0.0, 1.0));
             gl.uniform_1_f32(program.at("u_alpha_scale"), look.alpha_scale);
             gl.uniform_1_i32(program.at("u_soft_edge"), look.soft_edge as i32);
+            let soft = look.soft_particle.unwrap_or([0.0; 3]);
+            gl.uniform_3_f32(program.at("u_soft_particle"), soft[0], soft[1], soft[2]);
             gl.uniform_1_i32(program.at("u_luminance_alpha"), look.luminance_alpha as i32);
             let step = look.alpha_step.map_or([0.0; 3], |[centre, steepness]| [1.0, centre, steepness]);
             gl.uniform_3_f32(program.at("u_alpha_step"), step[0], step[1], step[2]);
@@ -1455,5 +1507,20 @@ mod tests {
         let far = apply(&m, [1.0 - toward[0] * 20.0, 2.0 - toward[1] * 20.0, 3.0 - toward[2] * 20.0]);
         assert!(near[2] < far[2]);
         assert!(near[0].abs() < 1e-5 && near[1].abs() < 1e-5);
+    }
+
+    #[test]
+    fn linear_depth_recovers_view_depth_from_clip_z() {
+        let rect = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(640.0, 480.0));
+        let cam = Camera::orbit(&super::super::navigate::Pose::default(), true, [0.0, 0.0, 0.0], 200.0, rect);
+        let m = clip_matrix(&cam, rect, [0.0, 0.0, 0.0], 100.0);
+        let [near, far] = depth_range(&cam, [0.0, 0.0, 0.0], 100.0);
+        for p in [[0.0, 0.0, 0.0], [30.0, -20.0, -50.0], [-40.0, 15.0, 10.0]] {
+            let c = apply(&m, p);
+            let d = c[2] / c[3] * 0.5 + 0.5;
+            let ndc = d * 2.0 - 1.0;
+            let recovered = (2.0 * near * far) / ((far + near) - ndc * (far - near));
+            assert!((recovered - c[3]).abs() < 1e-2, "{:?}: recovered {}, expected {}", p, recovered, c[3]);
+        }
     }
 }

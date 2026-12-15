@@ -508,19 +508,32 @@ impl Effects {
                 Err(problem) => note.problem = Some(problem),
                 Ok(parts) => {
                     let id = self.notes.len();
+                    let has_drawn_look = |part: &Part, looks: &[Look]| -> bool {
+                        match part {
+                            Part::Emitter(e) => e.looks.iter().any(|&at| looks[at].left_out.is_none()),
+                            Part::Trail(t) => t.look.is_some_and(|at| looks[at].left_out.is_none()),
+                            Part::Skipped(_) => false,
+                        }
+                    };
                     for (_, anchor) in &anchors {
                         for part in &parts {
-                            note.drawn += 1;
+                            let visible = has_drawn_look(part, &library.looks);
                             match part.clone() {
                                 Part::Emitter(mut e) => {
+                                    if visible {
+                                        note.drawn += 1;
+                                    }
                                     (e.note, e.when, e.anchor) = (id, u.when.clone(), anchor.clone());
                                     self.emitters.push(*e);
                                 }
                                 Part::Trail(mut t) => {
+                                    if visible {
+                                        note.drawn += 1;
+                                    }
                                     (t.note, t.when, t.anchor) = (id, u.when.clone(), anchor.clone());
                                     self.trails.push(*t);
                                 }
-                                Part::Skipped(_) => note.drawn -= 1,
+                                Part::Skipped(_) => {}
                             }
                         }
                     }

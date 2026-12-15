@@ -185,22 +185,26 @@ fn unit(a: [f32; 3]) -> [f32; 3] {
     if l < 1e-6 { [0.0, 0.0, -1.0] } else { scale(a, 1.0 / l) }
 }
 
-/// A direction strayed at random by up to `cone` radians.
+/// A vector strayed at random by up to `cone` radians while preserving its length.
 fn spread(dir: [f32; 3], cone: f32, dice: &mut Dice) -> [f32; 3] {
-    if cone <= 1e-4 {
+    let len = length(dir);
+    if cone <= 1e-4 || len <= 1e-6 {
         return dir;
     }
+    let dir = scale(dir, 1.0 / len);
     let hint = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-    let (u, v) = (unit(cross(dir, hint)), cross(dir, unit(cross(dir, hint))));
+    let u = unit(cross(dir, hint));
+    let v = cross(dir, u);
     let cos = 1.0 - dice.roll() * (1.0 - cone.min(std::f32::consts::PI).cos());
     let sin = (1.0 - cos * cos).max(0.0).sqrt();
     let a = dice.roll() * std::f32::consts::TAU;
-    add(add(scale(dir, cos), scale(u, sin * a.cos())), scale(v, sin * a.sin()))
+    scale(add(add(scale(dir, cos), scale(u, sin * a.cos())), scale(v, sin * a.sin())), len)
 }
 
-/// The anchor's points in a pose.
-fn points(anchor: &Anchor, pose: &[Mat4]) -> Vec<[f32; 3]> {
-    anchor.bones.iter().filter_map(|(bone, offset)| pose.get(*bone).map(|m| apply(m, *offset))).collect()
+/// The anchor's points in a pose, written into `out` to avoid per-particle heap allocations.
+fn points_into(anchor: &Anchor, pose: &[Mat4], out: &mut Vec<[f32; 3]>) {
+    out.clear();
+    out.extend(anchor.bones.iter().filter_map(|(bone, offset)| pose.get(*bone).map(|m| apply(m, *offset))));
 }
 
 /// The point `s` of the way along a run of points, by length.
@@ -208,13 +212,13 @@ fn along(points: &[[f32; 3]], s: f32) -> ([f32; 3], [f32; 3]) {
     if points.len() < 2 {
         return (points.first().copied().unwrap_or([0.0; 3]), [0.0, 0.0, -1.0]);
     }
-    let lengths: Vec<f32> = points.windows(2).map(|w| length(sub(w[1], w[0]))).collect();
-    let total: f32 = lengths.iter().sum();
+    let total: f32 = points.windows(2).map(|w| length(sub(w[1], w[0]))).sum();
     let mut left = s.clamp(0.0, 1.0) * total;
-    for (i, l) in lengths.iter().enumerate() {
-        if left <= *l || i == lengths.len() - 1 {
-            let k = if *l > 1e-6 { (left / l).min(1.0) } else { 0.0 };
-            let d = sub(points[i + 1], points[i]);
+    for i in 0..points.len() - 1 {
+        let d = sub(points[i + 1], points[i]);
+        let l = length(d);
+        if left <= l || i == points.len() - 2 {
+            let k = if l > 1e-6 { (left / l).min(1.0) } else { 0.0 };
             return (add(points[i], scale(d, k)), unit(d));
         }
         left -= l;
@@ -223,15 +227,15 @@ fn along(points: &[[f32; 3]], s: f32) -> ([f32; 3], [f32; 3]) {
 }
 
 /// Where a particle starts and the way it is sent.
-fn spawn(e: &Emitter, pose: &[Mat4], dice: &mut Dice) -> ([f32; 3], [f32; 3]) {
-    let pts = points(&e.anchor, pose);
+fn spawn(e: &Emitter, pose: &[Mat4], dice: &mut Dice, pts: &mut Vec<[f32; 3]>) -> ([f32; 3], [f32; 3]) {
+    points_into(&e.anchor, pose, pts);
     let up = [0.0, 0.0, -1.0];
     let (mut at, dir) = match &e.shape {
-        Shape::Point { lerp } => (along(&pts, dice.between(*lerp)).0, up),
+        Shape::Point { lerp } => (along(pts, dice.between(*lerp)).0, up),
         Shape::Line { from, to, radius } => {
             let ends = [dice.between(*from), dice.between(*to)];
             let s = dice.between(ends);
-            let (p, d) = along(&pts, s);
+            let (p, d) = along(pts, s);
             let out = unit(cross(d, dice.direction()));
             (add(p, scale(out, radius * dice.roll().sqrt())), out)
         }
@@ -262,10 +266,13 @@ fn cycles(e: &Emitter, start: f64, end: Option<f64>, from: f64, to: f64) -> Vec<
     if !e.continuous {
         return if start <= last && start + cycle >= from { vec![(0, start)] } else { Vec::new() };
     }
-    let first = ((from - start) / cycle).floor().max(if end.is_some() { 0.0 } else { f64::MIN }) as i64;
+    let first_raw = ((from - start) / cycle).floor().max(if end.is_some() { 0.0 } else { f64::MIN }) as i64;
+    let last_k = ((last - start) / cycle).floor() as i64;
+    // Cap keeps the newest 400 cycles rather than dropping current particles.
+    let first = first_raw.max(last_k.saturating_sub(399));
     let mut out = Vec::new();
     let mut k = first;
-    while start + k as f64 * cycle <= last && out.len() < 400 {
+    while k <= last_k && start + k as f64 * cycle <= last && out.len() < 400 {
         out.push((k, start + k as f64 * cycle));
         k += 1;
     }
@@ -278,7 +285,15 @@ fn births(e: &Emitter, id: u64, k: i64, begin: f64, from: f64, to: f64, out: &mu
     match &e.count {
         Count::Rate(rate) => {
             const STEPS: usize = 16;
-            let mut owed = 0.0_f64;
+            let cycle_total: f64 = (0..STEPS)
+                .map(|step| rate.at(((step as f64 + 0.5) / STEPS as f64) as f32).max(0.0) as f64 * cycle / STEPS as f64)
+                .sum();
+            // Carry fractional births across cycles so low-rate short-cycle emitters still spawn.
+            let mut owed = if e.continuous && cycle_total > 0.0 {
+                (k as f64 * cycle_total).rem_euclid(1.0)
+            } else {
+                0.0
+            };
             let mut n = 0u64;
             for step in 0..STEPS {
                 let (a, b) = (step as f64 / STEPS as f64, (step + 1) as f64 / STEPS as f64);
@@ -345,12 +360,12 @@ fn flight(e: &Emitter, v0: [f32; 3], t: f32) -> ([f32; 3], [f32; 3]) {
     }
 }
 
-fn life_scale(look: &Look, f: f32, luck: f32) -> [f32; 2] {
+fn life_scale(look: &Look, f: f32, luck: f32) -> [f32; 3] {
     let mut s = look.size_life.iter().map(|c| c.at(f)).product::<f32>();
     s *= look.size_range[0] + (look.size_range[1] - look.size_range[0]) * luck;
     match &look.size_xyz {
-        Some(xyz) => [s * xyz[0].at(f), s * xyz[1].at(f)],
-        None => [s, s],
+        Some(xyz) => [s * xyz[0].at(f), s * xyz[1].at(f), s * xyz[2].at(f)],
+        None => [s, s, s],
     }
 }
 
@@ -394,12 +409,13 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
     let mut particles = 0;
     let mut keep = 0.5_f64;
     let present = poses.at(skeleton, clock, now);
+    let mut pts_buf: Vec<[f32; 3]> = Vec::new();
     for (ei, e) in effects.emitters.iter().enumerate() {
         let longest = e.life[1].max(e.life[0]) as f64;
         keep = keep.max(longest);
         let mut born = Vec::new();
         for (start, end) in windows(&e.when, e.cycle, !e.continuous, clock, clip_name) {
-            for (k, begin) in cycles(e, start, end, now - longest, now) {
+            for (k, begin) in cycles(e, start, end, now - longest, now).into_iter().rev() {
                 births(e, ei as u64, k, begin, (now - longest).max(start), now.min(end.unwrap_or(f64::MAX)).min(now), &mut born);
             }
         }
@@ -412,16 +428,16 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
             }
             let f = age / life;
             let pose = if e.locked { present.clone() } else { poses.at(skeleton, clock, t) };
-            let (at, dir) = spawn(e, &pose, &mut dice);
-            let luck = dice.signed();
-            let mut v0 = scale(spread(dir, e.cone, &mut dice), e.along.varied(phase, luck));
+            let (at, dir) = spawn(e, &pose, &mut dice, &mut pts_buf);
+            let mut v0 = scale(spread(dir, e.cone, &mut dice), e.along.varied(phase, dice.signed()));
             if let Some(local) = &e.local {
-                let v = local.clone().map(|c| c.varied(phase, luck));
+                let v = std::array::from_fn(|i| local[i].varied(phase, dice.signed()));
                 let first = e.anchor.bones.first().and_then(|(bone, _)| pose.get(*bone));
                 v0 = add(v0, spread(first.map_or(v, |m| turn(m, v)), e.cone, &mut dice));
             }
             if let Some(world) = &e.world {
-                v0 = add(v0, spread(world.clone().map(|c| c.varied(phase, luck)), e.cone, &mut dice));
+                let v = std::array::from_fn(|i| world[i].varied(phase, dice.signed()));
+                v0 = add(v0, spread(v, e.cone, &mut dice));
             }
             let (moved, velocity) = flight(e, v0, age);
             let mut centre = add(at, moved);
@@ -433,7 +449,7 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
             if e.floor {
                 centre[2] = centre[2].min(0.0);
             }
-            let size = e.size.varied(phase, dice.signed()).max(0.0) * e.life_size.as_ref().map_or(1.0, |c| c.varied(f, luck).max(0.0));
+            let size = e.size.varied(phase, dice.signed()).max(0.0) * e.life_size.as_ref().map_or(1.0, |c| c.varied(f, dice.signed()).max(0.0));
             let tint = e.tint.as_ref().map_or([1.0; 4], |c| c.at(phase));
             let colour = times(tint, e.life_colour.as_ref().map_or([1.0; 4], |c| c.at(f)));
             let stretch = e.stretch.as_ref().map_or(1.0, |c| c.at(f).max(0.05));
@@ -445,12 +461,12 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
             let mesh = e.mesh.map(|m| (m, if e.tumble { dice.turning() } else { STILL }));
             for &look_at in e.looks.iter().filter(|&&at| effects.looks[at].left_out.is_none()) {
                 let look = &effects.looks[look_at];
-                let scale_xy = life_scale(look, f, size_luck);
+                let scale_xyz = life_scale(look, f, size_luck);
                 let (life_colour, fade) = shade(look, f);
                 let speed = length(velocity);
                 let stretch = if e.face == Face::Motion && e.stretch.is_none() { 1.0 + (speed / 400.0).min(2.0) } else { stretch };
                 // A model is drawn at its own size times the particle's, whatever size a card would be.
-                let k = [size * scale_xy[0], size * scale_xy[1] * stretch, size * scale_xy[0]];
+                let k = [size * scale_xyz[0], size * scale_xyz[1] * stretch, size * scale_xyz[2]];
                 let sprite = Sprite {
                     centre: add(centre, look.lift),
                     half: [e.card * k[0], e.card * k[1]],
@@ -482,20 +498,32 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
             let mut ribbon = Vec::new();
             let (first, last) = ((from * TICKS).ceil() as i64, (to * TICKS).floor() as i64);
             let ticks = std::iter::once(to).chain((first..=last).rev().map(|k| k as f64 / TICKS)).chain(std::iter::once(from));
+            let mut prev_s: Option<f64> = None;
+            let mut prev_mid: Option<[f32; 3]> = None;
+            let mut distance = 0.0_f32;
             for s in ticks {
-                let pose = if s == to { present.clone() } else { poses.at(skeleton, clock, s) };
-                let pts = points(&t.anchor, &pose);
-                let (Some(a), Some(z)) = (pts.first().copied(), pts.last().copied()) else { continue };
+                if prev_s.is_some_and(|p| (p - s).abs() < 1e-5) {
+                    continue;
+                }
+                prev_s = Some(s);
+                let pose = if (s - now).abs() < 1e-6 { present.clone() } else { poses.at(skeleton, clock, s) };
+                points_into(&t.anchor, &pose, &mut pts_buf);
+                let (Some(a), Some(z)) = (pts_buf.first().copied(), pts_buf.last().copied()) else { continue };
                 let f = ((now - s) as f32 / t.duration).clamp(0.0, 1.0);
                 let spread = t.scale.at(f);
                 let size = if look.size_life.is_empty() { t.width } else { look.size_life.iter().map(|c| c.at(f)).product::<f32>() };
                 let middle = scale(add(a, z), 0.5);
+                if let Some(prev) = prev_mid {
+                    distance += length(sub(middle, prev));
+                }
+                prev_mid = Some(middle);
+                let u = if look.standing { distance * 0.01 * t.texture_stretch } else { f * t.texture_stretch };
                 let (life_colour, fade) = shade(look, f);
                 ribbon.push(RibbonPoint {
                     a: add(middle, scale(sub(a, middle), spread)),
                     b: add(middle, scale(sub(z, middle), spread)),
                     half: 0.5 * spread * size,
-                    u: f * t.texture_stretch,
+                    u,
                     colour: times(t.colour.at(f), life_colour),
                     fade,
                 });
@@ -540,8 +568,10 @@ pub fn triangles(frame: &Frame, meshes: &[ParticleMesh], right: [f32; 3], up: [f
     for (bi, batch) in frame.batches.iter().enumerate() {
         let first = out.len() / VERTEX;
         let mut order: Vec<usize> = (0..batch.sprites.len()).collect();
-        let depth = |s: &Sprite| dot(sub(s.centre, eye), fwd);
-        order.sort_by(|a, b| depth(&batch.sprites[*b]).total_cmp(&depth(&batch.sprites[*a])));
+        if batch.blend != Blend::Additive {
+            let depth = |s: &Sprite| dot(sub(s.centre, eye), fwd);
+            order.sort_by(|a, b| depth(&batch.sprites[*b]).total_cmp(&depth(&batch.sprites[*a])));
+        }
         let mut models: Vec<(usize, Vec<f32>)> = Vec::new();
         for s in order.iter().map(|i| &batch.sprites[*i]) {
             let (c, sn) = (s.roll.cos(), s.roll.sin());

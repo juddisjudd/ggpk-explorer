@@ -121,13 +121,20 @@ pub struct EffectPack {
 
 pub fn parse_pack(text: &str) -> EffectPack {
     let mut out = EffectPack::default();
-    let mut json: Option<(String, i32)> = None;
+    let mut json: Option<(String, i32, bool)> = None;
     for line in text.lines().map(str::trim) {
-        if let Some((body, depth)) = json.as_mut() {
+        if let Some((body, depth, opened)) = json.as_mut() {
+            if !*opened && line.is_empty() {
+                continue;
+            }
+            let opens = line.matches('{').count() as i32;
+            if opens > 0 {
+                *opened = true;
+            }
             body.push_str(line);
             body.push('\n');
-            *depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
-            if *depth <= 0 {
+            *depth += opens - line.matches('}').count() as i32;
+            if *opened && *depth <= 0 {
                 if let Ok(v) = serde_json::from_str::<Value>(body) {
                     out.passes.extend(v.get("passes").and_then(Value::as_array).into_iter().flatten().filter_map(|p| p.get("filename")?.as_str().map(str::to_string)));
                 }
@@ -138,7 +145,7 @@ pub fn parse_pack(text: &str) -> EffectPack {
         let w = words(line);
         let quoted: Vec<&str> = w.iter().filter(|x| x.starts_with('"')).map(|x| unquote(x)).collect();
         match (w.first().map(String::as_str), quoted.as_slice()) {
-            (Some("RenderPasses"), _) => json = Some((String::new(), 0)),
+            (Some("RenderPasses"), _) => json = Some((String::new(), 0, false)),
             (Some("ParticleEffect"), [groups, path, ..]) => out.entries.push(PackEntry::Particles { groups: groups.to_string(), path: path.to_string() }),
             (Some("TrailEffect"), [groups, path, ..]) => out.entries.push(PackEntry::Trail { groups: groups.to_string(), path: path.to_string() }),
             (Some("AttachedObject" | "AttachedObjectEx"), [at, path, ..]) => out.entries.push(PackEntry::Object { at: at.to_string(), path: path.to_string() }),
@@ -180,6 +187,14 @@ mod tests {
         assert_eq!(file.blocks[0].material.as_deref(), Some("a.mat"));
         assert_eq!(file.blocks[0].number("segment_duration"), Some(0.2));
         assert!(file.json.is_some());
+    }
+
+    #[test]
+    fn a_blank_line_before_the_passes_block_still_reads_the_passes() {
+        let epk = "RenderPasses\n\n{\n    \"passes\": [ { \"filename\": \"x_pass0.mat\" } ]\n}\nParticleEffect \"handle\" \"a.pet\"\n";
+        let pack = parse_pack(epk);
+        assert_eq!(pack.passes, vec!["x_pass0.mat".to_string()]);
+        assert_eq!(pack.entries, vec![PackEntry::Particles { groups: "handle".into(), path: "a.pet".into() }]);
     }
 
     #[test]

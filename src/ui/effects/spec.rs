@@ -174,6 +174,7 @@ fn face(lock: &str) -> Face {
 fn update(e: &mut Emitter, modules: &[Instance]) -> Vec<String> {
     let mut skipped = Vec::new();
     let (mut falls, mut breathes, mut preset, mut gravity_scale, mut air_scale) = (false, false, 6, 1.0, 1.0);
+    let (mut wind_along, mut size_mult) = (0.0_f32, 1.0_f32);
     for g in modules {
         let radius = |name: &str, fallback: f32| g.curve(name).map_or(fallback, |c| c.at(0.5));
         match g.name.as_str() {
@@ -206,18 +207,24 @@ fn update(e: &mut Emitter, modules: &[Instance]) -> Vec<String> {
             "objectpreset" => preset = g.uint("Material"),
             "curlnoise_wind" => e.turbulence += g.float("Amplitude") * g.curve("Dampening Curve").map_or(1.0, |c| c.at(0.5)) * 0.5,
             "gravitymultiplier" => gravity_scale = if g.has("Factor") { g.float("Factor") } else { 1.0 },
-            "customwindalong" => e.along.keys.iter_mut().for_each(|k| k.value += g.curve("Wind Velocity").map_or(0.0, |c| c.at(0.5))),
-            "emitmasssize" => e.size.keys.iter_mut().for_each(|k| k.value *= g.curve("Size").map_or(CARD, |c| c.at(0.5)) / CARD),
+            "customwindalong" => wind_along += g.curve("Wind Velocity").map_or(0.0, |c| c.at(0.5)),
+            "emitmasssize" => size_mult *= g.curve("Size").map_or(CARD, |c| c.at(0.5)) / CARD,
             "drag" => e.drag += mid(if g.has("Coefficient Multiplier") { g.range("Coefficient Multiplier") } else { [1.0; 2] }) * g.curve("Additional Drag Coefficient").map_or(1.0, |c| c.at(0.5)),
             "air" => breathes = true,
             "airresistancemultiplier" => air_scale = g.curve("Air Resistance Multiplier").map_or(1.0, |c| c.at(0.5)),
             "customwindturbulence" => e.turbulence = mid(if g.has("Turbulence Velocity") { g.range("Turbulence Velocity") } else { [500.0; 2] }),
             "customwindlocalxyz" | "customwindworldxyz" => {
                 let axes = if g.name.contains("local") { ["X Axis (Local)", "Y Axis (Local)", "Z Axis (Local)"] } else { ["X Axis (World)", "Y Axis (World)", "Z Axis (World)"] };
-                e.wind = axes.map(|n| g.curve(n).map_or(0.0, |c| c.at(0.5)));
+                let add_wind = axes.map(|n| g.curve(n).map_or(0.0, |c| c.at(0.5)));
+                e.wind = std::array::from_fn(|i| e.wind[i] + add_wind[i]);
             }
             "emitscale" => e.size = g.curve("Emit Scale").unwrap_or_else(|| Curve::constant(1.0)),
-            "emitscalexyz" => e.size = g.curve("Emit Scale X").unwrap_or_else(|| Curve::constant(1.0)),
+            "emitscalexyz" => {
+                let x = g.curve("Emit Scale X");
+                let y = g.curve("Emit Scale Y");
+                let z = g.curve("Emit Scale Z");
+                e.size = x.or(y).or(z).unwrap_or_else(|| Curve::constant(1.0));
+            }
             "emitcolour" => e.tint = g.colour("Emit Colour"),
             "scale" => e.life_size = g.curve("Scale"),
             "colour" => e.life_colour = g.colour("Colour"),
@@ -227,6 +234,12 @@ fn update(e: &mut Emitter, modules: &[Instance]) -> Vec<String> {
             name if name.starts_with("condition") || name.contains("interrupt") || name.contains("inertia") || ["collision", "windvelocitymultiplier", "environmentwind", "customwindomni", "customwindattraction", "emitspeedscale", "custom_emitscale_tlp", "syncedspawn", "updatespeedondeath", "emitmassmultiplier"].contains(&name) => {}
             name => skipped.push(name.to_string()),
         }
+    }
+    if wind_along != 0.0 {
+        e.along.keys.iter_mut().for_each(|k| k.value += wind_along);
+    }
+    if (size_mult - 1.0).abs() > 1e-6 {
+        e.size.keys.iter_mut().for_each(|k| k.value *= size_mult);
     }
     // The preset says how heavy a particle is against the air it falls through; rock unless one is chosen.
     let (weight, air) = match preset {

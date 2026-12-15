@@ -42,6 +42,7 @@ pub struct Layer {
     pub scalar: f32,
     pub tiling: [f32; 2],
     pub scroll: [f32; 2],
+    pub offset: [f32; 2],
     /// How far each particle's coordinates are shifted at random, either way.
     pub jitter: [f32; 2],
     pub rotation: [f32; 2],
@@ -52,7 +53,7 @@ pub struct Layer {
 impl Layer {
     /// A layer that overrides albedo with what it reads, untiled and unremapped, to fill in.
     fn plain() -> Self {
-        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) }
+        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], offset: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) }
     }
 }
 
@@ -94,6 +95,8 @@ pub struct Look {
     pub bend: Option<Bend>,
     /// The particles are joined in order into one ribbon, rather than drawn one by one.
     pub chains: bool,
+    /// Fades where the particle nears what lies behind it: the gap in world units, then the smoothstep's centre and steepness.
+    pub soft_particle: Option<[f32; 3]>,
 }
 
 impl Default for Look {
@@ -123,6 +126,7 @@ impl Default for Look {
             left_out: None,
             bend: None,
             chains: false,
+            soft_particle: None,
         }
     }
 }
@@ -205,9 +209,10 @@ impl Instance {
 
 /// The game's SmoothStep node, as the effect shader has it.
 fn smooth_step(x: f32, centre: f32, steepness: f32) -> f32 {
-    let c = centre.clamp(1e-4, 1.0 - 1e-4);
+    let c = centre.max(1e-4);
     let power = (2.0 / (1.0 - steepness).max(1e-3) - 1.0).clamp(-1e5, 1e5);
-    let y = 1.0 - c - ((1.0 - c.max(x)) / (1.0 - c)).clamp(0.0, 1.0).powf(power) * (1.0 - c) + (c.min(x) / c).clamp(0.0, 1.0).powf(power) * c;
+    let high = if c < 1.0 { ((1.0 - c.max(x)) / (1.0 - c)).clamp(0.0, 1.0) } else { 1.0 };
+    let y = 1.0 - c - high.powf(power) * (1.0 - c) + (c.min(x) / c).clamp(0.0, 1.0).powf(power) * c;
     if y.is_nan() { c } else { y.clamp(0.0, 1.0) }
 }
 
@@ -284,7 +289,6 @@ fn luminance(c: [f32; 3]) -> f32 {
 const QUIET: &[&str] = &[
     "disablezwrites",
     "disablelighting",
-    "softalphaparticle",
     "cameradepthbias",
     "zbias",
     "renderorder_01",
@@ -388,7 +392,7 @@ impl Look {
                 "basiccolour" | "basiccolourlod" | "dielectricspecgloss" => {
                     let texture = g.texture("base_color_texture").or_else(|| g.texture("AlbedoTransparency_TEX"));
                     if let Some(texture) = texture {
-                        layers.push(Layer { texture: Some(texture), srgb: true, shape: 0, channel: 0, target: BOTH, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) });
+                        layers.push(Layer { texture: Some(texture), srgb: true, target: BOTH, ..Layer::plain() });
                     }
                 }
                 "mask_texturestatic" | "mask_texturestatic_atlas" | "mask_dispersedtexturestatic" => {
@@ -399,7 +403,7 @@ impl Look {
                     let frames = if g.has("Number of Frames") { g.floats::<2>("Number of Frames").map(|f| f.max(1.0)) } else { [1.0; 2] };
                     layers.push(Layer {
                         texture: Some(texture),
-                        srgb: false,
+                        srgb: g.srgb("Texture"),
                         shape: 0,
                         channel: g.uint("Texture Channel") as u8,
                         target,
@@ -407,6 +411,7 @@ impl Look {
                         scalar: g.float("Operations Scalar"),
                         tiling: [tiling[0] * (multiplier[0] + multiplier[1]) * 0.5, tiling[1] * (multiplier[0] + multiplier[1]) * 0.5],
                         scroll: g.pairs_mid("UV Scrolling"),
+                        offset: [(offset[0] + offset[1]) * 0.5, (offset[2] + offset[3]) * 0.5],
                         jitter: [(offset[1] - offset[0]).abs() * 0.5, (offset[3] - offset[2]).abs() * 0.5],
                         rotation: g.range("UV Rotation"),
                         frames,
@@ -417,19 +422,14 @@ impl Look {
                     let Some(target) = drawn(g.uint("Channel to Affect")) else { continue };
                     let scale = g.floats::<2>("Scale Adjustment");
                     layers.push(Layer {
-                        texture: None,
-                        srgb: false,
                         shape: 1 + g.uint("Mask Type").min(2) as u8,
                         channel: 1,
                         target,
                         op: g.uint("Operation on Channel") as u8,
                         scalar: g.float("Operations Scalar"),
                         tiling: [if scale[0] == 0.0 { 1.0 } else { scale[0] }, if scale[1] == 0.0 { 1.0 } else { scale[1] }],
-                        scroll: [0.0; 2],
-                        jitter: [0.0; 2],
-                        rotation: [0.0; 2],
-                        frames: [1.0; 2],
                         remap: sampled(g.curve("Mask Shape")),
+                        ..Layer::plain()
                     });
                 }
                 "trail_sampler" | "alpha_texture_mask" => {
@@ -438,18 +438,13 @@ impl Look {
                     let turn = g.float("- Rotate UV") * std::f32::consts::PI;
                     layers.push(Layer {
                         texture: Some(texture),
-                        srgb: false,
-                        shape: 0,
                         channel: 1,
                         target: if g.name == "trail_sampler" { BOTH } else { 1 },
                         op: if g.name == "trail_sampler" { 3 } else { 2 },
-                        scalar: 0.0,
                         tiling: if g.has("02. Texture Tile") { g.floats::<2>("02. Texture Tile") } else { [1.0; 2] },
                         scroll: g.floats::<2>("03. Texture Scrolling"),
-                        jitter: [0.0; 2],
                         rotation: [turn, turn],
-                        frames: [1.0; 2],
-                        remap: sampled(None),
+                        ..Layer::plain()
                     });
                 }
                 "basic_flipbook" => {
@@ -491,21 +486,18 @@ impl Look {
                     if albedo != [0.0; 3] {
                         look.tint = std::array::from_fn(|i| look.tint[i] * albedo[i]);
                     }
-                    layers.push(Layer { texture: Some(texture), srgb: false, shape: 0, channel: 0, target: BOTH, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames, remap: sampled(None) });
+                    layers.push(Layer { texture: Some(texture), target: BOTH, frames, ..Layer::plain() });
                 }
                 "col_rgb_mult" | "rgbmult_albedo_hdr" | "rgbmult_albedo_hdr_prelight" => {
                     let (colour, intensity) = if g.name == "col_rgb_mult" { ("Col_RGB_Mult", "Multiplier") } else { ("00. Albedo Multiplier ( R G B )", "01. Final Intensity") };
-                    let c = g.floats::<3>(colour);
-                    let c = if c == [0.0; 3] { [1.0; 3] } else { c };
-                    let k = if g.float(intensity) == 0.0 { 1.0 } else { g.float(intensity) };
+                    let c = if g.has(colour) { g.floats::<3>(colour) } else { [1.0; 3] };
+                    let k = if g.has(intensity) { g.float(intensity) } else { 1.0 };
                     look.tint = std::array::from_fn(|i| look.tint[i] * c[i] * k);
                 }
                 "vibrance_albedo" | "vibrance_albedo_prelightfinal" => {
-                    let hue = g.floats::<3>("- Hue");
-                    let hue = if hue == [0.0; 3] { [1.0; 3] } else { hue };
-                    let boost = g.floats::<3>("- RGB Channel Boost");
-                    let boost = if boost == [0.0; 3] { [1.0; 3] } else { boost };
-                    let k = if g.float("- Intensity") == 0.0 { 1.0 } else { g.float("- Intensity") };
+                    let hue = if g.has("- Hue") { g.floats::<3>("- Hue") } else { [1.0; 3] };
+                    let boost = if g.has("- RGB Channel Boost") { g.floats::<3>("- RGB Channel Boost") } else { [1.0; 3] };
+                    let k = if g.has("- Intensity") { g.float("- Intensity") } else { 1.0 };
                     look.tint = std::array::from_fn(|i| look.tint[i] * hue[i] * boost[i] * k);
                 }
                 "luminancealpha" => look.luminance_alpha = true,
@@ -560,11 +552,22 @@ impl Look {
                 }
                 "channel_vibrance" | "particle_channel_vibrance" => {
                     let adjust = g.curve("Adjustment Curve");
-                    let tint = g.floats::<3>("Vibrance RGB Multiplier");
-                    let tint = if tint == [1.0; 3] || tint == [0.0; 3] { g.floats::<3>("Vibrance Color") } else { tint };
+                    let has_mult = g.has("Vibrance RGB Multiplier");
+                    let has_colour = g.has("Vibrance Color");
+                    let mult = if has_mult { g.floats::<3>("Vibrance RGB Multiplier") } else { [1.0; 3] };
+                    let base = if has_colour { g.floats::<3>("Vibrance Color") } else { [1.0; 3] };
                     look.recolour(|x| {
                         let k = adjust.as_ref().map_or(x, |c| c.at(x));
-                        tint.map(|t| t * k)
+                        if has_colour && base != [0.0; 3] {
+                            let v = vibrance(k, base);
+                            if has_mult && mult != [0.0; 3] {
+                                std::array::from_fn(|i| v[i] * mult[i])
+                            } else {
+                                std::array::from_fn(|i| v[i] * base[i])
+                            }
+                        } else {
+                            mult.map(|t| t * k)
+                        }
                     });
                 }
                 "scale" => look.size_life.extend(g.curve("Scale")),
@@ -594,6 +597,11 @@ impl Look {
                     }
                 }
                 "rotate_local" => look.roll = g.range("Rotate Z"),
+                "softalphaparticle" | "softalphaparticle_prelight" => {
+                    let [centre, steepness] = g.floats::<2>("Distance Center & Steepness");
+                    let gap = g.float("Distance");
+                    look.soft_particle = (gap > 0.0).then_some([gap, centre, steepness]);
+                }
                 "chaintotrail" | "custom_chaintotrail" => look.chains = true,
                 "shimmermulti" => shimmer *= g.float("- Shimmer Multi"),
                 name if name.contains("shimmer") => shimmering = true,
@@ -642,7 +650,7 @@ impl Look {
                 if bending_texture(&texture) {
                     look.bend = Some(Bend::Shimmer(1.0));
                 }
-                look.layers.push(Layer { texture: Some(texture), srgb: true, shape: 0, channel: 0, target: BOTH, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) });
+                look.layers.push(Layer { texture: Some(texture), srgb: true, target: BOTH, ..Layer::plain() });
             }
         }
         Some(look)
@@ -779,5 +787,32 @@ mod tests {
         let book = |random: bool| Look::from_instances(&[instance("basic_flipbook", &format!(r#"{{"00. Flipbook Texture": {{"path": "Art/tuft.dds"}}, "01. Number of Frames X & Y": {{"value": [4.0, 4.0]}}, "- Random Frame per Particle": {{"value": {random}}}}}"#))]);
         assert_eq!((book(false).flipbook, book(false).layers[0].frames, book(false).layers[0].target), (Some([4.0, 4.0]), [4.0, 4.0], 0));
         assert_eq!(book(true).flipbook, None);
+    }
+
+    #[test]
+    fn asymmetric_uv_offset_splits_into_midpoint_offset_and_half_jitter() {
+        let look = Look::from_instances(&[instance(
+            "mask_texturestatic",
+            r#"{"Texture": {"path": "Art/n.dds"}, "Channel to Affect": {"value": 1}, "UV Offset": {"value": [0.2, 0.6, -0.4, 0.0]}}"#,
+        )]);
+        let layer = &look.layers[0];
+        assert!((layer.offset[0] - 0.4).abs() < 1e-5 && (layer.offset[1] - -0.2).abs() < 1e-5, "{:?}", layer.offset);
+        assert!((layer.jitter[0] - 0.2).abs() < 1e-5 && (layer.jitter[1] - 0.2).abs() < 1e-5, "{:?}", layer.jitter);
+    }
+
+    #[test]
+    fn soft_particles_fade_over_their_distance_through_a_smoothstep() {
+        let soft = |name: &str, params: &str| Look::from_instances(&[instance(name, params)]).soft_particle;
+        assert_eq!(soft("softalphaparticle", r#"{"Distance": {"value": 40.0}, "Distance Center & Steepness": {"value": [2.0, 0.1]}}"#), Some([40.0, 2.0, 0.1]));
+        assert_eq!(soft("softalphaparticle_prelight", r#"{"Distance": {"value": 20.0}, "Distance Center & Steepness": {}}"#), Some([20.0, 0.0, 0.0]));
+        assert_eq!(soft("softalphaparticle", r#"{"Distance": {}}"#), None);
+    }
+
+    #[test]
+    fn smooth_step_matches_the_game_node_with_its_centre_past_one() {
+        assert!((smooth_step(0.3, 0.5, 0.0) - 0.3).abs() < 1e-5, "no steepness is a straight line");
+        let power = 2.0 / 0.9 - 1.0;
+        assert!((smooth_step(0.5, 2.0, 0.1) - 2.0 * 0.25_f32.powf(power)).abs() < 1e-5);
+        assert_eq!(smooth_step(3.0, 2.0, 0.1), 1.0);
     }
 }
