@@ -636,6 +636,35 @@ impl DatViewer {
         self.reader.as_ref().map(|r| r.filename.as_str())
     }
 
+    pub fn reset_for_new_source(&mut self) {
+        self.reader = None;
+        self.error_msg = None;
+        self.row_cache.clear();
+        self.nav_request = None;
+        self.pending_scroll_row = None;
+        self.table = None;
+        self.filter.clear();
+        self.opening_filter = None;
+        self.sort = None;
+        self.invalidate_view();
+        self.selected_row = None;
+        self.hidden_cols.clear();
+        self.scroll_to_row = None;
+        self.related.clear();
+        self.guessed = None;
+        self.aligned = None;
+        self.table_stats = None;
+        self.request_table_stats = false;
+        self.table_stats_loading = false;
+        self.fk_suggestions = None;
+        self.editor = None;
+        self.notice = None;
+        self.client = None;
+        self.client_findings = None;
+        self.refit = None;
+        self.prev_patch = None;
+    }
+
     pub fn set_schema(&mut self, schema: Schema, date: String) {
         self.base_schema = Some(schema);
         self.schema_date = date;
@@ -665,14 +694,21 @@ impl DatViewer {
         self.fk_suggestions = None;
         self.related.clear();
         self.row_cache.clear();
+        self.client_findings = None;
         self.invalidate_view();
     }
 
-    fn persist_overrides(&mut self) {
-        self.notice = Some(match self.overrides.save(&self.overrides_path) {
-            Ok(()) => format!("Saved {}", self.overrides_path.display()),
-            Err(e) => format!("Could not write {}: {}", self.overrides_path.display(), e),
-        });
+    fn persist_overrides(&mut self) -> bool {
+        match self.overrides.save(&self.overrides_path) {
+            Ok(()) => {
+                self.notice = Some(format!("Saved {}", self.overrides_path.display()));
+                true
+            }
+            Err(e) => {
+                self.notice = Some(format!("Could not write {}: {}", self.overrides_path.display(), e));
+                false
+            }
+        }
     }
 
     /// Starts carrying this table's column names over from `version`, which is
@@ -747,22 +783,25 @@ impl DatViewer {
             Ok(report) => {
                 let carried = report.carried.len();
                 let total = carried + report.lost.len();
-                self.notice = Some(match report.lost.is_empty() {
+                let summary = match report.lost.is_empty() {
                     true => format!("{}: all {} columns carried over from {} and saved", name, total, version),
                     false => format!(
                         "{}: {} of {} columns carried over from {} and saved. Still unnamed: {}",
                         name, carried, total, version, report.lost.join(", ")
                     ),
-                });
-                self.save_override(&name, report.table.columns, is_poe2);
+                };
+                if self.save_override(&name, report.table.columns, is_poe2) {
+                    self.notice = Some(summary);
+                }
             }
             Err(e) => self.notice = Some(e),
         }
     }
-    fn save_override(&mut self, name: &str, columns: Vec<Column>, is_poe2: bool) {
+    fn save_override(&mut self, name: &str, columns: Vec<Column>, is_poe2: bool) -> bool {
         self.overrides.upsert(Table { name: name.to_string(), columns, tags: None, valid_for: Some(game_mask(is_poe2)), custom: true });
-        self.persist_overrides();
+        let ok = self.persist_overrides();
         self.rebuild_schema();
+        ok
     }
 
     fn revert_override(&mut self, name: &str, is_poe2: bool) {
@@ -1143,6 +1182,8 @@ impl DatViewer {
                     ui.colored_label(amber, msg);
                     if ui.small_button("Show schema layout").clicked() {
                         self.use_aligned = false;
+                        self.row_cache.clear();
+                        self.invalidate_view();
                     }
                     if ui.small_button("Save as custom layout").on_hover_text("Keep this layout in schema_overrides.json").clicked() {
                         pending.push(Deferred::Save { name: table.name.clone(), columns: table.columns.clone() });
@@ -1158,6 +1199,8 @@ impl DatViewer {
                     );
                     if ui.small_button("Re-fit to data").clicked() {
                         self.use_aligned = true;
+                        self.row_cache.clear();
+                        self.invalidate_view();
                     }
                     self.refit_button(ui, &table.name, is_poe2);
                 });
@@ -1444,7 +1487,9 @@ impl DatViewer {
         }
         for d in pending {
             match d {
-                Deferred::Save { name, columns } => self.save_override(&name, columns, is_poe2),
+                Deferred::Save { name, columns } => {
+                    self.save_override(&name, columns, is_poe2);
+                }
                 Deferred::Revert(name) => self.revert_override(&name, is_poe2),
             }
         }

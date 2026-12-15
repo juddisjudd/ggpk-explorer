@@ -428,6 +428,11 @@ impl TreeView {
                     let _ = tx.send((results, descendants, count, gen_id, matched_hashes));
                     ctx.request_repaint();
                 });
+            } else {
+                self.is_searching = false;
+                self.matched_results.clear();
+                self.matched_descendants.clear();
+                self.match_count = 0;
             }
         }
 

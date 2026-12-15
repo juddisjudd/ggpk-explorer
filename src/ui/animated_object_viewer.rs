@@ -217,8 +217,25 @@ fn hang(skeleton: &mut Skeleton, sockets: &[Socket], at: &str, path: &str, loade
     let name = path.rsplit('/').next().unwrap_or(path).to_string();
     let lower = path.to_ascii_lowercase();
     if !lower.ends_with(".ao") {
+        if lower.ends_with(".sm") {
+            let part = read_skin(path, loader)?;
+            if part.is_skinned() {
+                if let Some(bone) = part.highest_bone().filter(|&b| b as usize >= skeleton.len()) {
+                    return Err(format!("names bone {}, and the holder has {} bones", bone, skeleton.len()));
+                }
+                let mut holder = Skeleton::default();
+                holder.names = skeleton.names.clone();
+                return Ok((Some(part), Some(Hung { at: at.to_string(), name, docs: Vec::new(), skeleton: holder, first: 0, blade: None })));
+            }
+            let (bone, offset_matrix) = fixed(at, skeleton)?;
+            let mut part = part;
+            let socket = skeleton.attach(&format!("{} at {}", name, at), &Skeleton::default(), bone, offset_matrix, &[]);
+            let blade = blade_of(&part.positions);
+            part.ride(socket + 1, socket);
+            return Ok((Some(part), Some(Hung { at: at.to_string(), name, docs: Vec::new(), skeleton: Skeleton::default(), first: socket + 1, blade })));
+        }
         let (bone, offset_matrix) = fixed(at, skeleton)?;
-        let mut part = if lower.ends_with(".sm") { read_skin(path, loader)? } else { read_mesh(path, loader)? };
+        let mut part = read_mesh(path, loader)?;
         let socket = skeleton.attach(&format!("{} at {}", name, at), &Skeleton::default(), bone, offset_matrix, &[]);
         let blade = blade_of(&part.positions);
         part.ride(socket + 1, socket);

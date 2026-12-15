@@ -138,10 +138,12 @@ impl SearchPage {
         });
     }
 
-    fn poll(&mut self, index: &Index) {
+    fn poll(&mut self, ctx: &egui::Context, index: &Index) {
         let Some(running) = &self.running else { return };
         let mut done = None;
+        let mut drained = 0usize;
         for event in running.events.try_iter().take(400) {
+            drained += 1;
             match event {
                 Event::Hits(hits) => self.rows.extend(hits.into_iter().filter_map(|hit| Some(Row { path: index.files.get(&hit.hash)?.path.clone(), hit }))),
                 Event::Progress { files, of } => self.progress = (self.progress.0.max(files), of),
@@ -152,6 +154,8 @@ impl SearchPage {
             self.running = None;
             self.finished = done;
             self.rows.sort_by(|a, b| a.path.cmp(&b.path).then(a.hit.line.cmp(&b.hit.line)));
+        } else if drained == 400 {
+            ctx.request_repaint();
         }
     }
 
@@ -186,7 +190,7 @@ impl SearchPage {
             ui.label(hint(ui, "Open a GGPK or a Steam folder first."));
             return actions;
         };
-        self.poll(sources.index);
+        self.poll(ui.ctx(), sources.index);
 
         let mut go = false;
         egui::Grid::new("search_fields").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
@@ -200,8 +204,9 @@ impl SearchPage {
                 match self.running.is_some() {
                     true => {
                         if action(ui, "Stop", Kind::Secondary, true).clicked() {
+                            let seconds = self.running.as_ref().map_or(0.0, |r| r.started.elapsed().as_secs_f32());
                             self.stop();
-                            self.finished = Some(Finished { files: self.progress.0, stopped: true, seconds: 0.0 });
+                            self.finished = Some(Finished { files: self.progress.0, stopped: true, seconds });
                         }
                     }
                     false => go |= action(ui, "Search", Kind::Primary, self.text.trim().chars().count() >= 2).clicked(),

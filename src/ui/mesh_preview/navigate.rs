@@ -302,7 +302,8 @@ pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &
             asked = view(side);
         }
         if pressed(Key::Num3) {
-            asked = view(2 + side);
+            let lr = if frame.z_up { side } else { 1 - side };
+            asked = view(2 + lr);
         }
         if pressed(Key::Num7) {
             asked = view(4 + side);
@@ -352,7 +353,7 @@ pub(super) fn pick(positions: &[[f32; 3]], indices: &[u32], triangles: impl Into
     let mut nearest = f32::INFINITY;
     for tri in triangles {
         let Some(corners) = indices.get(tri * 3..tri * 3 + 3) else { break };
-        let Some([a, b, c]) = corners.iter().map(|&i| positions.get(i as usize).copied()).collect::<Option<Vec<_>>>().and_then(|v| <[[f32; 3]; 3]>::try_from(v).ok()) else { continue };
+        let (Some(&a), Some(&b), Some(&c)) = (positions.get(corners[0] as usize), positions.get(corners[1] as usize), positions.get(corners[2] as usize)) else { continue };
         let (e1, e2) = (sub(b, a), sub(c, a));
         let p = super::cross(dir, e2);
         let det = dot(e1, p);

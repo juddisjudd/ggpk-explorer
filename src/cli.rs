@@ -1411,7 +1411,13 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
                 match flag {
                     "--gem-level" => skill.level = number(&given)?,
                     "--gem-quality" => skill.quality = number(&given)?,
-                    "--stat-set" => skill.stat_set = Some(number(&given)? as usize),
+                    "--stat-set" => {
+                        let idx = number(&given)?;
+                        if idx < 0 {
+                            return Err(format!("--stat-set needs a non-negative whole number, not {}", given));
+                        }
+                        skill.stat_set = Some(idx as usize);
+                    }
                     _ => {
                         let (name, level) = given.rsplit_once('=').map_or(Ok((given.as_str(), 1)), |(n, l)| number(l).map(|l| (n, l)))?;
                         skill.supports.push((name.trim().to_string(), level));
@@ -1518,7 +1524,7 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
                     engine.rule(stat, Rule { reads: Vec::new(), work: Box::new(move |_| value) });
                 }
                 engine.set_inputs(inputs.clone());
-                let name = |n: u32| stats.get(n as usize - 1).map_or("?", |s| s.as_str());
+                let name = |n: u32| (n as usize).checked_sub(1).and_then(|i| stats.get(i)).map_or("?", |s| s.as_str());
                 let mut lines = vec![format!("{} level {} in a level {} area on PoE 2 {}", base.class, build.level, build.area_level.unwrap_or(0), patch.as_deref().unwrap_or("(patch unknown)"))];
                 lines.push(String::new());
                 let wanted: Vec<&str> = SHEET.iter().copied().filter(|s| number.contains_key(s)).chain(shown.iter().map(|s| s.as_str())).collect();
@@ -1589,7 +1595,7 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
                     }
                 }
                 if let Some(ot) = &monster_ot {
-                    let level = enemy.level.unwrap_or(engine.value(number[MONSTER_LEVEL]) as i64);
+                    let level = enemy.level.unwrap_or_else(|| number.get(MONSTER_LEVEL).map_or(build.level as i64, |&n| engine.value(n) as i64));
                     let (values, _) = enemy::base_stats(ot, level, &enemy);
                     let mut foe = Engine::new(&image, &anchors, &constants)?;
                     if let Some(calls) = table_calls {

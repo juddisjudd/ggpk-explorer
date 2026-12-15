@@ -1272,13 +1272,12 @@ impl eframe::App for ExplorerApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        // Poll loader
-        if self.is_loading {
-             if let Some(rx) = &self.load_rx {
-                 match rx.try_recv() {
-                     Ok(result) => {
-                         self.is_loading = false;
-                         self.load_rx = None;
+        // Poll loader independently of shared is_loading so concurrent schema/export jobs cannot strand it.
+        if let Some(rx) = &self.load_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.load_rx = None;
+                    self.is_loading = self.export_status_rx.is_some() || self.schema_update_rx.is_some();
                          
                          match result {
                              Ok((reader_opt, index, is_poe2, path, extra_status, tree_view)) => {
@@ -1341,13 +1340,12 @@ impl eframe::App for ExplorerApp {
                      },
                      Err(std::sync::mpsc::TryRecvError::Empty) => {},
                      Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                         self.is_loading = false;
-                         self.load_rx = None; // clear it
-                         self.status_msg = "Error: Loaing thread disconnected (Panic?)".to_string();
+                         self.load_rx = None;
+                         self.is_loading = self.export_status_rx.is_some() || self.schema_update_rx.is_some();
+                         self.status_msg = "Error: Loading thread disconnected (Panic?)".to_string();
                          eprintln!("Loading thread disconnected!");
                      }
                  }
-             }
         }
         
     
@@ -1747,32 +1745,41 @@ impl eframe::App for ExplorerApp {
         }
 
         // Poll Export Status
-        if let Some(rx) = &self.export_status_rx {
-             match rx.try_recv() {
-                 Ok(status) => {
-                     match status {
-                         crate::export::ExportStatus::Progress { current, total, filename } => {
-                             self.status_msg = format!("Exporting: [{}/{}] {}", current, total, filename);
-                         },
-                         crate::export::ExportStatus::Complete { count: _, errors: _, message } => {
-                             self.status_msg = message;
-                             self.is_loading = false;
-                             self.export_status_rx = None;
-                         },
-                         crate::export::ExportStatus::Error(e) => {
-                             self.status_msg = format!("Export Critical Error: {}", e);
-                             self.is_loading = false;
-                             self.export_status_rx = None;
-                         }
-                     }
-                 },
-                 Err(std::sync::mpsc::TryRecvError::Empty) => {},
-                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                     self.status_msg = "Export Thread Disconnected".to_string();
-                     self.is_loading = false;
-                     self.export_status_rx = None;
-                 }
-             }
+        if let Some(rx) = self.export_status_rx.take() {
+            let mut keep = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(status) => match status {
+                        crate::export::ExportStatus::Progress { current, total, filename } => {
+                            self.status_msg = format!("Exporting: [{}/{}] {}", current, total, filename);
+                        }
+                        crate::export::ExportStatus::Complete { count: _, errors: _, message } => {
+                            self.status_msg = message;
+                            keep = false;
+                            break;
+                        }
+                        crate::export::ExportStatus::Error(e) => {
+                            self.status_msg = format!("Export Critical Error: {}", e);
+                            keep = false;
+                            break;
+                        }
+                    },
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.status_msg = "Export Thread Disconnected".to_string();
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                self.export_status_rx = Some(rx);
+            } else {
+                self.is_loading = self.load_rx.is_some() || self.schema_update_rx.is_some();
+            }
         }
 
 
@@ -1796,7 +1803,6 @@ impl eframe::App for ExplorerApp {
                  Ok(Ok(text)) => {
                      self.status_msg = "Schema Updated Successfully!".to_string();
                      self.settings_window.schema_status_msg = Some("Updated!".to_string());
-                     self.is_loading = false;
                      
 
                      if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -1818,20 +1824,21 @@ impl eframe::App for ExplorerApp {
                           self.status_msg = "Failed to parse new schema JSON".to_string();
                       }
                      
-                     self.schema_update_rx = None;
-                 },
-                 Ok(Err(e)) => {
-                     self.status_msg = format!("Schema Update Failed: {}", e);
-                     self.settings_window.schema_status_msg = Some("Failed".to_string());
-                     self.is_loading = false;
-                     self.schema_update_rx = None;
-                 },
-                 Err(std::sync::mpsc::TryRecvError::Empty) => {},
-                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                     self.status_msg = "Schema Update Thread Died".to_string();
-                     self.is_loading = false;
-                     self.schema_update_rx = None;
-                 }
+                      self.schema_update_rx = None;
+                      self.is_loading = self.load_rx.is_some() || self.export_status_rx.is_some();
+                  },
+                  Ok(Err(e)) => {
+                      self.status_msg = format!("Schema Update Failed: {}", e);
+                      self.settings_window.schema_status_msg = Some("Failed".to_string());
+                      self.schema_update_rx = None;
+                      self.is_loading = self.load_rx.is_some() || self.export_status_rx.is_some();
+                  },
+                  Err(std::sync::mpsc::TryRecvError::Empty) => {},
+                  Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                      self.status_msg = "Schema Update Thread Died".to_string();
+                      self.schema_update_rx = None;
+                      self.is_loading = self.load_rx.is_some() || self.export_status_rx.is_some();
+                  }
              }
         }
 

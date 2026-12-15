@@ -195,7 +195,7 @@ impl Default for ContentView {
             room_viewer_state: HashMap::new(),
             structured_json: HashMap::new(),
             thumbs: Background::new(96),
-            mesh_textures: Background::new(48),
+            mesh_textures: Background::new(256),
             mesh_cache: HashMap::new(),
             mesh_view_state: HashMap::new(),
             skinned_mesh_cache: HashMap::new(),
@@ -271,7 +271,8 @@ impl ContentView {
     /// described by their own tables and art. The schema, the CDN loader and
     /// the volume outlive the source.
     pub fn reset_for_new_source(&mut self) {
-        let dat_viewer = std::mem::take(&mut self.dat_viewer);
+        let mut dat_viewer = std::mem::take(&mut self.dat_viewer);
+        dat_viewer.reset_for_new_source();
         let cdn_loader = self.cdn_loader.take();
         let audio_volume = self.audio_volume;
         *self = Self { dat_viewer, cdn_loader, audio_volume, ..Self::default() };
@@ -338,23 +339,37 @@ impl ContentView {
 
     pub fn show(&mut self, ui: &mut egui::Ui, reader: Option<std::sync::Arc<crate::ggpk::reader::GgpkReader>>, selection: Option<FileSelection>, is_poe2: bool, bundle_index: &Option<std::sync::Arc<crate::bundles::index::Index>>) {
         if let Some(rx) = &self.skill_graph_db_rx {
-            if let Ok(result) = rx.try_recv() {
-                self.skill_graph_db_rx = None;
-                self.skill_graph_db_loading = false;
-                match result {
-                    Ok(db) => self.skill_graph_db = Some(std::sync::Arc::new(db)),
-                    Err(e) => println!("Skill graph DB build failed: {}", e),
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.skill_graph_db_rx = None;
+                    self.skill_graph_db_loading = false;
+                    match result {
+                        Ok(db) => self.skill_graph_db = Some(std::sync::Arc::new(db)),
+                        Err(e) => println!("Skill graph DB build failed: {}", e),
+                    }
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.skill_graph_db_rx = None;
+                    self.skill_graph_db_loading = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.atlas_skill_graph_db_rx {
-            if let Ok(result) = rx.try_recv() {
-                self.atlas_skill_graph_db_rx = None;
-                self.atlas_skill_graph_db_loading = false;
-                match result {
-                    Ok(db) => self.atlas_skill_graph_db = Some(std::sync::Arc::new(db)),
-                    Err(e) => println!("Atlas skill DB build failed: {}", e),
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.atlas_skill_graph_db_rx = None;
+                    self.atlas_skill_graph_db_loading = false;
+                    match result {
+                        Ok(db) => self.atlas_skill_graph_db = Some(std::sync::Arc::new(db)),
+                        Err(e) => println!("Atlas skill DB build failed: {}", e),
+                    }
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.atlas_skill_graph_db_rx = None;
+                    self.atlas_skill_graph_db_loading = false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -363,27 +378,34 @@ impl ContentView {
         self.mesh_textures.poll(ui.ctx(), |_, material| std::sync::Arc::new(material));
         self.poll_tree_export();
         if let Some(rx) = &self.psg_texture_rx {
-            if let Ok(batch) = rx.try_recv() {
-                self.psg_texture_rx = None;
-                for (path, decoded) in batch {
-                    self.psg_texture_pending.remove(&path);
-                    if decoded.is_none() {
-                        self.psg_texture_failed.insert(path.clone());
-                    }
-                    if let Some((color_image, orig_size)) = decoded {
-                        let options = if crate::skill_tree::art::is_connector_sheet(&path)
-                            || path.eq_ignore_ascii_case(crate::skill_tree::art::BACKGROUND_TILE)
-                            || path.eq_ignore_ascii_case(crate::skill_tree::art::POE2_ATLAS_BG_TILE)
-                        {
-                            egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..Default::default() }
-                        } else {
-                            egui::TextureOptions::default()
-                        };
-                        let handle = ui.ctx().load_texture(&path, color_image, options);
-                        self.psg_texture_sizes.insert(path.clone(), orig_size);
-                        self.psg_texture_cache.insert(path, handle);
+            match rx.try_recv() {
+                Ok(batch) => {
+                    self.psg_texture_rx = None;
+                    for (path, decoded) in batch {
+                        self.psg_texture_pending.remove(&path);
+                        if decoded.is_none() {
+                            self.psg_texture_failed.insert(path.clone());
+                        }
+                        if let Some((color_image, orig_size)) = decoded {
+                            let options = if crate::skill_tree::art::is_connector_sheet(&path)
+                                || path.eq_ignore_ascii_case(crate::skill_tree::art::BACKGROUND_TILE)
+                                || path.eq_ignore_ascii_case(crate::skill_tree::art::POE2_ATLAS_BG_TILE)
+                            {
+                                egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..Default::default() }
+                            } else {
+                                egui::TextureOptions::default()
+                            };
+                            let handle = ui.ctx().load_texture(&path, color_image, options);
+                            self.psg_texture_sizes.insert(path.clone(), orig_size);
+                            self.psg_texture_cache.insert(path, handle);
+                        }
                     }
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.psg_texture_rx = None;
+                    self.psg_texture_pending.clear();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -1361,7 +1383,8 @@ impl ContentView {
         files.sort_by(|a, b| a.1.path.cmp(&b.1.path));
 
         fn extension_of(path: &str) -> String {
-            path.rsplit('.').next().unwrap_or("").to_lowercase()
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+            name.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).unwrap_or_default()
         }
 
         let mut ext_counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -1863,25 +1886,32 @@ impl ContentView {
     fn show_bank_viewer(&mut self, ui: &mut egui::Ui, _file_info: &crate::bundles::index::FileInfo, hash: u64) {
         // Poll the in-flight stream decode
         if let Some(rx) = &self.bank_decode_rx {
-            if let Ok((h, idx, result)) = rx.try_recv() {
-                self.bank_decode_rx = None;
-                self.bank_decoding = None;
-                match result {
-                    Ok(bytes) => {
-                        // Decoded WAVs are large (a music track is ~50MB) —
-                        // only keep streams of the bank currently in view.
-                        self.bank_stream_cache.retain(|(h2, _), _| *h2 == h);
-                        self.bank_stream_cache.insert((h, idx), bytes.clone());
-                        match self.bank_decode_intent {
-                            BankStreamIntent::Play => {
-                                self.play_audio_bytes(bytes);
-                                self.bank_playing = Some((h, idx));
+            match rx.try_recv() {
+                Ok((h, idx, result)) => {
+                    self.bank_decode_rx = None;
+                    self.bank_decoding = None;
+                    match result {
+                        Ok(bytes) => {
+                            // Decoded WAVs are large (a music track is ~50MB) —
+                            // only keep streams of the bank currently in view.
+                            self.bank_stream_cache.retain(|(h2, _), _| *h2 == h);
+                            self.bank_stream_cache.insert((h, idx), bytes.clone());
+                            match self.bank_decode_intent {
+                                BankStreamIntent::Play => {
+                                    self.play_audio_bytes(bytes);
+                                    self.bank_playing = Some((h, idx));
+                                }
+                                BankStreamIntent::Export => self.save_bank_stream(h, idx, &bytes),
                             }
-                            BankStreamIntent::Export => self.save_bank_stream(h, idx, &bytes),
                         }
+                        Err(e) => self.last_error = Some(e),
                     }
-                    Err(e) => self.last_error = Some(e),
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.bank_decode_rx = None;
+                    self.bank_decoding = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -2957,22 +2987,35 @@ struct Background<D, T> {
     pending: std::collections::HashSet<String>,
     rx: Option<std::sync::mpsc::Receiver<Batch<D>>>,
     limit: usize,
+    active_keep: usize,
 }
 
 impl<D, T> Background<D, T> {
     fn new(limit: usize) -> Self {
-        Self { cache: HashMap::new(), order: Vec::new(), pending: std::collections::HashSet::new(), rx: None, limit }
+        Self { cache: HashMap::new(), order: Vec::new(), pending: std::collections::HashSet::new(), rx: None, limit, active_keep: limit }
+    }
+
+    fn touch(&mut self, path: &str) {
+        if let Some(pos) = self.order.iter().position(|p| p == path) {
+            let item = self.order.remove(pos);
+            self.order.push(item);
+        }
     }
 
     /// The paths neither decoded nor on their way, and where to send them once decoded; `None` while a batch is out.
-    fn start(&mut self, paths: Vec<String>) -> Option<(Vec<String>, std::sync::mpsc::Sender<Batch<D>>)> {
-        if self.rx.is_some() {
-            return None;
+    fn start(&mut self, mut paths: Vec<String>) -> Option<(Vec<String>, std::sync::mpsc::Sender<Batch<D>>)> {
+        paths.sort();
+        paths.dedup();
+        self.active_keep = self.limit.max(paths.len());
+        let mut missing = Vec::new();
+        for p in paths {
+            if self.cache.contains_key(&p) {
+                self.touch(&p);
+            } else if !self.pending.contains(&p) {
+                missing.push(p);
+            }
         }
-        let mut missing: Vec<String> = paths.into_iter().filter(|p| !self.cache.contains_key(p) && !self.pending.contains(p)).collect();
-        missing.sort();
-        missing.dedup();
-        if missing.is_empty() {
+        if self.rx.is_some() || missing.is_empty() {
             return None;
         }
         self.pending.extend(missing.iter().cloned());
@@ -2991,10 +3034,14 @@ impl<D, T> Background<D, T> {
                 for (path, decoded) in batch {
                     self.pending.remove(&path);
                     let kept = decoded.map(|decoded| keep(&path, decoded));
-                    self.cache.insert(path.clone(), kept);
-                    self.order.push(path);
+                    if self.cache.insert(path.clone(), kept).is_some() {
+                        self.touch(&path);
+                    } else {
+                        self.order.push(path);
+                    }
                 }
-                while self.order.len() > self.limit {
+                let cap = self.limit.max(self.active_keep);
+                while self.order.len() > cap {
                     let old = self.order.remove(0);
                     self.cache.remove(&old);
                 }
@@ -3574,6 +3621,41 @@ mod unreadable_tests {
         let lines = describe_not_a_table(&[1, 2, 3]);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("Not a data table.") && !lines[0].contains("below"));
+    }
+}
+
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+
+    fn deliver(bg: &mut Background<u32, u32>, ctx: &egui::Context, paths: &[&str]) {
+        let Some((missing, tx)) = bg.start(paths.iter().map(|p| p.to_string()).collect()) else { return };
+        tx.send(missing.into_iter().map(|p| (p, Some(1))).collect()).unwrap();
+        bg.poll(ctx, |_, d| d);
+    }
+
+    #[test]
+    fn what_is_in_view_stays_past_the_limit_and_the_least_recently_used_goes_first() {
+        let ctx = egui::Context::default();
+        let mut bg: Background<u32, u32> = Background::new(2);
+        deliver(&mut bg, &ctx, &["a", "b", "c"]);
+        assert_eq!(bg.cache.len(), 3, "a view of three keeps all three");
+        deliver(&mut bg, &ctx, &["a"]);
+        deliver(&mut bg, &ctx, &["a", "d"]);
+        let mut kept: Vec<&str> = bg.cache.keys().map(String::as_str).collect();
+        kept.sort();
+        assert_eq!(kept, ["a", "d"]);
+    }
+
+    #[test]
+    fn a_worker_that_dies_frees_its_paths_to_be_asked_again() {
+        let ctx = egui::Context::default();
+        let mut bg: Background<u32, u32> = Background::new(4);
+        let (_, tx) = bg.start(vec!["a".to_string()]).unwrap();
+        drop(tx);
+        bg.poll(&ctx, |_, d| d);
+        assert!(bg.rx.is_none() && bg.pending.is_empty());
+        assert!(bg.start(vec!["a".to_string()]).is_some());
     }
 }
 
