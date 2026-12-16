@@ -248,11 +248,20 @@ impl Hideout {
         paths.sort();
         paths.dedup();
         let mut bytes = (files.many)(&paths);
-        // A tile one cell across often keeps that cell under the bare root name.
+        // A tile one cell across often keeps that cell under the bare root name, and from version 15 every tile keeps all its cells there, laid out from its south-west corner.
         let bare: Vec<(usize, String)> = bytes.iter().enumerate().filter(|(_, b)| b.is_none()).filter_map(|(i, _)| Some((i, format!("{}.tgm", paths[i].strip_suffix("_c1r1.tgm")?)))).collect();
         let found = (files.many)(&bare.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>());
+        let mut whole = std::collections::HashSet::new();
         for ((i, _), b) in bare.into_iter().zip(found) {
+            if b.is_some() {
+                whole.insert(paths[i].clone());
+            }
             bytes[i] = b;
+        }
+        for (path, at) in cells.values_mut().flatten() {
+            if whole.contains(path.as_str()) {
+                *at = [0.0, 0.0];
+            }
         }
         let meshes: HashMap<String, MeshData> = paths
             .into_par_iter()

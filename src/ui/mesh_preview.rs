@@ -728,6 +728,21 @@ fn append_dolm(out: &mut MeshData, dolm: &Dolm) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// Adds a version 15 cell's share of a mesh, moved from the cell's frame into the tile's.
+fn append_cell_part(out: &mut MeshData, lod: &crate::parsers::model::dolm::Mesh, all: &[u32], part: &tgm::CellPart, [x, y]: [f32; 2]) {
+    let start = part.first_index as usize;
+    let Some(range) = all.get(start..start + part.indices as usize) else { return };
+    let (Some(&lo), Some(&hi)) = (range.iter().min(), range.iter().max()) else { return };
+    let Some(vertices) = lod.vertices.get(lo as usize..=hi as usize) else { return };
+    let base = out.positions.len();
+    push_vertices(out, vertices, AxisBytes::Signed);
+    for p in &mut out.positions[base..] {
+        p[0] += x;
+        p[1] += y;
+    }
+    out.indices.extend(range.iter().map(|i| i - lo + base as u32));
+}
+
 /// Triangle ranges for shapes that record only where each one starts.
 fn ranges_from_starts(starts: impl Iterator<Item = usize>, total: usize) -> Vec<(usize, usize)> {
     let starts: Vec<usize> = starts.map(|s| s.min(total)).collect();
@@ -775,6 +790,19 @@ pub fn extract(model: &ModelFile) -> Option<MeshData> {
                     let first = out.indices.len() / 3;
                     append_dolm(&mut out, &g.dolm);
                     out.shapes.push((if gi == 0 { "main".into() } else { "ground".into() }, first, out.indices.len() / 3 - first));
+                }
+            }
+            tgm::Section::V15(s) => {
+                let indices: Vec<Vec<u32>> = s.meshes.iter().map(|(_, m)| m.lods.first().map(|l| indices_of(&l.indices)).unwrap_or_default()).collect();
+                for (name, ground) in [("main", false), ("ground", true)] {
+                    let first = out.indices.len() / 3;
+                    for (cell, at) in s.placed_cells() {
+                        let Some(part) = (if ground { &cell.ground } else { &cell.main }) else { continue };
+                        if let Some(lod) = s.meshes[part.mesh as usize].1.lods.first() {
+                            append_cell_part(&mut out, lod, &indices[part.mesh as usize], part, at);
+                        }
+                    }
+                    out.shapes.push((name.into(), first, out.indices.len() / 3 - first));
                 }
             }
         },
@@ -1419,7 +1447,7 @@ mod tests {
         use crate::parsers::model::dolm::{Mesh, ShapeExtents, Vertex};
         let vertex = |pos: [f32; 3]| Vertex { pos, normal: [0, 0, -127, -128], tangent: [127, 0, 0, 127], tex_coord0: Some([pos[0], pos[1]]), tail_float: None, skin_bones: None, skin_weights: None, skin_extra: None, tex_coord1: None, extra_vformat_6: None };
         let lod = Mesh { shape_extents: vec![ShapeExtents { start_index: 0, count_index: 3 }], indices: IndexBuffer::U16(vec![0, 1, 2]), vertices: vec![vertex([0.0; 3]), vertex([1.0, 0.0, 0.0]), vertex([0.0, 1.0, 0.0])] };
-        let dolm = Dolm { c0h: 0, vertex_format: 0, lod_extents: Vec::new(), lods: vec![lod], extra_vformat_6: None, extra_vformat_6_c0h_2: None, extra_c0h_4: None };
+        let dolm = Dolm { c0h: 0, vertex_format: 0, lod_extents: Vec::new(), lods: vec![lod], extra_vformat_6: None, extra_vformat_6_c0h_2: None, extra_c0h_4: None, surface_area: None };
         let mut out = empty();
         append_dolm(&mut out, &dolm);
         assert_eq!(out.normals, vec![[0.0, 0.0, -1.0]; 3]);
@@ -1554,11 +1582,23 @@ mod tests {
             extra_vformat_6: None,
             extra_vformat_6_c0h_2: None,
             extra_c0h_4: None,
+            surface_area: None,
         };
         let mut out = empty();
         out.indices = vec![0; 3];
         assert_eq!(append_dolm(&mut out, &dolm), vec![(1, 2), (3, 3)]);
         assert_eq!(out.triangle_count(), 6);
+    }
+
+    #[test]
+    fn a_version_15_cell_lies_in_the_tile_by_its_place_in_the_grid() {
+        use crate::parsers::model::{tgm, ModelFile};
+        let mesh = extract(&ModelFile::Tgm(tgm::parse_tgm(&tgm::two_cell_tile()).unwrap())).unwrap();
+        assert_eq!((mesh.min, mesh.max), ([0.0, 0.0, 0.0], [500.0, 250.0, 0.0]));
+        assert_eq!(mesh.indices, vec![0, 1, 2, 1, 3, 2, 4, 5, 6, 5, 7, 6]);
+        assert_eq!(mesh.positions[4..], [[250.0, 0.0, 0.0], [250.0, 250.0, 0.0], [500.0, 0.0, 0.0], [500.0, 250.0, 0.0]]);
+        assert_eq!(mesh.shapes, vec![("main".to_string(), 0, 0), ("ground".to_string(), 0, 4)]);
+        assert_eq!(mesh.normals[0], [0.0, 0.0, -1.0]);
     }
 
     #[test]

@@ -69,6 +69,9 @@ pub struct Dolm {
     pub extra_vformat_6_c0h_2: Option<Vec<[u8; 4]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_c0h_4: Option<[u8; 4]>,
+    /// The most detailed LOD's triangle area, from format 6 on: 62,500 for one flat tile.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface_area: Option<f32>,
 }
 
 /// Index buffers use u16 indices while the vertex count fits, u32 otherwise.
@@ -132,8 +135,28 @@ pub fn parse_dolm(cur: &mut Cur) -> PResult<Dolm> {
         lod_extents.push(cur.u32s::<2>()?);
     }
     let mut lods = Vec::with_capacity(num_lods as usize);
+    let mut surface_area = None;
+    let mut extra_vformat_6 = None;
     for [num_triangles, num_vertices] in &lod_extents {
         lods.push(read_mesh(cur, num_shapes as usize, *num_triangles, *num_vertices, vertex_format)?);
+        // From format 5 on the client reads these per LOD, after its vertices.
+        if c0h >= 5 {
+            if (vertex_format >> 6) & 1 == 1 {
+                cur.check_count(num_shapes as usize, 36)?;
+                let per_shape = (0..num_shapes).map(|_| cur.bytes(36)).collect::<PResult<Vec<_>>>()?;
+                extra_vformat_6.get_or_insert(per_shape);
+            }
+            let pairs = cur.u32()? as usize;
+            cur.check_count(pairs, 8)?;
+            cur.skip(pairs * 8)?;
+            if c0h >= 6 {
+                let area = cur.f32()?;
+                surface_area.get_or_insert(area);
+            }
+        }
+    }
+    if c0h >= 5 {
+        return Ok(Dolm { c0h, vertex_format, lod_extents, lods, extra_vformat_6, extra_vformat_6_c0h_2: None, extra_c0h_4: None, surface_area });
     }
 
     let extra_vformat_6 = if (vertex_format >> 6) & 1 == 1 {
@@ -156,7 +179,7 @@ pub fn parse_dolm(cur: &mut Cur) -> PResult<Dolm> {
     };
     let extra_c0h_4 = if c0h == 4 && num_lods > 0 { Some(cur.arr::<4>()?) } else { None };
 
-    Ok(Dolm { c0h, vertex_format, lod_extents, lods, extra_vformat_6, extra_vformat_6_c0h_2, extra_c0h_4 })
+    Ok(Dolm { c0h, vertex_format, lod_extents, lods, extra_vformat_6, extra_vformat_6_c0h_2, extra_c0h_4, surface_area })
 }
 
 impl Dolm {
