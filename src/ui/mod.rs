@@ -40,6 +40,7 @@ pub mod skinned_mesh_viewer;
 pub mod animated_object_viewer;
 pub mod hideout_viewer;
 pub mod effects;
+mod window_state;
 
 fn load_icon() -> eframe::egui::IconData {
     let (icon_rgba, icon_width, icon_height) = {
@@ -124,6 +125,7 @@ pub fn run() -> eframe::Result<()> {
             .with_decorations(false)
             .with_resizable(true)
             .with_icon(load_icon()),
+        persistence_path: Some(crate::settings::AppSettings::get_app_data_dir().join(window_state::WINDOW_FILENAME)),
         ..Default::default()
     };
     

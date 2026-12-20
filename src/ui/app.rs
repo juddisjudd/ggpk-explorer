@@ -68,6 +68,7 @@ pub struct ExplorerApp {
     search_page: crate::ui::search_page::SearchPage,
     pub last_theme_dark: Option<bool>,
     pub last_applied_theme: Option<String>,
+    window_state: crate::ui::window_state::WindowState,
 }
 
 impl ExplorerApp {
@@ -187,6 +188,7 @@ impl ExplorerApp {
             search_page: crate::ui::search_page::SearchPage::default(),
             last_theme_dark: Some(is_dark),
             last_applied_theme: Some(settings.theme.clone()),
+            window_state: crate::ui::window_state::WindowState::restore(_cc, settings.window_maximized),
         };
 
 
@@ -1241,7 +1243,16 @@ fn download_latest_schema(target_path: &str) -> Result<String, String> {
 }
 
 impl eframe::App for ExplorerApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.window_state.save(storage);
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.window_state.track(ctx);
         // Enforce the preferred theme (Dark, Light, or System) dynamically
         let current_pref = self.settings.theme.as_str();
         if self.last_applied_theme.as_deref() != Some(current_pref) {
