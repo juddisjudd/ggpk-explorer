@@ -81,6 +81,8 @@ pub struct Emitter {
     pub tumble: bool,
     /// Centimetres either side of a card's middle at size 1.
     pub card: f32,
+    /// Lit from every side alike, as the client lights a legacy card (`render_downscale.fxgraph`, 0x1556860).
+    pub omni: bool,
     /// Update modules this view does not reproduce.
     pub unhandled: Vec<String>,
 }
@@ -150,6 +152,7 @@ impl Default for Emitter {
             mesh: None,
             tumble: false,
             card: CARD,
+            omni: false,
             unhandled: Vec::new(),
         }
     }
@@ -380,6 +383,7 @@ fn legacy_emitter(block: &Block, library: &mut Library) -> Part {
         mesh,
         tumble: mesh.is_some() && block.words("instance_rotation_offset_max").is_some_and(|w| w.iter().any(|v| v.parse::<f32>().is_ok_and(|x| x != 0.0))),
         card: LEGACY_CARD,
+        omni: mesh.is_none(),
         ..Emitter::default()
     };
     Part::Emitter(Box::new(e))

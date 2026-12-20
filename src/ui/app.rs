@@ -66,6 +66,7 @@ pub struct ExplorerApp {
     pub inspector_open: bool,
     pub command_palette: crate::ui::command_palette::CommandPalette,
     search_page: crate::ui::search_page::SearchPage,
+    levels_page: crate::ui::levels_page::LevelsPage,
     pub last_theme_dark: Option<bool>,
     pub last_applied_theme: Option<String>,
     window_state: crate::ui::window_state::WindowState,
@@ -186,6 +187,7 @@ impl ExplorerApp {
             inspector_open: true,
             command_palette: crate::ui::command_palette::CommandPalette::default(),
             search_page: crate::ui::search_page::SearchPage::default(),
+            levels_page: crate::ui::levels_page::LevelsPage::default(),
             last_theme_dark: Some(is_dark),
             last_applied_theme: Some(settings.theme.clone()),
             window_state: crate::ui::window_state::WindowState::restore(_cc, settings.window_maximized),
@@ -1335,6 +1337,7 @@ impl eframe::App for ExplorerApp {
                                  self.tree_view = tree_view;
                                  self.tree_view.set_search_index(self.bundle_index.clone());
                                  self.search_page.reset();
+                                 self.levels_page.reset();
 
                                  if let Some(reader) = &reader_opt {
                                      let game_ver = if self.is_poe2 { "PoE 2" } else { "PoE 1" };
@@ -1363,15 +1366,16 @@ impl eframe::App for ExplorerApp {
         let is_loaded = self.reader.is_some() || self.bundle_index.is_some();
         let selected_before = self.selected_file.clone();
         let on_home = is_loaded && self.selected_file.is_none();
-        let location = match (self.settings_window.is_open(), self.patch_page.is_open(), self.search_page.is_open()) {
-            (true, _, _) => "Settings".to_string(),
-            (false, true, _) => "Patch".to_string(),
-            (false, false, true) => "Search".to_string(),
-            (false, false, false) if on_home => "Home".to_string(),
-            (false, false, false) => self.current_location_label(),
+        let location = match (self.settings_window.is_open(), self.patch_page.is_open(), self.search_page.is_open(), self.levels_page.is_open()) {
+            (true, ..) => "Settings".to_string(),
+            (false, true, ..) => "Patch".to_string(),
+            (false, false, true, _) => "Search".to_string(),
+            (false, false, false, true) => "Levels".to_string(),
+            (false, false, false, false) if on_home => "Home".to_string(),
+            (false, false, false, false) => self.current_location_label(),
         };
         // A page has no file for the inspector to describe.
-        let on_page = on_home || self.settings_window.is_open() || self.patch_page.is_open() || self.search_page.is_open();
+        let on_page = on_home || self.settings_window.is_open() || self.patch_page.is_open() || self.search_page.is_open() || self.levels_page.is_open();
         // While a game is opening, the switch already shows the one that was asked for.
         let settled = is_loaded && !self.is_loading;
         let games = crate::ui::chrome::GameSwitch {
@@ -1446,12 +1450,20 @@ impl eframe::App for ExplorerApp {
             self.settings_window.close();
             self.patch_page.close();
             self.search_page.close();
+            self.levels_page.close();
             self.selected_file = None;
         }
         if chrome_actions.open_search || ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::F)) {
             self.settings_window.close();
             self.patch_page.close();
+            self.levels_page.close();
             self.search_page.open();
+        }
+        if chrome_actions.open_levels {
+            self.settings_window.close();
+            self.patch_page.close();
+            self.search_page.close();
+            self.levels_page.open();
         }
         if chrome_actions.open_diff {
             self.diff_window.open_window();
@@ -1631,6 +1643,7 @@ impl eframe::App for ExplorerApp {
         let mut patch_actions = crate::ui::patch_page::PatchActions::default();
         let mut home_actions = crate::ui::home::HomeActions::default();
         let mut search_actions = crate::ui::search_page::SearchActions::default();
+        let mut levels_actions = crate::ui::levels_page::LevelsActions::default();
         egui::CentralPanel::default().show(ctx, |ui| {
              if self.settings_window.is_open() {
                  let loaded = (self.reader.is_some() || self.bundle_index.is_some())
@@ -1648,6 +1661,24 @@ impl eframe::App for ExplorerApp {
              } else if self.search_page.is_open() {
                  let sources = self.bundle_index.as_ref().map(|index| crate::ui::search_page::Sources { index, reader: self.reader.as_ref(), steam: self.content_view.steam_loader.as_ref() });
                  search_actions = self.search_page.show(ui, sources);
+             } else if self.levels_page.is_open() {
+                 let install = self.settings.install_root(open_game).map(std::path::Path::to_path_buf);
+                 let keep = crate::settings::AppSettings::cache_dir(open_game).join(crate::ui::levels_page::KEPT_FOLDER).join(&open_version);
+                 let steam = self.content_view.steam_loader.clone();
+                 if let Some(index) = self.bundle_index.as_ref() {
+                     let sources = crate::ui::levels_page::Sources { index, reader: self.reader.as_ref(), steam: steam.as_ref(), schema: self.content_view.dat_viewer.schema.as_ref(), is_poe2: self.is_poe2, install: install.clone(), keep: keep.clone() };
+                     self.levels_page.read(ui.ctx(), &sources);
+                 }
+                 let client = install.clone().map(|install| (install, keep.clone()));
+                 let sources = self.bundle_index.as_ref().map(|index| crate::ui::levels_page::Sources { index, reader: self.reader.as_ref(), steam: steam.as_ref(), schema: None, is_poe2: self.is_poe2, install, keep });
+                 let (content_view, reader, index) = (&mut self.content_view, self.reader.clone(), self.bundle_index.clone());
+                 levels_actions = self.levels_page.show(ui, sources.as_ref(), &mut |ui, area, layout, held| {
+                     let index = index.as_ref()?;
+                     match layout {
+                         Some(layout) => content_view.show_generated(ui, area, layout, held, client.clone(), reader.clone(), index),
+                         None => content_view.show_level(ui, area, held, reader.clone(), index),
+                     }
+                 });
              } else if is_loaded && self.selected_file.is_none() {
                  let headline = self.patch_report.as_ref().map(|r| r.headline());
                  let source = self.settings.steam_path_for(open_game).or(self.settings.ggpk_path_for(open_game)).cloned().unwrap_or_default();
@@ -1689,6 +1720,9 @@ impl eframe::App for ExplorerApp {
             }
             self.selected_file = Some(FileSelection::BundleFile(opened.hash));
             self.search_page.close();
+        }
+        if let (Some(path), Some(index)) = (levels_actions.open, self.bundle_index.as_ref()) {
+            self.content_view.open_path(index, &path);
         }
         if let Some(kind) = home_actions.filter_kind {
             self.tree_view.set_filter(&kind.query());
@@ -1899,6 +1933,7 @@ impl eframe::App for ExplorerApp {
         if self.selected_file.is_some() && self.selected_file != selected_before {
             self.patch_page.close();
             self.search_page.close();
+            self.levels_page.close();
         }
 
         handle_resize_zones(ctx);

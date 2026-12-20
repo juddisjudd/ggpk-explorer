@@ -10,8 +10,11 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
+mod game;
 mod gpu;
 mod navigate;
+
+pub use game::{texture_paths, GamePipeline, GameShading, HalfTexture, GGX_LOOKUP};
 
 const MAX_TRIS: usize = 300_000;
 const MAX_WIRE_TRIS: usize = 60_000;
@@ -25,8 +28,16 @@ pub struct Material {
     /// The map the lit picture reads surface detail from, and how its channels are packed.
     pub surface: Option<(MeshTexture, SurfaceMap)>,
     pub glow: Option<GlowMap>,
-    /// A material that only casts a shadow in the game, so its shapes are left out.
+    /// A material the game never draws in the world, since it only casts a shadow or shows on the minimap, so its shapes are left out.
     pub hidden: bool,
+    /// Shown only on the minimap, so it casts no shadow either.
+    pub minimap_only: bool,
+    /// A water surface, which the graphics card draws over what lies beneath it.
+    pub water: bool,
+    /// Drawn by the game only into depth, as the far plane, after its opaque shapes and before the rest, so what is drawn after shows through them (`DepthOverride`).
+    pub depth_override: bool,
+    /// Drawn in the game's opaque pass, which comes before its depth overrides.
+    pub opaque: bool,
 }
 
 /// What a material adds after lighting: its texture, the texture whose red masks it, and its colour times its intensity.
@@ -39,8 +50,13 @@ pub struct GlowMap {
 /// A texture at each halving of its size, so a triangle drawn small reads texels near its own size.
 pub struct MeshTexture {
     levels: Vec<Level>,
-    /// Whether any texel is clear enough to cut a hole in what it covers.
-    cut_out: bool,
+    /// The alpha it cuts holes below, when any texel is under it.
+    cut_out: Option<f32>,
+}
+
+/// Whether the game drops a texel of this alpha: its shaders test `alpha - cut + 0.001 < 0`.
+fn dropped(alpha: f32, cut: f32) -> bool {
+    alpha / 255.0 + 0.001 < cut
 }
 
 struct Level {
@@ -51,11 +67,50 @@ struct Level {
 
 impl MeshTexture {
     pub fn new(image: &image::RgbaImage) -> Self {
+        Self::cut_at(image, crate::ui::material_viewer::ALPHA_CUT)
+    }
+
+    /// A texture that cuts holes where its alpha is below `cut`.
+    pub fn cut_at(image: &image::RgbaImage, cut: f32) -> Self {
         let mut levels = vec![Level { width: image.width().max(1) as usize, height: image.height().max(1) as usize, pixels: image.pixels().map(|p| p.0).collect() }];
         while let Some(smaller) = levels.last().filter(|l| l.width > 1 || l.height > 1).map(Level::halved) {
             levels.push(smaller);
         }
-        Self { cut_out: image.pixels().any(|p| p.0[3] < 128), levels }
+        Self { cut_out: image.pixels().any(|p| dropped(p.0[3] as f32, cut)).then_some(cut), levels }
+    }
+
+    /// A texture read as numbers rather than seen, at the levels its `.dds` keeps.
+    pub fn from_dds(bytes: &[u8]) -> Result<Self, String> {
+        let at = bytes.windows(4).take(64).position(|w| w == b"DDS ").unwrap_or(0);
+        let dds = ddsfile::Dds::read(&mut std::io::Cursor::new(&bytes[at..])).map_err(|e| e.to_string())?;
+        let surface = image_dds::Surface::from_dds(&dds).map_err(|e| e.to_string())?;
+        let texels = surface.decode_rgba8().map_err(|e| e.to_string())?.data;
+        let (width, height) = (surface.width as usize, surface.height as usize);
+        let mut levels = Vec::new();
+        let mut start = 0;
+        for mip in 0..surface.mipmaps as usize {
+            let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
+            let Some(level) = texels.get(start..start + w * h * 4) else { break };
+            levels.push(Level { width: w, height: h, pixels: level.as_chunks::<4>().0.to_vec() });
+            start += w * h * 4;
+        }
+        if levels.is_empty() {
+            return Err("the texture holds no texels".to_string());
+        }
+        Ok(Self { levels, cut_out: None })
+    }
+
+    /// The texture in a `.dds` from its first level no wider or taller than `largest`, decoding only that one.
+    pub fn from_dds_largest(bytes: &[u8], largest: u32) -> Result<Self, String> {
+        let at = bytes.windows(4).take(64).position(|w| w == b"DDS ").unwrap_or(0);
+        let dds = ddsfile::Dds::read(&mut std::io::Cursor::new(&bytes[at..])).map_err(|e| e.to_string())?;
+        let mips = dds.get_num_mipmap_levels().max(1);
+        let (mut mip, mut side) = (0, dds.get_width().max(dds.get_height()));
+        while side > largest && mip + 1 < mips {
+            mip += 1;
+            side /= 2;
+        }
+        Ok(Self::new(&image_dds::image_from_dds(&dds, mip).map_err(|e| e.to_string())?))
     }
 
     /// The level for a triangle that spends `share` of the texture's area on each pixel it fills.
@@ -95,6 +150,114 @@ impl Level {
             upper + (lower - upper) * down
         })
     }
+}
+
+/// A cube of sky light in linear floats, its faces in the order +X, -X, +Y, -Y, +Z, -Z, from its largest kept level down.
+pub struct CubeMap {
+    pub size: usize,
+    /// Each level's six faces, four floats a texel, row by row.
+    pub levels: Vec<[Vec<f32>; 6]>,
+}
+
+impl CubeMap {
+    /// The cubemap in a `.dds`, without the levels wider than `largest`.
+    pub fn from_dds(bytes: &[u8], largest: usize) -> Result<Self, String> {
+        let at = bytes.windows(4).take(64).position(|w| w == b"DDS ").unwrap_or(0);
+        let dds = ddsfile::Dds::read(&mut std::io::Cursor::new(&bytes[at..])).map_err(|e| e.to_string())?;
+        let surface = image_dds::Surface::from_dds(&dds).map_err(|e| e.to_string())?;
+        if surface.layers != 6 || surface.width != surface.height {
+            return Err(format!("not a cubemap: {} layers of {}×{}", surface.layers, surface.width, surface.height));
+        }
+        let (size, mips) = (surface.width as usize, surface.mipmaps as usize);
+        let floats = surface.decode_rgbaf32().map_err(|e| e.to_string())?.data;
+        let side = |mip: usize| (size >> mip).max(1);
+        let layer_len: usize = (0..mips).map(|m| side(m) * side(m) * 4).sum();
+        if floats.len() < layer_len * 6 {
+            return Err("the cubemap holds fewer texels than its size says".to_string());
+        }
+        let first = (0..mips).find(|m| side(*m) <= largest).unwrap_or(mips - 1);
+        let levels = (first..mips)
+            .map(|mip| {
+                let start: usize = (0..mip).map(|m| side(m) * side(m) * 4).sum();
+                std::array::from_fn(|face| floats[face * layer_len + start..][..side(mip) * side(mip) * 4].to_vec())
+            })
+            .collect();
+        Ok(CubeMap { size: side(first), levels })
+    }
+}
+
+/// An area's colour table: a cube of colours the finished picture is looked up in, red across, green down and blue deep.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColourTable {
+    pub side: usize,
+    /// Red, green, blue and alpha bytes, sRGB-encoded, red changing fastest.
+    pub texels: Vec<u8>,
+}
+
+impl ColourTable {
+    /// The table in a `.post.dds`: a volume of four-byte texels, red or blue in the low byte.
+    pub fn from_dds(bytes: &[u8]) -> Result<Self, String> {
+        let at = bytes.windows(4).take(64).position(|w| w == b"DDS ").ok_or("not a DDS file")?;
+        let dds = &bytes[at..];
+        let word = |offset: usize| dds.get(offset..offset + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("the DDS header is cut short");
+        let (height, width, depth) = (word(12)? as usize, word(16)? as usize, word(24)? as usize);
+        let masks = [word(92)?, word(96)?, word(100)?];
+        let blue_first = match masks {
+            [0xff, 0xff00, 0xff_0000] => false,
+            [0xff_0000, 0xff00, 0xff] => true,
+            _ => return Err(format!("not a table of four-byte colours: masks {masks:x?}")),
+        };
+        if word(88)? != 32 {
+            return Err(format!("not a table of four-byte colours: {} bits", word(88)?));
+        }
+        if width == 0 || width != height || width != depth {
+            return Err(format!("not a cube of colours: {width}×{height}×{depth}"));
+        }
+        let mut texels = dds.get(128..128 + width * width * width * 4).ok_or("the table holds fewer colours than its size says")?.to_vec();
+        if blue_first {
+            texels.as_chunks_mut::<4>().0.iter_mut().for_each(|texel| texel.swap(0, 2));
+        }
+        Ok(ColourTable { side: width, texels })
+    }
+}
+
+/// The light an area is drawn in, from its `.env`: the sun and the sky's cubemaps, which only the graphics card draws.
+pub struct Lighting {
+    pub env: crate::parsers::env::Environment,
+    pub diffuse: Option<CubeMap>,
+    pub specular: Option<CubeMap>,
+    /// What the graphics card grades the finished picture through, as the game does.
+    pub colour_table: Option<ColourTable>,
+    /// Lamps, torches and fires; only the graphics card draws them.
+    pub lights: Vec<PointLight>,
+    /// The game's noise texture, which the cloud shadows and the fog are read from.
+    pub noise: Option<MeshTexture>,
+    pub fog: Option<ScreenFog>,
+    /// The game's own shaders for the area's shapes, set once they are found after the area is shown.
+    pub game: std::sync::OnceLock<Arc<GameShading>>,
+}
+
+/// An area's screen fog as its `ScreenspaceFogEnv` material draws it: the layer texture, the light it adds of its own, how much of the sky reaches it, and the ground it lies over.
+pub struct ScreenFog {
+    pub texture: MeshTexture,
+    pub ambient: [f32; 3],
+    pub occlusion: f32,
+    /// What the wind's strength is multiplied by, `Speed_multi`.
+    pub wind_speed: f32,
+    /// Where the fog thins as it does around the player, when the material fixes it in the world rather than on the player.
+    pub thinned_at: Option<[f32; 2]>,
+    /// The client's height map as halves, every level of it.
+    pub heights: Vec<([usize; 2], Vec<u16>)>,
+    /// The world the height map spans, in units.
+    pub span: [f32; 2],
+}
+
+/// A light at a point, as the game's point light: ten times its colour where it stands, fading to nothing at its radius.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointLight {
+    pub at: [f32; 3],
+    pub colour: [f32; 3],
+    pub radius: f32,
 }
 
 /// A colour byte as the amount of light it stands for, and that amount back as a byte.
@@ -183,7 +346,7 @@ struct ScreenTriangle<'a> {
     shade: [f32; 3],
     tint: [f32; 3],
     texture: Option<&'a Level>,
-    cut_out: bool,
+    cut_out: Option<f32>,
     /// For the lit picture: where each corner is, which way it faces, and which way its texture runs across and down.
     world: [[f32; 3]; 3],
     normal: [[f32; 3]; 3],
@@ -375,7 +538,7 @@ fn rasterize(width: usize, height: usize, triangles: &[ScreenTriangle], lights: 
                     if wa < 0.0 || wb < 0.0 || wc < 0.0 || inv_depth <= nearest[at] {
                         continue;
                     }
-                    if triangle.cut_out && triangle.texel(triangle.shares([wa, wb, wc]))[3] < 127.5 {
+                    if triangle.cut_out.is_some_and(|cut| dropped(triangle.texel(triangle.shares([wa, wb, wc]))[3], cut)) {
                         continue;
                     }
                     nearest[at] = inv_depth;
@@ -406,18 +569,70 @@ pub struct MeshData {
     /// One per position: the way the texture runs across, then the sign that turns normal x tangent to run down it; zero where the file gives none.
     pub tangents: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+    /// One per position where the mesh came from a DOLm block: the vertex as the game's own shaders take it; empty otherwise.
+    pub game: Vec<GameVertex>,
     /// Bone segments for skeletons.
     pub lines: Vec<(usize, usize)>,
     /// `(name, first triangle, triangle count)`.
     pub shapes: Vec<(String, usize, usize)>,
     /// The `.mat` each shape is drawn with, as a key into `Materials`, where the file names one.
     pub materials: Vec<Option<String>>,
+    /// One per shape: how the game draws it.
+    pub drawn: Vec<Drawn>,
     /// One per position for a mesh bound to bones: up to four bone indices and their weights out of 255; empty otherwise.
     pub skin: Vec<([u16; 4], [u8; 4])>,
     pub min: [f32; 3],
     pub max: [f32; 3],
+    /// How the vertices at its end move, where the graphics card bends them each frame.
+    pub rig: Option<Arc<Rig>>,
     /// Unique to this geometry, so a copy kept on the graphics card can be found again.
     serial: u64,
+}
+
+/// A vertex as the game's input layout hands it to its shaders: normal and tangent as signed bytes over 127, not made unit length, and the colour over 255.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GameVertex {
+    pub normal: [f32; 4],
+    pub tangent: [f32; 4],
+    pub uv2: [f32; 2],
+    pub colour: [f32; 4],
+    pub group: u32,
+}
+
+impl Default for GameVertex {
+    fn default() -> Self {
+        GameVertex { normal: [0.0; 4], tangent: [0.0; 4], uv2: [0.0; 2], colour: [1.0; 4], group: 0 }
+    }
+}
+
+fn snorm(byte: i8) -> f32 {
+    (byte as f32 / 127.0).max(-1.0)
+}
+
+/// What the game draws a shape as, which decides the graphs its material's shaders are built from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MeshKind {
+    #[default]
+    Model,
+    Tile,
+    /// A tile's ground, which the game blends from the grounds under it.
+    Ground,
+}
+
+/// How the game draws a shape: as what, and the DOLm vertex format of its mesh where the file has one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Drawn {
+    pub kind: MeshKind,
+    pub format: Option<u32>,
+}
+
+/// The vertices from `from` on as the graphics card bends them: each drawn from its model's bind pose through its bones, the palette of bone matrices sent each frame in `Motion`.
+pub struct Rig {
+    pub from: usize,
+    /// Per moving vertex, twelve floats: its position, normal and tangent in its model's bind pose, the first two padded.
+    pub bind: Vec<f32>,
+    /// Per moving vertex: the palette matrix its copy's bones start at, the top bit set where the copy is mirrored; its four bones two to a word; its four weights out of 255.
+    pub skin: Vec<[u32; 4]>,
 }
 
 /// A skinned mesh's vertices once its bones have moved.
@@ -435,6 +650,8 @@ pub struct Motion<'a> {
     pub version: u64,
     pub effects: Option<crate::ui::effects::Shown<'a>>,
     pub bounds: Option<([f32; 3], [f32; 3])>,
+    /// The bone matrices the mesh's `Rig` bends its vertices through, twelve floats each: three rows acting on a point.
+    pub palette: Option<&'a [f32]>,
 }
 
 impl MeshData {
@@ -458,7 +675,11 @@ impl MeshData {
         if !self.skin.is_empty() {
             self.skin.resize(self.positions.len(), ([0; 4], [255, 0, 0, 0]));
         }
+        if !self.game.is_empty() {
+            self.game.resize(self.positions.len(), GameVertex::default());
+        }
         self.materials.resize(self.shapes.len(), None);
+        self.drawn.resize(self.shapes.len(), Drawn::default());
         self.serial = next_serial();
         self
     }
@@ -491,13 +712,26 @@ impl MeshData {
                 false => self.skin.extend(std::iter::repeat_n(([0; 4], [255, 0, 0, 0]), other.positions.len())),
             }
         }
+        if !self.game.is_empty() || !other.game.is_empty() {
+            self.game.resize(self.positions.len(), GameVertex::default());
+            match other.game.is_empty() {
+                false => self.game.extend(other.game),
+                true => self.game.extend(std::iter::repeat_n(GameVertex::default(), other.positions.len())),
+            }
+        }
         self.positions.extend(other.positions);
         self.uvs.extend(other.uvs);
         self.normals.extend(other.normals);
         self.tangents.extend(other.tangents);
         self.indices.extend(other.indices.into_iter().map(|i| i + base));
+        self.materials.resize(self.shapes.len(), None);
+        self.drawn.resize(self.shapes.len(), Drawn::default());
+        let (mut materials, mut drawn) = (other.materials, other.drawn);
+        materials.resize(other.shapes.len(), None);
+        drawn.resize(other.shapes.len(), Drawn::default());
         self.shapes.extend(other.shapes.into_iter().map(|(name, start, count)| (name, start + first, count)));
-        self.materials.extend(other.materials);
+        self.materials.extend(materials);
+        self.drawn.extend(drawn);
         let whole = std::mem::replace(self, empty());
         *self = whole.finish();
     }
@@ -505,12 +739,18 @@ impl MeshData {
     /// Drops the triangles of every shape named in `names`, ignoring case; returns how many shapes went.
     pub fn hide_shapes(&mut self, names: &[String]) -> usize {
         let hidden: Vec<usize> = self.shapes.iter().enumerate().filter(|(_, (name, _, _))| names.iter().any(|n| n.eq_ignore_ascii_case(name))).map(|(i, _)| i).collect();
+        self.drop_shapes(&hidden)
+    }
+
+    /// Drops the triangles of the shapes numbered in `hidden`; returns how many shapes went.
+    pub fn drop_shapes(&mut self, hidden: &[usize]) -> usize {
         if hidden.is_empty() {
             return 0;
         }
         let mut indices = Vec::with_capacity(self.indices.len());
-        let mut shapes = Vec::with_capacity(self.shapes.len() - hidden.len());
+        let mut shapes = Vec::with_capacity(self.shapes.len().saturating_sub(hidden.len()));
         let mut materials = Vec::with_capacity(shapes.capacity());
+        let mut drawn = Vec::with_capacity(shapes.capacity());
         for (i, (name, start, count)) in self.shapes.iter().enumerate() {
             if hidden.contains(&i) {
                 continue;
@@ -518,10 +758,17 @@ impl MeshData {
             shapes.push((name.clone(), indices.len() / 3, *count));
             indices.extend_from_slice(&self.indices[start * 3..(start + count) * 3]);
             materials.push(self.materials.get(i).cloned().flatten());
+            drawn.push(self.drawn.get(i).copied().unwrap_or_default());
         }
-        (self.indices, self.shapes, self.materials) = (indices, shapes, materials);
+        (self.indices, self.shapes, self.materials, self.drawn) = (indices, shapes, materials, drawn);
         self.serial = next_serial();
         hidden.len()
+    }
+
+    /// A copy without bones that keeps the vertices where `posed` put them.
+    pub fn still(&self, posed: Posed) -> MeshData {
+        let Posed { positions, normals, tangents } = posed;
+        MeshData { positions, normals, tangents, uvs: self.uvs.clone(), game: self.game.clone(), indices: self.indices.clone(), shapes: self.shapes.clone(), materials: self.materials.clone(), drawn: self.drawn.clone(), ..empty() }.finish()
     }
 
     /// The vertices carried by `skinning`, one matrix per bone; an unskinned mesh comes back as it is.
@@ -604,7 +851,7 @@ fn next_serial() -> u64 {
 }
 
 fn empty() -> MeshData {
-    MeshData { positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), tangents: Vec::new(), indices: Vec::new(), lines: Vec::new(), shapes: Vec::new(), materials: Vec::new(), skin: Vec::new(), min: [0.0; 3], max: [0.0; 3], serial: 0 }
+    MeshData { positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), tangents: Vec::new(), game: Vec::new(), indices: Vec::new(), lines: Vec::new(), shapes: Vec::new(), materials: Vec::new(), drawn: Vec::new(), skin: Vec::new(), min: [0.0; 3], max: [0.0; 3], rig: None, serial: 0 }
 }
 
 /// A turn in the ground plane, rows first, which may mirror.
@@ -613,36 +860,67 @@ pub type Turn = [[f32; 2]; 2];
 /// A turn in the ground plane that leaves a mesh as it is.
 pub const UNTURNED: Turn = [[1.0, 0.0], [0.0, 1.0]];
 
-/// A shape's name and the material it is drawn with.
-type ShapeKey = (String, Option<String>);
+/// A shape's name, the material it is drawn with and how the game draws it.
+type ShapeKey = (String, Option<String>, Drawn);
 
-/// Copies of meshes without bones, each turned in the ground plane by its matrix (which may mirror) and moved by its offset, joined into one with a shape for each name and material their shapes share.
-pub fn assemble(parts: &[(&MeshData, Turn, [f32; 3])]) -> MeshData {
+/// A mesh without bones as it is placed among others: through `linear`, rows first (a turn and a size, which may mirror), then moved by `at`.
+pub struct Part<'a> {
+    pub mesh: &'a MeshData,
+    pub linear: [[f32; 3]; 3],
+    pub at: [f32; 3],
+}
+
+impl<'a> Part<'a> {
+    /// A part turned in the ground plane alone.
+    pub fn flat(mesh: &'a MeshData, turn: Turn, at: [f32; 3]) -> Self {
+        Part { mesh, linear: [[turn[0][0], turn[0][1], 0.0], [turn[1][0], turn[1][1], 0.0], [0.0, 0.0, 1.0]], at }
+    }
+
+    /// Where a point of the mesh lands.
+    pub fn place(&self, p: [f32; 3]) -> [f32; 3] {
+        let [x, y, z] = times(&self.linear, p);
+        [x + self.at[0], y + self.at[1], z + self.at[2]]
+    }
+}
+
+fn times(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
+}
+
+/// Copies of meshes without bones, each placed as its part says, joined into one with a shape for each name and material their shapes share.
+pub fn assemble(parts: &[Part]) -> MeshData {
     let mut out = empty();
     let mut groups: Vec<(ShapeKey, Vec<u32>)> = Vec::new();
     let mut group_of: HashMap<ShapeKey, usize> = HashMap::new();
-    for (mesh, m, offset) in parts {
+    for part in parts {
+        let (mesh, m) = (part.mesh, &part.linear);
         let base = out.positions.len() as u32;
-        let turn = |x: f32, y: f32| [m[0][0] * x + m[0][1] * y, m[1][0] * x + m[1][1] * y];
-        let mirrored = m[0][0] * m[1][1] - m[0][1] * m[1][0] < 0.0;
-        out.positions.extend(mesh.positions.iter().map(|p| {
-            let [x, y] = turn(p[0], p[1]);
-            [x + offset[0], y + offset[1], p[2] + offset[2]]
-        }));
+        let mirrored = dot(m[0], cross(m[1], m[2])) < 0.0;
+        let direction = |v: [f32; 3]| if v == [0.0; 3] { v } else { norm(times(m, v)) };
+        if !out.game.is_empty() || !mesh.game.is_empty() {
+            out.game.resize(out.positions.len(), GameVertex::default());
+            let turned = |v: [f32; 4], w: f32| {
+                let [x, y, z] = times(m, [v[0], v[1], v[2]]);
+                [x, y, z, w]
+            };
+            match mesh.game.is_empty() {
+                // The game turns a placed mesh's normal and tangent by its whole transform, and a mirror flips the tangent's sign through `flip_tangent`.
+                false => out.game.extend(mesh.game.iter().map(|g| GameVertex { normal: turned(g.normal, g.normal[3]), tangent: turned(g.tangent, if mirrored { -g.tangent[3] } else { g.tangent[3] }), ..*g })),
+                true => out.game.extend(std::iter::repeat_n(GameVertex::default(), mesh.positions.len())),
+            }
+        }
+        out.positions.extend(mesh.positions.iter().map(|p| part.place(*p)));
         out.uvs.extend_from_slice(&mesh.uvs);
-        out.normals.extend(mesh.normals.iter().map(|n| {
-            let [x, y] = turn(n[0], n[1]);
-            [x, y, n[2]]
-        }));
+        out.normals.extend(mesh.normals.iter().map(|n| direction(*n)));
         // A mirror flips which way normal x tangent runs.
         out.tangents.extend(mesh.tangents.iter().map(|t| {
-            let [x, y] = turn(t[0], t[1]);
-            [x, y, t[2], if mirrored { -t[3] } else { t[3] }]
+            let [x, y, z] = direction([t[0], t[1], t[2]]);
+            [x, y, z, if mirrored { -t[3] } else { t[3] }]
         }));
         let whole = [(String::new(), 0, mesh.triangle_count())];
         let shapes = if mesh.shapes.is_empty() { &whole[..] } else { &mesh.shapes[..] };
         for (i, (name, start, count)) in shapes.iter().enumerate() {
-            let key = (name.clone(), mesh.materials.get(i).cloned().flatten());
+            let key = (name.clone(), mesh.materials.get(i).cloned().flatten(), mesh.drawn.get(i).copied().unwrap_or_default());
             let group = *group_of.entry(key.clone()).or_insert_with(|| {
                 groups.push((key, Vec::new()));
                 groups.len() - 1
@@ -653,9 +931,10 @@ pub fn assemble(parts: &[(&MeshData, Turn, [f32; 3])]) -> MeshData {
             }
         }
     }
-    for ((name, material), indices) in groups.into_iter().filter(|(_, indices)| !indices.is_empty()) {
+    for ((name, material, drawn), indices) in groups.into_iter().filter(|(_, indices)| !indices.is_empty()) {
         out.shapes.push((name, out.indices.len() / 3, indices.len() / 3));
         out.materials.push(material);
+        out.drawn.push(drawn);
         out.indices.extend(indices);
     }
     out.finish()
@@ -668,7 +947,7 @@ pub fn material_key(path: &str) -> Option<String> {
 }
 
 /// How a mesh keeps each axis of its normals and tangents in a byte.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum AxisBytes {
     /// FMT v8, TGM v8 and SMD v2: a byte around 127.5.
     Unsigned,
@@ -698,6 +977,16 @@ fn tangent(bytes: [u8; 4], packing: AxisBytes) -> [f32; 4] {
 }
 
 fn push_vertices(out: &mut MeshData, vertices: &[crate::parsers::model::dolm::Vertex], packing: AxisBytes) {
+    if packing == AxisBytes::Signed {
+        out.game.resize(out.positions.len(), GameVertex::default());
+        out.game.extend(vertices.iter().map(|v| GameVertex {
+            normal: v.normal.map(snorm),
+            tangent: v.tangent.map(snorm),
+            uv2: v.tex_coord1.unwrap_or([0.0; 2]),
+            colour: v.skin_extra.map_or([1.0; 4], |c| c.map(|b| b as f32 / 255.0)),
+            group: v.extra_vformat_6.map_or(0, u32::from_le_bytes),
+        }));
+    }
     out.uvs.resize(out.positions.len(), [0.0, 0.0]);
     out.normals.resize(out.positions.len(), [0.0; 3]);
     out.tangents.resize(out.positions.len(), [0.0; 4]);
@@ -743,6 +1032,116 @@ fn append_cell_part(out: &mut MeshData, lod: &crate::parsers::model::dolm::Mesh,
     out.indices.extend(range.iter().map(|i| i - lo + base as u32));
 }
 
+/// A cell part's shapes, each `(first index, index count, name, material)`, with the part's vertices moved by `[x, y]`; a shape that follows one drawn the same way joins it.
+fn append_cell_shapes(out: &mut MeshData, lod: &crate::parsers::model::dolm::Mesh, all: &[u32], shapes: &[(u32, u32, String, Option<String>)], [x, y]: [f32; 2], drawn: Drawn) {
+    let range = |first: u32, count: u32| all.get(first as usize..first as usize + count as usize);
+    let used = shapes.iter().filter_map(|&(first, count, ..)| range(first, count)).flatten();
+    let (Some(lo), Some(hi)) = (used.clone().min().copied(), used.max().copied()) else { return };
+    let Some(vertices) = lod.vertices.get(lo as usize..=hi as usize) else { return };
+    let base = out.positions.len() as u32;
+    push_vertices(out, vertices, AxisBytes::Signed);
+    for p in &mut out.positions[base as usize..] {
+        p[0] += x;
+        p[1] += y;
+    }
+    for (first, count, name, material) in shapes {
+        let Some(indices) = range(*first, *count) else { continue };
+        let start = out.indices.len() / 3;
+        out.indices.extend(indices.iter().map(|i| i - lo + base));
+        let triangles = out.indices.len() / 3 - start;
+        match (out.shapes.last_mut(), out.materials.last(), out.drawn.last()) {
+            (Some((last, from, n)), Some(m), Some(d)) if last == name && m == material && *d == drawn && *from + *n == start => *n += triangles,
+            _ => {
+                out.shapes.push((name.clone(), start, triangles));
+                out.materials.push(material.clone());
+                out.drawn.push(drawn);
+            }
+        }
+    }
+}
+
+/// What a shape drawn with `material` is listed as: the material's file name, after `part` for a tile's ground.
+fn shape_name(part: &str, material: Option<&str>) -> String {
+    let stem = material.map(|m| m.rsplit('/').next().unwrap_or(m).trim_end_matches(".mat").to_string());
+    match (part, stem) {
+        ("main", Some(stem)) => stem,
+        (part, Some(stem)) => format!("{part}{GROUND_SEPARATOR}{stem}"),
+        (part, None) => part.to_string(),
+    }
+}
+
+const GROUND_SEPARATOR: &str = " · ";
+
+/// Whether a shape `extract_tile` made is a tile's ground.
+pub fn is_ground_shape(name: &str) -> bool {
+    name.strip_prefix("ground").is_some_and(|rest| rest.is_empty() || rest.starts_with(GROUND_SEPARATOR))
+}
+
+/// A tile's geometry with a material for each shape. `main` gives the material of a cell's shape by the cell's number, counted row by row from the south-west, and the shape's place in the cell; `ground` gives a cell's ground material. A tile kept in one file per cell is cell 0.
+pub fn extract_tile(model: &ModelFile, main: &dyn Fn(usize, usize) -> Option<String>, ground: &dyn Fn(usize) -> Option<String>) -> Option<MeshData> {
+    extract_tile_cells(model, None, main, ground)
+}
+
+/// Cell `n` of a tile's `.tgm`, row by row from the south-west, in its own frame; a file before version 15 holds one cell.
+pub fn extract_tile_cell(model: &ModelFile, n: usize, main: &dyn Fn(usize, usize) -> Option<String>, ground: &dyn Fn(usize) -> Option<String>) -> Option<MeshData> {
+    match model {
+        ModelFile::Tgm(t) if matches!(t.section, tgm::Section::V15(_)) => extract_tile_cells(model, Some(n), main, ground),
+        _ if n == 0 => extract_tile(model, main, ground),
+        _ => None,
+    }
+}
+
+fn extract_tile_cells(model: &ModelFile, only: Option<usize>, main: &dyn Fn(usize, usize) -> Option<String>, ground: &dyn Fn(usize) -> Option<String>) -> Option<MeshData> {
+    let ModelFile::Tgm(t) = model else { return extract(model) };
+    let mut out = empty();
+    match &t.section {
+        tgm::Section::V15(s) => {
+            let mut indices: Vec<Option<Vec<u32>>> = vec![None; s.meshes.len()];
+            let width = s.size[0].max(1) as usize;
+            for (n, cell) in s.cells.iter().enumerate() {
+                let Some(cell) = cell.as_ref().filter(|_| only.is_none_or(|o| o == n)) else { continue };
+                let at = if only.is_some() { [0.0, 0.0] } else { [(n % width) as f32 * crate::parsers::arm::WORLD_UNITS_PER_TILE, (n / width) as f32 * crate::parsers::arm::WORLD_UNITS_PER_TILE] };
+                for (part, name) in [(&cell.main, "main"), (&cell.ground, "ground")] {
+                    let Some(part) = part else { continue };
+                    let Some((lod, format)) = s.meshes.get(part.mesh as usize).and_then(|(_, m)| Some((m.lods.first()?, m.vertex_format))) else { continue };
+                    let drawn = Drawn { kind: if name == "main" { MeshKind::Tile } else { MeshKind::Ground }, format: Some(format) };
+                    let material = |k: usize| if name == "main" { main(n, k) } else { ground(n) };
+                    let shapes: Vec<_> = if part.shapes.is_empty() {
+                        vec![(part.first_index, part.indices, shape_name(name, material(0).as_deref()), material(0))]
+                    } else {
+                        part.shapes.iter().enumerate().map(|(k, shape)| (shape.first_index, shape.indices, shape_name(name, material(k).as_deref()), material(k))).collect()
+                    };
+                    let indices = indices[part.mesh as usize].get_or_insert_with(|| indices_of(&lod.indices));
+                    append_cell_shapes(&mut out, lod, indices, &shapes, at, drawn);
+                }
+            }
+        }
+        tgm::Section::V9(s) => {
+            for (gi, g) in s.geometries.iter().enumerate() {
+                for (k, (start, count)) in append_dolm(&mut out, &g.dolm).into_iter().enumerate() {
+                    let material = if gi == 0 { main(0, k) } else { ground(0) };
+                    out.shapes.push((shape_name(if gi == 0 { "main" } else { "ground" }, material.as_deref()), start, count));
+                    out.materials.push(material);
+                    out.drawn.push(Drawn { kind: if gi == 0 { MeshKind::Tile } else { MeshKind::Ground }, format: Some(g.dolm.vertex_format) });
+                }
+            }
+        }
+        tgm::Section::V8(_) => {
+            let mut mesh = extract(model)?;
+            mesh.materials = mesh.shapes.iter().enumerate().map(|(i, _)| if i == 0 { main(0, 0) } else { ground(0) }).collect();
+            mesh.drawn = mesh.shapes.iter().enumerate().map(|(i, _)| Drawn { kind: if i == 0 { MeshKind::Tile } else { MeshKind::Ground }, format: None }).collect();
+            for (i, (name, ..)) in mesh.shapes.iter_mut().enumerate() {
+                *name = shape_name(name, mesh.materials[i].as_deref());
+            }
+            return Some(mesh);
+        }
+    }
+    if out.positions.is_empty() {
+        return None;
+    }
+    Some(out.finish())
+}
+
 /// Triangle ranges for shapes that record only where each one starts.
 fn ranges_from_starts(starts: impl Iterator<Item = usize>, total: usize) -> Vec<(usize, usize)> {
     let starts: Vec<usize> = starts.map(|s| s.min(total)).collect();
@@ -759,6 +1158,10 @@ pub fn extract(model: &ModelFile) -> Option<MeshData> {
     match model {
         ModelFile::Fmt(f) => {
             // v9 shapes carry no triangle start; their ranges are the DOLm LOD's shape extents.
+            let format = match &f.section {
+                fmt::Section::V8(_) => None,
+                fmt::Section::V9(d) => Some(d.vertex_format),
+            };
             let ranges = match &f.section {
                 fmt::Section::V8(s) => {
                     out.positions.extend(s.vertex_buffer.iter().map(|v| v.pos));
@@ -773,6 +1176,7 @@ pub fn extract(model: &ModelFile) -> Option<MeshData> {
             for (s, (start, count)) in f.shapes.iter().zip(ranges) {
                 out.shapes.push((if s.name.is_empty() { s.material.clone() } else { s.name.clone() }, start, count));
                 out.materials.push(material_key(&s.material));
+                out.drawn.push(Drawn { kind: MeshKind::Model, format });
             }
         }
         ModelFile::Tgm(t) => match &t.section {
@@ -819,6 +1223,8 @@ pub fn extract(model: &ModelFile) -> Option<MeshData> {
                 for (i, (start, count)) in append_dolm(&mut out, &v3.dolm).into_iter().enumerate() {
                     let name = v3.shape_names.get(i).cloned().unwrap_or_else(|| format!("shape {}", i));
                     out.shapes.push((name, start, count));
+                    out.materials.push(None);
+                    out.drawn.push(Drawn { kind: MeshKind::Model, format: Some(v3.dolm.vertex_format) });
                 }
             }
         },
@@ -884,6 +1290,8 @@ pub struct MeshPreviewState {
     home: navigate::Pose,
     /// The view a key or a click asked for, which the camera glides to.
     goal: Option<navigate::Pose>,
+    /// The game view was asked for, around what is in the middle of the view.
+    game_view: bool,
     pub wireframe: bool,
     pub cull: bool,
     pub z_up: bool,
@@ -895,6 +1303,10 @@ pub struct MeshPreviewState {
     pub bones: bool,
     /// Draw with the graphics card when it can, rather than in software.
     pub gpu: bool,
+    /// Light an area by its own sun and sky rather than the studio light.
+    pub area_light: bool,
+    /// Draw the shapes the game's own shaders were found for with them.
+    pub game_shaders: bool,
     /// The last picture drawn and the hash of everything it was drawn from.
     picture: Option<(u64, egui::TextureHandle)>,
     shadow: Option<(u64, Arc<ShadowMap>)>,
@@ -902,7 +1314,7 @@ pub struct MeshPreviewState {
 
 impl Default for MeshPreviewState {
     fn default() -> Self {
-        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, picture: None, shadow: None }
+        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, game_view: false, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, area_light: true, game_shaders: false, picture: None, shadow: None }
     }
 }
 
@@ -948,15 +1360,21 @@ fn look(yaw: f32, pitch: f32, z_up: bool) -> [f32; 3] {
     if z_up { norm([-cp * sy, cp * cy, sp]) } else { norm([-cp * sy, -sp, -cp * cy]) }
 }
 
+/// Twice a triangle's area on screen, negative where it winds counter-clockwise, which in the game's left-handed view is its back.
+fn screen_area(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
 impl Camera {
     fn orbit(pose: &navigate::Pose, z_up: bool, target: [f32; 3], dist: f32, rect: Rect) -> Self {
         let fwd = look(pose.yaw, pose.pitch, z_up);
         // Taken from the yaw alone, the right stays level even looking straight down.
         let (cy, sy) = (pose.yaw.cos(), pose.yaw.sin());
-        let right = if z_up { [-cy, -sy, 0.0] } else { [cy, 0.0, -sy] };
-        let up = norm(cross(right, fwd));
+        // The game's view is left-handed, right times up running forward; the other way every model is drawn mirrored.
+        let right = if z_up { [cy, sy, 0.0] } else { [-cy, 0.0, sy] };
+        let up = norm(cross(fwd, right));
         let eye = [target[0] - fwd[0] * dist, target[1] - fwd[1] * dist, target[2] - fwd[2] * dist];
-        let focal = rect.height() / (2.0 * (22.5_f32).to_radians().tan());
+        let focal = rect.height() / (2.0 * (pose.fov * 0.5).tan());
         Self { right, up, fwd, eye, focal, center: rect.center() }
     }
 
@@ -988,13 +1406,12 @@ fn norm(a: [f32; 3]) -> [f32; 3] {
 pub struct MeshPreview;
 
 impl MeshPreview {
-    /// Materials that are not in `materials` yet are pushed to `wanted`.
     /// Whether the picture is drawn by the graphics card, the only way effects are drawn.
     pub fn draws_on_card(ctx: &egui::Context, state: &MeshPreviewState) -> bool {
         state.gpu && gpu::problem(ctx).is_none()
     }
 
-    /// The effects as triangles facing the camera, each run with its look and the textures its layers sample.
+    /// The effects as triangles facing the camera, each run with its look and the textures its layers sample; every texture they sample is pushed to `wanted`.
     fn effect_scene(shown: &crate::ui::effects::Shown, cam: &Camera, materials: &Materials, wanted: &mut Vec<String>) -> gpu::EffectScene {
         let pieces = crate::ui::effects::sim::triangles(shown.frame, shown.meshes, cam.right, cam.up, cam.fwd, cam.eye);
         let draws = pieces
@@ -1008,29 +1425,26 @@ impl MeshPreview {
                     .iter()
                     .map(|layer| {
                         let path = layer.texture.as_ref()?;
-                        match materials.get(path) {
-                            Some(known) => known.clone(),
-                            None => {
-                                if !wanted.contains(path) {
-                                    wanted.push(path.clone());
-                                }
-                                None
-                            }
+                        if !wanted.contains(path) {
+                            wanted.push(path.clone());
                         }
+                        materials.get(path).cloned().flatten()
                     })
                     .collect();
-                gpu::EffectDraw { first: run.first, count: run.count, model: run.model, blend: batch.blend, look: look.clone(), cells: batch.cells, textures }
+                gpu::EffectDraw { first: run.first, count: run.count, model: run.model, blend: batch.blend, light: batch.light, look: look.clone(), cells: batch.cells, textures }
             })
             .collect();
         gpu::EffectScene { vertices: pieces.vertices, instances: pieces.instances, models: shown.meshes.clone(), draws, time: shown.frame.time }
     }
 
     pub fn show(ui: &mut egui::Ui, id: u64, mesh: &MeshData, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_posed(ui, id, mesh, None, state, materials, wanted);
+        Self::show_posed(ui, id, mesh, None, None, state, materials, wanted);
     }
 
     /// The mesh as `motion` moves it, with its bones drawn over it when asked; the camera still frames the bind pose.
-    pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+    /// Every material it draws is pushed to `wanted`, which keeps the decoded ones from being dropped while they are on screen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, lighting: Option<&Arc<Lighting>>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
         let dark = ui.visuals().dark_mode;
         let is_skeleton = mesh.indices.is_empty();
         let (positions, normals, tangents) = match motion.and_then(|m| m.posed) {
@@ -1059,13 +1473,19 @@ impl MeshPreview {
             if !is_skeleton {
                 ui.toggle_value(&mut state.lit, "Lit").on_hover_text("Light the model with its normal and gloss maps and cast a shadow; shift-drag moves the light");
             }
+            if !is_skeleton && lighting.is_some() && state.lit && state.gpu && gpu::problem(ui.ctx()).is_none() {
+                ui.toggle_value(&mut state.area_light, "Area light").on_hover_text("Light the area by its own sun and sky, as its environment file sets them");
+                if state.area_light && state.textured && lighting.and_then(|l| l.game.get()).is_some_and(|g| !g.pipelines.is_empty()) {
+                    ui.toggle_value(&mut state.game_shaders, "Game shaders").on_hover_text("Draw the tiles with the game's own compiled shaders, where they are found");
+                }
+            }
             if !is_skeleton && !links.is_empty() {
                 ui.toggle_value(&mut state.bones, "Bones").on_hover_text("Draw the skeleton over the model");
             }
             if !is_skeleton {
                 match gpu::problem(ui.ctx()) {
                     None => {
-                        ui.toggle_value(&mut state.gpu, "GPU").on_hover_text("Draw with the graphics card: smooth edges, a finer shadow and effects. Turn off to draw in software");
+                        ui.toggle_value(&mut state.gpu, "GPU").on_hover_text("Draw with the graphics card: smooth edges, a finer shadow, effects and moving objects. Turn off to draw in software");
                     }
                     Some(problem) => {
                         ui.label(egui::RichText::new("Software").weak()).on_hover_text(format!("The graphics card cannot draw this view: {}.", problem));
@@ -1076,6 +1496,9 @@ impl MeshPreview {
             if ui.button("Reset view").clicked() {
                 state.goal = Some(state.home);
                 state.light = MeshPreviewState::default().light;
+            }
+            if state.z_up && !is_skeleton && ui.button("Game view").on_hover_text("See what is in the middle of the view from the game's camera: its angle, distance and field of view. G does the same at the pointer").clicked() {
+                state.game_view = true;
             }
             if mesh.shapes.len() > 1 {
                 // A row too narrow for the picker would widen the viewport past the window instead of wrapping.
@@ -1112,7 +1535,8 @@ impl MeshPreview {
             true => vec![(tri_start, tri_end)],
             false => mesh.shapes.iter().enumerate().filter(|(i, _)| !undrawn(*i)).map(|(_, (_, start, count))| (*start.max(&tri_start), (start + count).min(tri_end))).filter(|(first, end)| first < end).collect(),
         };
-        let gizmo = navigate::steer(ui, &resp, rect, &frame, state, |eye, ray| navigate::pick(positions, &mesh.indices, drawn.into_iter().flat_map(|(first, end)| first..end), eye, ray));
+        let game_turn = (state.z_up && !is_skeleton).then(|| lighting.map_or(0.0, |l| l.env.camera_turn));
+        let gizmo = navigate::steer(ui, &resp, rect, &frame, state, game_turn, |eye, ray| navigate::pick(positions, &mesh.indices, drawn.into_iter().flat_map(|(first, end)| first..end), eye, ray));
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, if dark { Color32::from_rgb(22, 22, 28) } else { Color32::from_rgb(240, 240, 246) });
@@ -1160,23 +1584,25 @@ impl MeshPreview {
         let lit = state.lit;
         let light = norm([fwd[0] * -0.4 + right[0] * 0.5 + up[0] * 0.75, fwd[1] * -0.4 + right[1] * 0.5 + up[1] * 0.75, fwd[2] * -0.4 + right[2] * 0.5 + up[2] * 0.75]);
         let shape_of = |tri: usize| mesh.shapes.iter().position(|(_, s, c)| tri >= *s && tri < s + c).unwrap_or(0);
+        let mut asked = std::collections::HashSet::new();
         let shape_materials: Vec<Option<&Material>> = mesh
             .materials
             .iter()
             .map(|material| {
                 let material = material.as_ref().filter(|_| state.textured)?;
-                match materials.get(material) {
-                    Some(known) => known.as_deref(),
-                    None => {
-                        wanted.push(material.clone());
-                        None
-                    }
+                if asked.insert(material.as_str()) {
+                    wanted.push(material.clone());
                 }
+                materials.get(material).and_then(|known| known.as_deref())
             })
             .collect();
         let hidden = |tri: usize| shape_materials.get(shape_of(tri)).copied().flatten().is_some_and(|m| m.hidden);
         if state.gpu {
-            let key = look(state.light[0], state.light[1], state.z_up).map(|axis| -axis);
+            let lighting = lighting.filter(|_| lit && state.area_light).cloned();
+            let key = match &lighting {
+                Some(lighting) => norm(lighting.env.sun_toward),
+                None => look(state.light[0], state.light[1], state.z_up).map(|axis| -axis),
+            };
             let fill = norm([0, 1, 2].map(|i| -fwd[i] + right[i] * 0.6 + up[i] * 0.15));
             let reach = (0..3).map(|k| (high[k] - low[k]).powi(2)).sum::<f32>().sqrt().max(1.0) * 0.55;
             let shown = match state.shape.filter(|s| *s < mesh.shapes.len()) {
@@ -1188,12 +1614,14 @@ impl MeshPreview {
                     let (_, start, count) = &mesh.shapes[i];
                     let material = mesh.materials.get(i).cloned().flatten().filter(|_| state.textured).and_then(|m| materials.get(&m).cloned().flatten());
                     let (tint, darkest) = surface_tint(material.as_ref().is_some_and(|m| m.colour.is_some()), lit, shape_color(i, dark));
-                    gpu::Draw { first: start * 3, count: count * 3, hidden: material.as_ref().is_some_and(|m| m.hidden), material, tint, darkest }
+                    let game = lighting.as_ref().filter(|_| state.game_shaders && state.textured).and_then(|l| l.game.get()).and_then(|g| g.by_shape.get(i).copied().flatten());
+                    let shadowless = lighting.as_ref().and_then(|l| l.game.get()).is_some_and(|g| g.shadowless.contains(&i));
+                    gpu::Draw { first: start * 3, count: count * 3, hidden: material.as_ref().is_some_and(|m| m.hidden), material, tint, darkest, game, shadowless }
                 })
                 .collect();
             if mesh.shapes.is_empty() {
                 let (tint, darkest) = surface_tint(false, lit, shape_color(0, dark));
-                draws.push(gpu::Draw { first: 0, count: mesh.indices.len(), material: None, tint, darkest, hidden: false });
+                draws.push(gpu::Draw { first: 0, count: mesh.indices.len(), material: None, tint, darkest, hidden: false, game: None, shadowless: false });
             }
             let world_up = if state.z_up { [0.0, 0.0, -1.0] } else { [0.0, 1.0, 0.0] };
             let view = gpu::View {
@@ -1222,7 +1650,16 @@ impl MeshPreview {
                 step,
                 line: grid_c,
                 effects: motion.and_then(|m| m.effects.as_ref()).map(|shown| Self::effect_scene(shown, &cam, materials, wanted)),
+                lighting,
+                time: ui.input(|i| i.time) as f32,
+                palette: motion.and_then(|m| m.palette),
             };
+            let water = view.draws.iter().any(|d| !d.hidden && d.material.as_ref().is_some_and(|m| m.water));
+            let drifting_clouds = view.lighting.as_ref().is_some_and(|l| l.env.shadows && l.env.clouds.intensity > 0.0 && l.env.clouds.velocity != [0.0; 2] && l.noise.is_some());
+            let fog = view.lighting.as_ref().is_some_and(|l| l.fog.is_some());
+            if water || drifting_clouds || fog {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            }
             if gpu::draw(&painter, view) {
                 if state.bones {
                     draw_bones(&painter, 1.5);
@@ -1241,8 +1678,8 @@ impl MeshPreview {
         while tri < tri_end {
             let corners = [mesh.indices[tri * 3] as usize, mesh.indices[tri * 3 + 1] as usize, mesh.indices[tri * 3 + 2] as usize];
             if let ([Some(Some(a)), Some(Some(b)), Some(Some(c))], false) = (corners.map(|i| projected.get(i)), hidden(tri)) {
-                let area = (b.0.x - a.0.x) * (c.0.y - a.0.y) - (b.0.y - a.0.y) * (c.0.x - a.0.x);
-                if !(state.cull && area > 0.0) {
+                let area = screen_area(a.0, b.0, c.0);
+                if !(state.cull && area < 0.0) {
                     let world = corners.map(|i| positions[i]);
                     let [pa, pb, pc] = world;
                     let (ab, ac) = ([pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]], [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]]);
@@ -1277,7 +1714,7 @@ impl MeshPreview {
                         shade: normal.map(|normal| darkest + (1.0 - darkest) * (dot(normal, light) * 0.5 + 0.5)),
                         tint,
                         texture: colour.map(|texture| texture.level(share)),
-                        cut_out: colour.is_some_and(|texture| texture.cut_out),
+                        cut_out: colour.and_then(|texture| texture.cut_out),
                         world,
                         normal,
                         tangent,
@@ -1370,12 +1807,87 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore]
+    fn the_cloud_noise_keeps_its_own_levels_real_data() {
+        let (reader, index) = crate::parsers::real_source();
+        let files = crate::bundles::extract::FileByFile::new(&index, Some(&reader), None);
+        let noise = MeshTexture::from_dds(&files.read(crate::parsers::env::NOISE_TEXTURE).expect("the noise texture is in the index")).unwrap();
+        let sizes: Vec<(usize, usize)> = noise.levels.iter().map(|l| (l.width, l.height)).collect();
+        assert_eq!(sizes, (0..10).map(|m| (512 >> m, 512 >> m)).collect::<Vec<_>>());
+        let alpha: Vec<u8> = noise.levels[0].pixels.iter().map(|p| p[3]).collect();
+        let (low, high) = (alpha.iter().min().unwrap(), alpha.iter().max().unwrap());
+        assert!(high - low > 128, "the clouds' alpha spans {low} to {high}");
+    }
+
+    #[test]
+    fn a_tiles_ground_shapes_are_told_from_a_material_named_ground() {
+        assert!(is_ground_shape(&shape_name("ground", None)));
+        assert!(is_ground_shape(&shape_name("ground", Some("Art/Textures/g_mud01.mat"))));
+        assert!(!is_ground_shape(&shape_name("main", Some("Art/Textures/groundcover01c.mat"))));
+    }
+
+    #[test]
     fn projects_points_in_front_of_the_camera() {
         let cam = Camera { right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], fwd: [0.0, 0.0, 1.0], eye: [0.0, 0.0, -10.0], focal: 100.0, center: Pos2::new(50.0, 50.0) };
         let (p, z) = cam.project([1.0, 2.0, 0.0]).unwrap();
         assert!((z - 10.0).abs() < 1e-6);
         assert!((p.x - 60.0).abs() < 1e-4 && (p.y - 30.0).abs() < 1e-4);
         assert!(cam.project([0.0, 0.0, -20.0]).is_none());
+    }
+
+    fn table_dds(side: u32, masks: [u32; 3], texels: &[u8]) -> Vec<u8> {
+        let mut dds = vec![0u8; 128];
+        dds[..4].copy_from_slice(b"DDS ");
+        for (offset, value) in [(4, 124), (12, side), (16, side), (24, side), (76, 32), (88, 32), (92, masks[0]), (96, masks[1]), (100, masks[2]), (104, 0xff00_0000), (112, 0x20_0000)] {
+            dds[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        dds.extend_from_slice(texels);
+        dds
+    }
+
+    #[test]
+    fn a_colour_table_is_read_as_a_cube_of_srgb_bytes_red_first_whichever_way_it_is_stored() {
+        let texels: Vec<u8> = (0..2 * 2 * 2 * 4).map(|i| i as u8).collect();
+        let table = ColourTable::from_dds(&[b"banner\n".as_slice(), &table_dds(2, [0xff, 0xff00, 0xff_0000], &texels)].concat()).unwrap();
+        assert_eq!((table.side, table.texels), (2, texels.clone()));
+        let swapped = ColourTable::from_dds(&table_dds(2, [0xff_0000, 0xff00, 0xff], &texels)).unwrap();
+        assert_eq!(&swapped.texels[..8], &[2, 1, 0, 3, 6, 5, 4, 7], "blue in the low byte is turned red first");
+        assert!(ColourTable::from_dds(&table_dds(2, [0xff, 0xff, 0xff], &texels)).is_err());
+        assert!(ColourTable::from_dds(&table_dds(2, [0xff, 0xff00, 0xff_0000], &texels[..16])).is_err(), "too few texels");
+    }
+
+    #[test]
+    #[ignore]
+    fn area_colour_tables_real_data() {
+        let (reader, index) = crate::parsers::real_source();
+        let files = crate::bundles::extract::FileByFile::new(&index, Some(&reader), None);
+        let mut tables: Vec<String> = index
+            .files
+            .values()
+            .filter(|f| f.path.to_ascii_lowercase().ends_with(".env"))
+            .filter_map(|f| crate::parsers::env::parse(&crate::parsers::utils::decode_text_lossy(&files.read(&f.path)?)).ok()?.colour_table)
+            .collect();
+        tables.sort();
+        tables.dedup();
+        let failed: Vec<String> = tables.iter().filter_map(|path| files.read(path).ok_or("not in the index".to_string()).and_then(|b| ColourTable::from_dds(&b)).err().map(|e| format!("{path}: {e}"))).collect();
+        println!("{} of {} colour tables read", tables.len() - failed.len(), tables.len());
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    #[test]
+    fn a_face_wound_round_its_outward_normal_is_kept_from_the_front_and_culled_from_behind() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.0));
+        // Wound counter-clockwise round +Y, as model files wind faces round their outward normal.
+        let face = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, -10.0]];
+        let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        assert!(dot(cross(sub(face[1], face[0]), sub(face[2], face[0])), [0.0, 1.0, 0.0]) > 0.0);
+        let on_screen = |yaw: f32| {
+            let cam = Camera::orbit(&navigate::Pose { yaw, pitch: 0.0, ..navigate::Pose::default() }, true, [0.0; 3], 100.0, rect);
+            let [a, b, c] = face.map(|p| cam.project(p).unwrap().0);
+            screen_area(a, b, c) < 0.0
+        };
+        assert!(!on_screen(std::f32::consts::PI), "seen from +Y it faces the camera");
+        assert!(on_screen(0.0), "seen from -Y it faces away");
     }
 
     #[test]
@@ -1397,7 +1909,7 @@ mod tests {
     }
 
     fn flat(points: [[f32; 2]; 3], depth: f32, tint: [f32; 3]) -> ScreenTriangle<'static> {
-        ScreenTriangle { points, inv_depth: [1.0 / depth; 3], uv: [[0.0; 2]; 3], shade: [1.0; 3], tint, texture: None, cut_out: false, world: [[0.0; 3]; 3], normal: [[0.0, 0.0, -1.0]; 3], tangent: [[0.0; 4]; 3], surface: None, glow: None }
+        ScreenTriangle { points, inv_depth: [1.0 / depth; 3], uv: [[0.0; 2]; 3], shade: [1.0; 3], tint, texture: None, cut_out: None, world: [[0.0; 3]; 3], normal: [[0.0, 0.0, -1.0]; 3], tangent: [[0.0; 4]; 3], surface: None, glow: None }
     }
 
     #[test]
@@ -1418,11 +1930,13 @@ mod tests {
         image.put_pixel(0, 0, image::Rgba([0, 255, 0, 0]));
         let texture = MeshTexture::new(&image);
         assert_eq!(texture.levels.iter().map(|l| (l.width, l.height)).collect::<Vec<_>>(), vec![(2, 2), (1, 1)]);
-        assert!(texture.cut_out);
+        assert_eq!(texture.cut_out, Some(128.0 / 255.0));
+        let faint = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 255, 0, 60]));
+        assert_eq!((MeshTexture::cut_at(&faint, 0.2).cut_out, MeshTexture::cut_at(&faint, 0.3).cut_out), (None, Some(0.3)));
 
         let cover = [[0.0, 0.0], [160.0, 0.0], [0.0, 160.0]];
         let uv = [[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]];
-        let leaf = ScreenTriangle { uv, texture: Some(&texture.levels[0]), cut_out: true, ..flat(cover, 1.0, [1.0; 3]) };
+        let leaf = ScreenTriangle { uv, texture: Some(&texture.levels[0]), cut_out: texture.cut_out, ..flat(cover, 1.0, [1.0; 3]) };
         let picture = rasterize(80, 80, &[flat(cover, 4.0, [0.0, 0.0, 1.0]), leaf], None, None);
         assert_eq!(picture.pixels[20 * 80 + 20], Color32::from_rgb(0, 0, 255), "the clear texel lets the triangle behind through");
         assert_eq!(picture.pixels[20 * 80 + 60], Color32::from_rgb(0, 255, 0));
@@ -1614,3 +2128,4 @@ mod tests {
         assert_eq!(r[3], [2.0, 4.0, 6.0, 1.0]);
     }
 }
+

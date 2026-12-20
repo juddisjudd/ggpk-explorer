@@ -93,10 +93,24 @@ pub struct RibbonPoint {
     pub fade: f32,
 }
 
+/// How the scene's lights reach a run of particles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Light {
+    /// Not at all: it shows only its own colour and glow.
+    #[default]
+    None,
+    /// From every side alike, whichever way it faces.
+    Omni,
+    /// As its surface faces each light.
+    Facing,
+}
+
+#[derive(Clone)]
 pub struct Batch {
     pub look: usize,
     pub blend: Blend,
     pub cells: [f32; 2],
+    pub light: Light,
     pub sprites: Vec<Sprite>,
     pub ribbons: Vec<Vec<RibbonPoint>>,
 }
@@ -386,15 +400,15 @@ fn times(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 struct Builder<'a> {
     effects: &'a Effects,
     batches: Vec<Batch>,
-    index: HashMap<(usize, u8, u32, u32), usize>,
+    index: HashMap<(usize, u8, u32, u32, u8), usize>,
 }
 
 impl Builder<'_> {
-    fn batch(&mut self, look: usize, blend: Option<Blend>, cells: [f32; 2]) -> &mut Batch {
+    fn batch(&mut self, look: usize, blend: Option<Blend>, cells: [f32; 2], light: Light) -> &mut Batch {
         let blend = blend.unwrap_or(self.effects.looks[look].blend);
-        let key = (look, blend as u8, cells[0].to_bits(), cells[1].to_bits());
+        let key = (look, blend as u8, cells[0].to_bits(), cells[1].to_bits(), light as u8);
         let at = *self.index.entry(key).or_insert_with(|| {
-            self.batches.push(Batch { look, blend, cells, sprites: Vec::new(), ribbons: Vec::new() });
+            self.batches.push(Batch { look, blend, cells, light, sprites: Vec::new(), ribbons: Vec::new() });
             self.batches.len() - 1
         });
         &mut self.batches[at]
@@ -475,13 +489,17 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
                     colour: times(colour, life_colour),
                     fade,
                     seed,
-                    cell: look.flipbook.map_or(cell, |fl| (f * fl[0] * fl[1]).floor().min(fl[0] * fl[1] - 1.0)),
+                    cell: match (look.flipbook_loop, look.layers.iter().find(|l| l.frames[0] * l.frames[1] > 1.0)) {
+                        (Some(rate), Some(layer)) => ((now as f32 * rate + seed * 20.0).rem_euclid(1.0) * layer.frames[0] * layer.frames[1]).floor(),
+                        _ => look.flipbook.map_or(cell, |fl| (f * fl[0] * fl[1]).floor().min(fl[0] * fl[1] - 1.0)),
+                    },
                     face: e.face,
                     mesh: mesh.map(|(m, turned)| (m, turned.map(|row| std::array::from_fn(|j| row[j] * k[j])))),
                 };
                 if sprite.half[0] > 1e-3 && sprite.colour[3] * sprite.fade > 1e-3 && particles < MAX_SPRITES {
                     particles += 1;
-                    b.batch(look_at, e.blend, e.frames).sprites.push(sprite);
+                    let omni = (e.omni || look.omni_light) && !look.accurate_light;
+                    b.batch(look_at, e.blend, e.frames, if omni { Light::Omni } else { Light::Facing }).sprites.push(sprite);
                 }
             }
         }
@@ -529,7 +547,7 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
                 });
             }
             if ribbon.len() >= 2 {
-                b.batch(look_at, None, [1.0, 1.0]).ribbons.push(ribbon);
+                b.batch(look_at, None, [1.0, 1.0], Light::None).ribbons.push(ribbon);
             }
         }
     }
@@ -658,7 +676,7 @@ mod tests {
     fn a_model_particle_is_drawn_as_its_triangles_at_the_particle_size() {
         let doubled = STILL.map(|row| row.map(|v| v * 2.0));
         let sprite = Sprite { centre: [10.0, 0.0, -50.0], half: [20.0; 2], roll: 0.0, motion: [0.0; 3], colour: [1.0; 4], fade: 1.0, seed: 0.5, cell: -1.0, face: Face::Ground, mesh: Some((0, doubled)) };
-        let frame = Frame { batches: vec![Batch { look: 0, blend: Blend::Additive, cells: [1.0, 1.0], sprites: vec![sprite], ribbons: Vec::new() }], particles: 1, time: 0.0 };
+        let frame = Frame { batches: vec![Batch { look: 0, blend: Blend::Additive, cells: [1.0, 1.0], light: Light::Facing, sprites: vec![sprite], ribbons: Vec::new() }], particles: 1, time: 0.0 };
         let meshes = [ParticleMesh { corners: vec![([1.0, 0.0, 0.0], [1.0, 0.0]), ([0.0, 1.0, 0.0], [0.0, 1.0]), ([0.0, 0.0, -3.0], [0.0, 0.0])], normals: vec![[0.0, 0.0, 1.0]; 3] }];
         let pieces = triangles(&frame, &meshes, [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.0, -500.0, -50.0]);
         assert!(pieces.vertices.is_empty());

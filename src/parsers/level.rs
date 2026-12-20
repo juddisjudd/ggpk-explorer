@@ -59,7 +59,7 @@ pub fn parse_dgr(text: &str) -> Result<DgrGraph, String> {
     let mut g = DgrGraph::default();
     let all: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let (mut n_nodes, mut n_edges) = (0usize, 0usize);
-    let mut pos = 0;
+    let (mut pos, mut after_edges) = (0, None);
     while pos < all.len() {
         let line = all[pos];
         pos += 1;
@@ -75,7 +75,9 @@ pub fn parse_dgr(text: &str) -> Result<DgrGraph, String> {
             n_nodes = v.trim().parse().unwrap_or(0);
         } else if let Some(v) = line.strip_prefix("Edges:") {
             n_edges = v.trim().parse().unwrap_or(0);
+            after_edges = Some(pos);
         } else if line.starts_with("Default%") {
+            after_edges = None;
             // Version 25 puts one more counter line here; version 21 starts the nodes directly.
             if all.get(pos).map(|l| l.parse::<i64>().is_ok()).unwrap_or(false) {
                 pos += 1;
@@ -85,6 +87,10 @@ pub fn parse_dgr(text: &str) -> Result<DgrGraph, String> {
     }
     if g.width == 0 || n_nodes == 0 {
         return Err("no Size/Nodes header".into());
+    }
+    // A `.tgr` has no `Default%` line: its nodes follow the quoted lines after the counts.
+    if let Some(start) = after_edges {
+        pos = start + all[start..].iter().take_while(|l| l.len() >= 2 && l.starts_with('"') && l.ends_with('"') && !l[1..l.len() - 1].contains('"')).count();
     }
     let mut lines = all[pos.min(all.len())..].iter().copied();
     for line in lines.by_ref().take(n_nodes) {
@@ -125,6 +131,15 @@ mod tests {
         assert_eq!(g.edges[0].to, 1);
         assert_eq!(g.edges[0].path, "Metadata/Terrain/Dungeon/rooms.et");
         assert!(parse_dgr("nothing").is_err());
+    }
+
+    #[test]
+    fn a_tile_graph_lists_its_nodes_straight_after_the_quoted_lines() {
+        let text = "version 25\nSize: 33 30\nMasterFile: \"Metadata/T/master.tsi\"\nNodes: 1\nEdges: 0\n\"\"\n\"\"\n\"\"\n12 12 0 \"town\" I 2 \"default\" \"entrance1\" 100 0 0 0 0 0 0 0 0 1 1\n";
+        let g = parse_dgr(text).unwrap();
+        assert_eq!(g.nodes.len(), 1);
+        assert_eq!(g.nodes[0].name, "town");
+        assert_eq!((g.nodes[0].x, g.nodes[0].y), (12.0, 12.0));
     }
 
     #[test]

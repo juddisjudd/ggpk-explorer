@@ -227,7 +227,7 @@ mod tests {
 
     fn index(paths: &[&str]) -> Index {
         let files = paths.iter().enumerate().map(|(i, path)| (i as u64, FileInfo { path_hash: i as u64, bundle_index: 0, file_offset: 0, file_size: 0, path: path.to_string() })).collect();
-        Index { bundles: Vec::new(), files }
+        Index { files, ..Index::default() }
     }
 
     fn found(index: &Index, text: &str, mode: Mode) -> Vec<String> {

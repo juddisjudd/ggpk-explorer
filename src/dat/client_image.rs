@@ -14,7 +14,25 @@ pub(crate) fn le32(data: &[u8], at: usize) -> Option<u32> {
     data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-pub(crate) struct Section {
+fn le64(data: &[u8], at: usize) -> Option<u64> {
+    data.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()))
+}
+
+/// A function the program takes from a library: the slot the loader fills with its address, and its name.
+pub(crate) struct Import {
+    pub(crate) slot: u32,
+    pub(crate) dll: String,
+    pub(crate) name: String,
+}
+
+/// What each thread's storage starts as: bytes copied from the program, then zeros.
+pub(crate) struct ThreadTemplate {
+    pub(crate) bytes: Vec<u8>,
+    /// The variable the loader sets to the program's slot in a thread's storage list.
+    pub(crate) index: u32,
+}
+
+pub struct Section {
     pub(crate) rva: u32,
     /// Bytes in the file; past them, up to `memory`, the section is zero when the program loads.
     pub(crate) len: u32,
@@ -30,7 +48,7 @@ impl Section {
     }
 }
 
-pub(crate) struct Image<'a> {
+pub struct Image<'a> {
     pub(crate) data: &'a [u8],
     /// Where the program asks to be loaded; every address in its code is relative to it.
     pub(crate) base: u64,
@@ -189,6 +207,54 @@ impl<'a> Image<'a> {
             }
         }
         out
+    }
+
+    /// An entry of the optional header's data directory: its RVA and length.
+    fn directory(&self, index: usize) -> Option<(u32, u32)> {
+        let at = le32(self.data, 0x3C)? as usize + 24 + 112 + index * 8;
+        Some((le32(self.data, at)?, le32(self.data, at + 4)?)).filter(|(rva, _)| *rva != 0)
+    }
+
+    fn c_string(&self, rva: u32) -> Option<String> {
+        let at = self.offset(rva)?;
+        let bytes = self.data.get(at..)?;
+        let end = bytes.iter().position(|b| *b == 0)?;
+        Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }
+
+    /// Every function the program imports by name, in the import table's order.
+    pub(crate) fn imports(&self) -> Vec<Import> {
+        let mut out = Vec::new();
+        let Some((table, _)) = self.directory(1) else { return out };
+        for descriptor in (0..).map(|i| table + i * 20) {
+            let Some(at) = self.offset(descriptor) else { break };
+            let (Some(names), Some(dll), Some(slots)) = (le32(self.data, at), le32(self.data, at + 12), le32(self.data, at + 16)) else { break };
+            if slots == 0 {
+                break;
+            }
+            let dll = self.c_string(dll).unwrap_or_default();
+            let names = if names == 0 { slots } else { names };
+            for i in 0.. {
+                let Some(entry) = self.offset(names + i * 8).and_then(|at| le64(self.data, at)) else { break };
+                if entry == 0 {
+                    break;
+                }
+                let name = if entry >> 63 == 1 { format!("#{}", entry & 0xFFFF) } else { self.c_string(entry as u32 + 2).unwrap_or_default() };
+                out.push(Import { slot: slots + i * 8, dll: dll.clone(), name });
+            }
+        }
+        out
+    }
+
+    /// The thread-local storage template from the TLS directory.
+    pub(crate) fn thread_template(&self) -> Option<ThreadTemplate> {
+        let (dir, _) = self.directory(9)?;
+        let at = self.offset(dir)?;
+        let rva = |va: u64| va.checked_sub(self.base).map(|r| r as u32);
+        let (start, end, index) = (rva(le64(self.data, at)?)?, rva(le64(self.data, at + 8)?)?, rva(le64(self.data, at + 16)?)?);
+        let from = self.offset(start)?;
+        let bytes = self.data.get(from..from + end.checked_sub(start)? as usize)?.to_vec();
+        Some(ThreadTemplate { bytes, index })
     }
 
     /// The end of the last section as loaded, relative to `base`.

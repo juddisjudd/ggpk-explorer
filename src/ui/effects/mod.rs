@@ -1,6 +1,7 @@
 //! The particles and trails an animated object carries, found through its client components and played on its bones.
 
 pub mod look;
+pub mod placed;
 pub mod sim;
 pub mod spec;
 
@@ -62,12 +63,22 @@ pub struct ParticleMesh {
 
 impl ParticleMesh {
     fn of(mesh: crate::ui::mesh_preview::MeshData) -> Option<Self> {
-        let triangles = mesh.triangle_count();
+        Self::of_indices(&mesh, &mesh.indices)
+    }
+
+    /// The shapes `shapes` of `mesh` as one model; `None` when they hold no triangles or too many to draw as a particle.
+    pub(crate) fn of_shapes(mesh: &crate::ui::mesh_preview::MeshData, shapes: &[usize]) -> Option<Self> {
+        let indices: Vec<u32> = shapes.iter().filter_map(|&s| mesh.shapes.get(s)).flat_map(|(_, start, count)| mesh.indices[start * 3..(start + count) * 3].iter().copied()).collect();
+        Self::of_indices(mesh, &indices)
+    }
+
+    fn of_indices(mesh: &crate::ui::mesh_preview::MeshData, indices: &[u32]) -> Option<Self> {
+        let triangles = indices.len() / 3;
         if triangles == 0 || triangles > MAX_MESH_TRIANGLES {
             return None;
         }
-        let corners: Vec<_> = mesh.indices.iter().map(|&i| (mesh.positions[i as usize], mesh.uvs[i as usize])).collect();
-        let normals = mesh.indices.iter().map(|&i| mesh.normals.get(i as usize).copied().unwrap_or([0.0; 3])).collect();
+        let corners: Vec<_> = indices.iter().map(|&i| (mesh.positions[i as usize], mesh.uvs[i as usize])).collect();
+        let normals = indices.iter().map(|&i| mesh.normals.get(i as usize).copied().unwrap_or([0.0; 3])).collect();
         Some(Self { corners, normals })
     }
 }
@@ -421,10 +432,19 @@ impl Library<'_, '_> {
     }
 }
 
+/// The `.epk` files an object's scripts add as it is created, and those of its own they stop.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Packs {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+}
+
 impl Effects {
-    /// The effects of an object whose files, ancestors first, are `docs`, and of what it holds, played on `skeleton`, which carries the held objects' bones after its own.
-    pub fn load(docs: &[(String, ObjectFile)], skeleton: &Skeleton, held: &[Held], loader: &mut Loader<'_>) -> Self {
-        let wirings: Vec<Wiring> = std::iter::once(docs).chain(held.iter().map(|h| h.docs)).map(|d| Wiring::of(d, loader)).collect();
+    /// The effects of an object whose files, ancestors first, are `docs`, with `packs` added and stopped, and of what it holds, played on `skeleton`, which carries the held objects' bones after its own.
+    pub fn load(docs: &[(String, ObjectFile)], skeleton: &Skeleton, held: &[Held], packs: &Packs, loader: &mut Loader<'_>) -> Self {
+        let mut wirings: Vec<Wiring> = std::iter::once(docs).chain(held.iter().map(|h| h.docs)).map(|d| Wiring::of(d, loader)).collect();
+        wirings[0].uses.retain(|u| !packs.remove.iter().any(|r| r.eq_ignore_ascii_case(&links::normalize(&u.path))));
+        wirings[0].uses.extend(packs.add.iter().map(|p| Use::new(String::new(), p.clone(), When::Always)));
         let mut targets = vec![Target { resolver: Resolver { skeleton, wiring: &wirings[0] }, first: 0, at: None, name: None, blade: None }];
         targets.extend(held.iter().zip(&wirings[1..]).map(|(h, wiring)| Target {
             resolver: Resolver { skeleton: h.skeleton, wiring },

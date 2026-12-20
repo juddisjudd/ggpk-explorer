@@ -18,6 +18,7 @@ pub struct ChromeActions {
     pub open_settings: bool,
     pub open_home: bool,
     pub open_search: bool,
+    pub open_levels: bool,
     pub open_patch: bool,
     pub open_diff: bool,
     pub export_data: bool,
@@ -39,6 +40,7 @@ impl ChromeActions {
             open_settings: false,
             open_home: false,
             open_search: false,
+            open_levels: false,
             open_patch: false,
             open_diff: false,
             export_data: false,
@@ -472,6 +474,10 @@ impl AppChrome {
 
                         if Self::nav_button(ui, "Search").on_hover_text("Find text inside the game's files (Ctrl+Shift+F)").clicked() {
                             actions.open_search = true;
+                        }
+
+                        if Self::nav_button(ui, "Levels").on_hover_text("Every town, act area and hideout, drawn in 3D where it can be").clicked() {
+                            actions.open_levels = true;
                         }
 
                         if Self::nav_button(ui, "Patch").clicked() {

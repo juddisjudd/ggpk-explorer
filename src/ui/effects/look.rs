@@ -25,6 +25,8 @@ pub const FACING: u8 = 4;
 pub const FROM: u8 = 5;
 /// The shape of a layer that is one number per particle, picked between its first two remap values.
 pub const PICKED: u8 = 8;
+/// The texture channel that is its colour's luminance, weighed as the game's `Luminance` node weighs it.
+pub const LUMINANCE: u8 = 7;
 
 /// One mask or texture the material samples, and what it does with the value.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,7 +36,7 @@ pub struct Layer {
     pub srgb: bool,
     /// For a coordinate mask: 1 along U, 2 along V, 3 out from the middle; else `FROM` or `PICKED`.
     pub shape: u8,
-    /// The texture's channel: 0 colour, 1 red, 2 green, 3 blue, 4 alpha, 5 colour times alpha.
+    /// The texture's channel: 0 colour, 1 red, 2 green, 3 blue, 4 alpha, 5 colour times alpha, 6 the mean of red, green and blue over alpha, 7 `LUMINANCE`.
     pub channel: u8,
     pub target: u8,
     /// Add, subtract, multiply, override, max, min, erosion, threshold.
@@ -79,6 +81,8 @@ pub struct Look {
     pub soft_edge: bool,
     /// A flipbook that plays once over each particle's life, its cells across and down.
     pub flipbook: Option<[f32; 2]>,
+    /// How many times a second the flipbook plays through, each particle from its own frame, when it loops with time instead.
+    pub flipbook_loop: Option<f32>,
     /// What the colour is multiplied by.
     pub tint: [f32; 3],
     /// Alpha is also taken from how bright the colour is.
@@ -97,6 +101,14 @@ pub struct Look {
     pub chains: bool,
     /// Fades where the particle nears what lies behind it: the gap in world units, then the smoothstep's centre and steepness.
     pub soft_particle: Option<[f32; 3]>,
+    /// The scene's lights reach it: no graph it is built from sets `lighting_disabled`.
+    pub lit: bool,
+    /// Light of its own that its colour takes with the scene's, as the `Ambient` graph adds it.
+    pub ambient: [f32; 3],
+    /// A graph's `OnmiLight` lets each light reach it whole, whichever way it faces.
+    pub omni_light: bool,
+    /// A graph's `ForceAccurateLighting` makes it take each light as it faces it, over any other rule.
+    pub accurate_light: bool,
 }
 
 impl Default for Look {
@@ -118,6 +130,7 @@ impl Default for Look {
             lift: [0.0; 3],
             soft_edge: false,
             flipbook: None,
+            flipbook_loop: None,
             tint: [1.0; 3],
             luminance_alpha: false,
             standing: false,
@@ -127,6 +140,10 @@ impl Default for Look {
             bend: None,
             chains: false,
             soft_particle: None,
+            lit: false,
+            ambient: [0.0; 3],
+            omni_light: false,
+            accurate_light: false,
         }
     }
 }
@@ -146,6 +163,67 @@ pub struct Instance {
     params: HashMap<String, Value>,
     /// The blend the module's graph forces on the material.
     blend: Option<String>,
+    unlit: bool,
+    writes: Writes,
+    light: LightSwitch,
+}
+
+/// What a graph module changes of the picture: what the material draws, or only the surface the scene's light falls on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Writes {
+    picture: bool,
+    surface: bool,
+}
+
+/// The engine's switches for how lights reach a particle (`FORCE_OMNILIGHT`, `FORCE_ACCURATE_LIGHTING`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LightSwitch {
+    omni: bool,
+    accurate: bool,
+}
+
+/// Stage outputs that only change how the scene's light falls on a surface.
+const SURFACE: &[&str] = &[
+    "TbnNormal", "WorldNormal", "TbnBasis", "VertexNormal", "VertexBinormal", "VertexTangent", "IndirectColor", "SpecularColor", "SpecularPower", "Glossiness", "FresnelColor",
+    "SubsurfaceColor", "SubsurfaceFrontScattering", "SubsurfaceTranslucency", "SubsurfaceTranslucency3", "FiberRoughness", "TangentRoughness", "TbnFiberDir", "WorldFiberDir",
+];
+
+/// What a graph writes, from its stage nodes, its lone switch nodes and its settings; a graph that cannot be read may change anything.
+fn graph_writes(doc: Option<&Value>) -> (Writes, LightSwitch) {
+    let Some(doc) = doc.and_then(Value::as_object) else { return (Writes { picture: true, surface: true }, LightSwitch::default()) };
+    let (mut writes, mut light) = (Writes::default(), LightSwitch::default());
+    for (key, value) in doc {
+        match key.as_str() {
+            "version" | "nodes" | "links" | "shader_group" | "lighting_disabled" | "effect_order" => {}
+            "render_state_overwrite" if value.as_object().is_some_and(|o| o.iter().all(|(k, v)| k == "cull_mode" && v == "none")) => {}
+            "overriden_lighting_model" => writes.surface = true,
+            _ => writes.picture = true,
+        }
+    }
+    let linked = |node: &Value| {
+        let (ty, at) = (node.get("type"), node.get("index"));
+        doc.get("links").and_then(Value::as_array).into_iter().flatten().any(|l| ["src", "dst"].iter().any(|end| l.get(end).is_some_and(|e| e.get("type") == ty && e.get("index") == at)))
+    };
+    for node in doc.get("nodes").and_then(Value::as_array).into_iter().flatten() {
+        let ty = node.get("type").and_then(Value::as_str).unwrap_or("");
+        if node.get("stage").is_some() {
+            if !ty.starts_with("Input") {
+                if SURFACE.contains(&ty) {
+                    writes.surface = true;
+                } else {
+                    writes.picture = true;
+                }
+            }
+            continue;
+        }
+        match ty {
+            "OnmiLight" => light.omni = true,
+            "ForceAccurateLighting" => light.accurate = true,
+            _ if !linked(node) => writes.picture = true,
+            _ => {}
+        }
+    }
+    (writes, light)
 }
 
 fn as_f32(v: &Value) -> Option<f32> {
@@ -227,6 +305,9 @@ fn vibrance(value: f32, colour: [f32; 3]) -> [f32; 3] {
 struct Graph {
     params: HashMap<String, Value>,
     blend: Option<String>,
+    unlit: bool,
+    writes: Writes,
+    light: LightSwitch,
 }
 
 /// Each graph module's own parameter values, read once per load.
@@ -248,7 +329,9 @@ impl Graphs {
             let nodes = doc.as_ref().and_then(|d| d.get("nodes")).and_then(Value::as_array);
             let params = nodes.into_iter().flatten().filter_map(|n| Some((n.get("custom_parameter")?.as_str()?.to_string(), n.pointer("/parameters/0")?.clone()))).collect();
             let blend = doc.as_ref().and_then(|d| d.get("overriden_blend_mode")).and_then(Value::as_str).map(str::to_string);
-            Graph { params, blend }
+            let unlit = doc.as_ref().and_then(|d| d.get("lighting_disabled")).and_then(Value::as_bool).unwrap_or(false);
+            let (writes, light) = graph_writes(doc.as_ref());
+            Graph { params, blend, unlit, writes, light }
         })
     }
 
@@ -260,7 +343,7 @@ impl Graphs {
             .filter_map(|g| {
                 let parent = g.get("parent")?.as_str()?;
                 let graph = self.defaults(parent, loader);
-                let (mut params, blend) = (graph.params.clone(), graph.blend.clone());
+                let (mut params, blend, unlit, writes, light) = (graph.params.clone(), graph.blend.clone(), graph.unlit, graph.writes, graph.light);
                 for custom in g.get("custom_parameters").and_then(Value::as_array).into_iter().flatten() {
                     let (Some(name), Some(own)) = (custom.get("name").and_then(Value::as_str), custom.pointer("/parameters/0")) else { continue };
                     // A parameter written as `{}` was left at zero, except a curve, which the file then does not carry.
@@ -271,7 +354,7 @@ impl Graphs {
                     params.insert(name.to_string(), own.clone());
                 }
                 let name = parent.rsplit('/').next().unwrap_or(parent).trim_end_matches(".fxgraph").to_ascii_lowercase();
-                Some(Instance { name, params, blend })
+                Some(Instance { name, params, blend, unlit, writes, light })
             })
             .collect()
     }
@@ -282,7 +365,7 @@ fn sampled(curve: Option<Curve>) -> [f32; 8] {
 }
 
 fn luminance(c: [f32; 3]) -> f32 {
-    c[0] * 0.3 + c[1] * 0.59 + c[2] * 0.11
+    c[0] * 0.299 + c[1] * 0.587 + c[2] * 0.114
 }
 
 /// Graph modules that change nothing this view draws.
@@ -336,6 +419,12 @@ fn bending_texture(path: &str) -> bool {
 pub const BENDS: &str = "a haze or blur that bends the picture behind it";
 pub const SHADOW_ONLY: &str = "a shadow cast with nothing drawn";
 pub const LIQUID: &str = "liquid the game shapes from a field as it plays";
+pub const SIMULATED: &str = "a flame or smoke the game plays from a simulated flipbook";
+pub const UNREAD: &str = "a material whose look depends on graph modules this view does not read";
+/// A layer that sets its channel to a number picked per particle, here always zero.
+fn zero() -> Layer {
+    Layer { shape: PICKED, remap: [0.0; 8], ..Layer::plain() }
+}
 
 /// A graph's albedo, alpha and glow by number; the rest are channels this view does not draw.
 fn drawn(channel: u32) -> Option<u8> {
@@ -345,10 +434,19 @@ fn drawn(channel: u32) -> Option<u8> {
 impl Look {
     /// The look of a material from its graph modules, in the order the material lists them.
     pub fn from_instances(instances: &[Instance]) -> Self {
-        let mut look = Look::default();
+        let mut look = Look {
+            lit: !instances.iter().any(|g| g.unlit),
+            omni_light: instances.iter().any(|g| g.light.omni),
+            accurate_light: instances.iter().any(|g| g.light.accurate),
+            ..Look::default()
+        };
         let mut layers = Vec::new();
-        let (mut warps, mut shadow_only, mut liquid) = (false, false, false);
+        let (mut warps, mut shadow_only, mut liquid, mut simulated) = (false, false, false, false);
         let (mut blur, mut shimmering, mut shimmer) = (None, false, 1.0);
+        let (mut uv_tiling, mut uv_move) = ([1.0_f32; 2], [0.0_f32; 2]);
+        let (mut albedo_glows, mut glow) = (false, 1.0);
+        // The coordinates after the UV setup stage, as `uv * scale + shift`, and the layers that sample them.
+        let (mut setup_scale, mut setup_shift, mut setup_layers) = ([1.0_f32; 2], [0.0_f32; 2], Vec::new());
         for (at, g) in instances.iter().enumerate() {
             // Saturation and hue shifts, which this view does not draw.
             if g.name.starts_with("mask_") && g.uint("Operation on Channel") > 7 {
@@ -453,6 +551,7 @@ impl Look {
                     if g.float("- Random Frame per Particle") == 0.0 {
                         look.flipbook = Some(frames);
                     }
+                    setup_layers.push(layers.len());
                     layers.push(Layer { texture: Some(texture), srgb: g.srgb("00. Flipbook Texture"), channel: 0, target: 0, op: 3, frames, ..Layer::plain() });
                 }
                 "mask_fresnelstatic" => {
@@ -486,7 +585,9 @@ impl Look {
                     if albedo != [0.0; 3] {
                         look.tint = std::array::from_fn(|i| look.tint[i] * albedo[i]);
                     }
-                    layers.push(Layer { texture: Some(texture), target: BOTH, frames, ..Layer::plain() });
+                    // Red, green and blue hold the light from three sides, premultiplied by the density in alpha; the game lights them by the sun's direction.
+                    layers.push(Layer { texture: Some(texture.clone()), channel: 4, target: 1, op: 3, frames, ..Layer::plain() });
+                    layers.push(Layer { texture: Some(texture), channel: 6, target: 0, op: 3, frames, ..Layer::plain() });
                 }
                 "col_rgb_mult" | "rgbmult_albedo_hdr" | "rgbmult_albedo_hdr_prelight" => {
                     let (colour, intensity) = if g.name == "col_rgb_mult" { ("Col_RGB_Mult", "Multiplier") } else { ("00. Albedo Multiplier ( R G B )", "01. Final Intensity") };
@@ -500,6 +601,66 @@ impl Look {
                     let k = if g.has("- Intensity") { g.float("- Intensity") } else { 1.0 };
                     look.tint = std::array::from_fn(|i| look.tint[i] * hue[i] * boost[i] * k);
                 }
+                // It moves the vertex coordinates, which only the colour texture samples; masks read the coordinates before it.
+                "scalemoveuv" => {
+                    let tiling = if g.has("UV_tiling") { g.floats::<2>("UV_tiling") } else { [1.0; 2] };
+                    uv_tiling = std::array::from_fn(|i| uv_tiling[i] * tiling[i]);
+                    let step = g.floats::<2>("UV_move");
+                    uv_move = std::array::from_fn(|i| uv_move[i] + step[i]);
+                }
+                "addmaskmuddletex" => {
+                    let Some(texture) = g.texture("Mask_tex") else { continue };
+                    // Each channel flag in turn replaces what the mask reads, so the last one set wins.
+                    let Some(channel) = (1..=4u8).rev().find(|c| g.float(["Use_R_channel", "Use_G_channel", "Use_B_channel", "Use_A_channel"][*c as usize - 1]) > 0.5) else { continue };
+                    layers.push(Layer { texture: Some(texture), srgb: g.srgb("Mask_tex"), channel, target: 1, op: 2, ..Layer::plain() });
+                }
+                // Red from one cell of a square flipbook, picked per particle, at the card's own coordinates.
+                "addmaskmuddletex_randompick_tex" => {
+                    let Some(texture) = g.texture("1.Mask_tex") else { continue };
+                    let n = if g.has("2.Flipbook_Size(XY)") { g.float("2.Flipbook_Size(XY)").max(1.0) } else { 2.0 };
+                    layers.push(Layer { texture: Some(texture), srgb: g.srgb("1.Mask_tex"), channel: 1, target: 1, op: 2, frames: [n, n], ..Layer::plain() });
+                }
+                // Both fade by the particle's vertex alpha, which a particle no update module colours keeps at 1.
+                "luminancealphasmoothstep2" => {
+                    let Some(texture) = g.texture("1.AlbedoTexture") else { continue };
+                    let srgb = g.srgb("1.AlbedoTexture");
+                    setup_layers.extend([layers.len(), layers.len() + 1]);
+                    layers.push(Layer { texture: Some(texture.clone()), srgb, ..Layer::plain() });
+                    layers.push(Layer { texture: Some(texture), srgb, channel: LUMINANCE, target: 1, ..Layer::plain() });
+                }
+                "luminancealphasmoothstep" => {
+                    let Some(texture) = g.texture("1.AlbedoTexture") else { continue };
+                    let srgb = g.srgb("1.AlbedoTexture");
+                    let steepness = if g.has("3.AlphaSS_Max") { g.float("3.AlphaSS_Max") } else { -1.0 };
+                    setup_layers.extend([layers.len(), layers.len() + 1]);
+                    layers.push(Layer { texture: Some(texture.clone()), srgb, channel: LUMINANCE, ..Layer::plain() });
+                    let remap = std::array::from_fn(|i| smooth_step(i as f32 / 7.0, 1.0, steepness));
+                    layers.push(Layer { texture: Some(texture), srgb, channel: LUMINANCE, target: 1, remap, ..Layer::plain() });
+                }
+                "uv_ctrls" => {
+                    let [x, y, shift_x, shift_y] = g.floats::<4>("00. Scale & Move UV");
+                    let pivot = g.floats::<2>("- Pivot Fix");
+                    let (scale, pivot, shift) = ([1.0 + x, 1.0 + y], [pivot[0], 1.0 - pivot[1]], [shift_x, shift_y]);
+                    for i in 0..2 {
+                        setup_scale[i] *= scale[i];
+                        setup_shift[i] = setup_shift[i] * scale[i] + pivot[i] * (1.0 - scale[i]) + shift[i];
+                    }
+                }
+                "fresnelfade" => {
+                    let zero = g.float("FresnelFactor");
+                    let power = if g.has("FresnelFade") { g.float("FresnelFade") } else { 1.0 };
+                    let strength = if g.has("FresnelFade_Intensity") { g.float("FresnelFade_Intensity") } else { 1.0 };
+                    let invert = g.float("InvertMask") > 0.5;
+                    let remap = std::array::from_fn(|i| {
+                        let facing = i as f32 / 7.0;
+                        let fresnel = (zero + (1.0 - zero) * (1.0 - facing).powi(5)).clamp(1e-5, 1.0 - 1e-5);
+                        let edge = fresnel.powf(power) * strength;
+                        (if invert { edge } else { 1.0 - edge }).clamp(0.0, 1.0)
+                    });
+                    layers.push(Layer { shape: FACING, channel: 1, target: 1, op: 2, remap, ..Layer::plain() });
+                }
+                "addalbedocoltoemissive" => albedo_glows = true,
+                "emissive_mult" => glow *= if g.has("Emissive_Mult") { g.float("Emissive_Mult") } else { 1.0 },
                 "luminancealpha" => look.luminance_alpha = true,
                 "alpha_trailphase_mask" => {
                     look.alpha_life = g.curve("00. Alpha Curve");
@@ -514,6 +675,8 @@ impl Look {
                 "color_lifetime_albedomulti_texturing" | "color_lifetime_albedomulti_prelighting" => look.brightness_life = g.curve("Albedo Multiplier Curve"),
                 "color_lifetime_emissivemulti_texturing" => look.brightness_life = g.curve("Emissive Multiplier Curve"),
                 "colour" => look.colour_life = g.colour("Colour"),
+                "ambient" => look.ambient = std::array::from_fn(|i| look.ambient[i] + g.floats::<3>("ambient")[i]),
+                "omnilight" | "forcecorrectlighting" => {}
                 "alpha_multiply" => look.alpha_scale *= g.float("- Intensity"),
                 "channeltochannel" => match (g.uint("From Channel"), drawn(g.uint("To Channel"))) {
                     (1, Some(target @ (0 | 2))) => {
@@ -537,6 +700,13 @@ impl Look {
                     }
                     None => look.skipped.push(g.name.clone()),
                 },
+                // The newer graph of this name steps the alpha where it stands among the modules, and its centre defaults to a half.
+                "alpha_smoothstep" if g.has("Center_value") || g.has("Steepness_value") => {
+                    let centre = if g.has("Center_value") { g.float("Center_value") } else { 0.5 };
+                    let steepness = g.float("Steepness_value");
+                    let remap = std::array::from_fn(|i| smooth_step(i as f32 / 7.0, centre, steepness));
+                    layers.push(Layer { shape: FROM + 1, target: 1, op: 3, remap, ..Layer::plain() });
+                }
                 "alpha_smoothstep" => look.alpha_step = Some(g.floats::<2>("00. Smoothstep")),
                 "custom_rune_engrave" => {
                     let Some(texture) = g.texture("Rune Texture") else { continue };
@@ -607,10 +777,52 @@ impl Look {
                 name if name.contains("shimmer") => shimmering = true,
                 name if name.contains("distort") || name.contains("refract") => warps = true,
                 name if name.starts_with("field_") => liquid = true,
+                // Smoke keeps a normal in red and green, its thickness in blue and its density in alpha, played once over life; the game lights the thickness as grey that light passes through.
+                "sim_smoke" | "sim_smoke2" | "sim_smoke_samplegroundalbedo" => {
+                    let Some(texture) = g.texture("- SIMULATION TEXTURE") else {
+                        simulated = true;
+                        continue;
+                    };
+                    let n = if g.has("00. Number of Frames") { g.float("00. Number of Frames").max(1.0) } else { 4.0 };
+                    let grey = if g.has("04. SSS Color ( Main Color )") { g.floats::<3>("04. SSS Color ( Main Color )") } else { [0.5; 3] };
+                    look.flipbook = Some([n, n]);
+                    look.tint = std::array::from_fn(|i| look.tint[i] * grey[i]);
+                    layers.push(Layer { texture: Some(texture.clone()), channel: 4, target: 1, op: 3, frames: [n, n], ..Layer::plain() });
+                    layers.push(Layer { texture: Some(texture), channel: 3, target: 0, op: 3, frames: [n, n], ..Layer::plain() });
+                }
+                // A flame keeps its density in blue, which is both its alpha and its glow, looping with time; it has no colour of its own.
+                "sim_fire_loop_texinit" | "sim_fire_texinit" => {
+                    let Some(texture) = g.texture("02.MVDensity_Tex") else {
+                        simulated = true;
+                        continue;
+                    };
+                    let n = if g.has("01.FlipbookSize(X,Y)") { g.float("01.FlipbookSize(X,Y)").max(1.0) } else { 8.0 };
+                    look.flipbook_loop = Some(if g.has("Time Multi") { g.float("Time Multi") } else { 1.0 });
+                    layers.push(Layer { texture: Some(texture.clone()), channel: 3, target: 1, op: 3, frames: [n, n], ..Layer::plain() });
+                    layers.push(Layer { texture: Some(texture), channel: 3, target: 2, op: 3, frames: [n, n], ..Layer::plain() });
+                    layers.push(Layer { target: 0, op: 3, ..zero() });
+                }
+                name if name.starts_with("sim_") => {
+                    simulated = true;
+                    look.skipped.push(name.to_string());
+                }
                 _ if forced => {}
                 name if QUIET.contains(&name) => {}
                 name => look.skipped.push(name.to_string()),
             }
+        }
+        for layer in layers.iter_mut().filter(|l: &&mut Layer| l.target == BOTH) {
+            layer.tiling = std::array::from_fn(|i| layer.tiling[i] * uv_tiling[i]);
+            layer.scroll = std::array::from_fn(|i| layer.scroll[i] + uv_move[i]);
+        }
+        for &i in &setup_layers {
+            let layer = &mut layers[i];
+            layer.offset = std::array::from_fn(|k| layer.offset[k] + setup_shift[k] * layer.tiling[k]);
+            layer.tiling = std::array::from_fn(|k| layer.tiling[k] * setup_scale[k]);
+        }
+        // What an added material shows is its glow, which these modules make its colour times the multiplier.
+        if albedo_glows && look.blend == Blend::Additive {
+            look.tint = look.tint.map(|t| t * glow);
         }
         let bending = shimmering || layers.iter().any(|l: &Layer| l.texture.as_deref().is_some_and(bending_texture));
         look.bend = blur.map(Bend::Blur).or_else(|| bending.then_some(Bend::Shimmer(shimmer)));
@@ -618,6 +830,8 @@ impl Look {
             Some(SHADOW_ONLY)
         } else if liquid {
             Some(LIQUID)
+        } else if simulated && !layers.iter().any(|l: &Layer| l.texture.is_some()) {
+            Some(SIMULATED)
         } else if warps && look.bend.is_none() {
             Some(BENDS)
         } else {
@@ -641,20 +855,47 @@ impl Look {
         self.ramp = Some(base.map(|c| map(luminance(c).clamp(0.0, 1.0))));
     }
 
+    /// The look of a model's material that the game draws as an effect, added over the scene or bending it, rather than as a solid surface; `None` for any other.
+    pub fn of_effect_material(path: &str, graphs: &mut Graphs, loader: &mut Loader<'_>) -> Option<Self> {
+        let doc = read_json(path, loader)?;
+        let instances = graphs.instances(&doc, loader);
+        draws_as_effect(&instances).then(|| Self::of_doc(&doc, &instances))
+    }
+
     /// The look of a material file; `None` when it cannot be read.
     pub fn read(path: &str, graphs: &mut Graphs, loader: &mut Loader<'_>) -> Option<Self> {
         let doc = read_json(path, loader)?;
-        let mut look = Self::from_instances(&graphs.instances(&doc, loader));
+        let instances = graphs.instances(&doc, loader);
+        Some(Self::of_doc(&doc, &instances))
+    }
+
+    fn of_doc(doc: &Value, instances: &[Instance]) -> Self {
+        let mut look = Self::from_instances(instances);
         if look.layers.is_empty() {
-            if let Some(texture) = crate::ui::material_viewer::colour_texture(&doc) {
+            if let Some(texture) = crate::ui::material_viewer::colour_texture(doc) {
                 if bending_texture(&texture) {
                     look.bend = Some(Bend::Shimmer(1.0));
                 }
                 look.layers.push(Layer { texture: Some(texture), srgb: true, target: BOTH, ..Layer::plain() });
             }
         }
-        Some(look)
+        if look.layers.is_empty() && look.bend.is_none() && look.left_out.is_none() && !look.skipped.is_empty() {
+            look.left_out = Some(UNREAD);
+        }
+        let unread = instances.iter().filter(|g| look.skipped.contains(&g.name)).fold(Writes::default(), |a, g| Writes { picture: a.picture || g.writes.picture, surface: a.surface || g.writes.surface });
+        let lit = look.lit && look.ramp.is_none();
+        if look.left_out.is_none() && (unread.picture || (lit && unread.surface)) {
+            look.left_out = Some(UNREAD);
+        }
+        look
     }
+}
+
+/// Whether a material's graph modules make it draw as an effect: added or premultiplied over the scene, or bending the picture behind it.
+pub fn draws_as_effect(instances: &[Instance]) -> bool {
+    instances.iter().any(|g| {
+        matches!(g.blend.as_deref(), Some("Additive" | "Addablend" | "DownScaledAddablend" | "PremultipliedAlphaBlend" | "Shimmer")) || matches!(g.name.as_str(), "forceadditive" | "forceaddablend" | "forcepremulalphablend")
+    })
 }
 
 #[cfg(test)]
@@ -662,7 +903,18 @@ mod tests {
     use super::*;
 
     fn instance(name: &str, params: &str) -> Instance {
-        Instance { name: name.to_string(), params: serde_json::from_str(params).unwrap(), blend: None }
+        Instance { name: name.to_string(), params: serde_json::from_str(params).unwrap(), blend: None, unlit: false, writes: Writes::default(), light: LightSwitch::default() }
+    }
+
+    #[test]
+    fn a_material_draws_as_an_effect_when_a_graph_adds_it_over_the_scene_or_bends_it() {
+        let colour = || instance("basiccolour", "{}");
+        assert!(!draws_as_effect(&[colour()]), "a plain colour is a solid surface");
+        assert!(draws_as_effect(&[colour(), instance("forceadditive", "{}")]));
+        let bending = Instance { blend: Some("Shimmer".into()), ..instance("shimmer_tex", "{}") };
+        assert!(draws_as_effect(&[colour(), bending]));
+        let blended = Instance { blend: Some("AlphaBlend".into()), ..instance("alpha_blend", "{}") };
+        assert!(!draws_as_effect(&[colour(), blended]), "an alpha-blended surface such as foliage is still drawn and lit as a surface");
     }
 
     #[test]
@@ -690,6 +942,43 @@ mod tests {
         assert!((ramp[RAMP - 1][0] - 10.0).abs() < 1e-3 && (ramp[RAMP - 1][2] - 5.0).abs() < 1e-3);
         assert_eq!(ramp[0], [0.0; 3]);
         assert_eq!(look.skipped, vec!["warp_tunnel".to_string()]);
+    }
+
+    #[test]
+    fn a_light_ray_scrolls_its_colour_masks_its_alpha_fades_at_its_edges_and_glows_by_its_multiplier() {
+        let look = Look::from_instances(&[
+            instance("basiccolour", r#"{"base_color_texture": {"path": "rays.dds"}}"#),
+            instance("forceadditive", "{}"),
+            instance("scalemoveuv", r#"{"UV_move": {"value": [0.005, -0.5]}, "UV_tiling": {"value": [3.0, 1.0]}}"#),
+            instance("addmaskmuddletex", r#"{"Mask_tex": {"path": "mask.dds"}, "Use_R_channel": {"value": 1.0}}"#),
+            instance("alpha_smoothstep", r#"{"Center_value": {"value": 0.9}, "Steepness_value": {"value": 0.58}}"#),
+            instance("fresnelfade", r#"{"FresnelFade": {"value": 0.3}, "FresnelFade_Intensity": {"value": 2.0}}"#),
+            instance("col_rgb_mult", r#"{"Col_RGB_Mult": {"value": [0.5, 1.0, 1.0]}, "Multiplier": {"value": 2.0}}"#),
+            instance("addalbedocoltoemissive", "{}"),
+            instance("emissive_mult", r#"{"Emissive_Mult": {"value": 0.25}}"#),
+        ]);
+        assert!(look.skipped.is_empty(), "{:?}", look.skipped);
+        let [colour, mask, step, edge] = &look.layers[..] else { panic!("{:?}", look.layers) };
+        assert_eq!((step.shape, step.target, step.op, look.alpha_step), (FROM + 1, 1, 3, None));
+        assert!(step.remap[3] < 0.1 && step.remap[7] == 1.0, "the step keeps only the strongest mask: {:?}", step.remap);
+        assert_eq!((colour.tiling, colour.scroll), ([3.0, 1.0], [0.005, -0.5]));
+        assert_eq!((mask.texture.as_deref(), mask.channel, mask.target, mask.op, mask.tiling), (Some("mask.dds"), 1, 1, 2, [1.0, 1.0]), "the mask reads the coordinates before they move");
+        assert_eq!((edge.shape, edge.target, edge.op), (FACING, 1, 2));
+        assert!(edge.remap[7] > 0.9 && edge.remap[0] < 0.01, "face on it stays, edge on it fades: {:?}", edge.remap);
+        assert_eq!(look.tint, [0.25, 0.5, 0.5]);
+    }
+
+    #[test]
+    fn smoke_plays_its_density_once_over_life_and_fire_loops_its_density_as_glow() {
+        let smoke = Look::from_instances(&[instance("sim_smoke", r#"{"- SIMULATION TEXTURE": {"path": "wisp.dds"}, "00. Number of Frames": {"value": 6.0}}"#)]);
+        assert_eq!(smoke.flipbook, Some([6.0, 6.0]));
+        assert_eq!(kinds(&smoke), vec![(0, 1, 3), (0, 0, 3)]);
+        assert_eq!((smoke.layers[0].channel, smoke.layers[1].channel, smoke.tint), (4, 3, [0.5; 3]));
+        let fire = Look::from_instances(&[instance("sim_fire_loop_texinit", r#"{"02.MVDensity_Tex": {"path": "flame.dds"}, "01.FlipbookSize(X,Y)": {"value": 4.0}, "Time Multi": {"value": 2.0}}"#)]);
+        assert_eq!((fire.flipbook, fire.flipbook_loop, fire.left_out), (None, Some(2.0), None));
+        assert_eq!(kinds(&fire), vec![(0, 1, 3), (0, 2, 3), (PICKED, 0, 3)]);
+        assert!(fire.layers[..2].iter().all(|l| l.channel == 3 && l.frames == [4.0, 4.0]));
+        assert!(fire.skipped.is_empty());
     }
 
     #[test]
@@ -738,6 +1027,28 @@ mod tests {
     }
 
     #[test]
+    fn a_luminance_fade_takes_its_alpha_from_the_textures_brightness_at_full_vertex_alpha() {
+        let gas = Look::from_instances(&[
+            instance("forcealpha", "{}"),
+            instance("uv_ctrls", r#"{"00. Scale & Move UV": {"value": [1.0, 0.0, 0.02, 0.02]}, "- Pivot Fix": {}}"#),
+            instance("luminancealphasmoothstep2", r#"{"1.AlbedoTexture": {"path": "smoke.dds", "srgb": true}}"#),
+            instance("addmaskmuddletex_randompick_tex", r#"{"1.Mask_tex": {"path": "puffs_2x2.dds"}, "2.Flipbook_Size(XY)": {"value": 2.0}}"#),
+        ]);
+        assert!(gas.skipped.is_empty(), "{:?}", gas.skipped);
+        let [colour, alpha, mask] = &gas.layers[..] else { panic!("{:?}", gas.layers) };
+        assert_eq!((colour.channel, colour.target, colour.op, colour.srgb), (0, 0, 3, true));
+        assert_eq!((alpha.channel, alpha.target, alpha.op), (LUMINANCE, 1, 3));
+        assert_eq!((colour.tiling, alpha.tiling, colour.offset), ([2.0, 1.0], [2.0, 1.0], [0.02, 0.02]), "scaled about the pivot at the top left, then moved");
+        assert_eq!((mask.channel, mask.target, mask.op, mask.frames, mask.tiling, mask.offset), (1, 1, 2, [2.0, 2.0], [1.0, 1.0], [0.0, 0.0]), "the mask reads the card's own coordinates");
+        let spore = Look::from_instances(&[instance("luminancealphasmoothstep", r#"{"1.AlbedoTexture": {"path": "sparks.dds"}, "3.AlphaSS_Max": {}}"#)]);
+        assert_eq!(kinds(&spore), vec![(0, 0, 3), (0, 1, 3)]);
+        assert!(spore.layers.iter().all(|l| l.channel == LUMINANCE));
+        assert!(spore.layers[1].remap.iter().enumerate().all(|(i, r)| (r - i as f32 / 7.0).abs() < 1e-4), "no steepness leaves the brightness as it is: {:?}", spore.layers[1].remap);
+        let solid = Look::from_instances(&[instance("luminancealphasmoothstep", r#"{"1.AlbedoTexture": {"path": "sparks.dds"}}"#)]);
+        assert!(solid.layers[1].remap.iter().all(|r| *r == 1.0), "the graph's own steepness of -1 is solid at full vertex alpha");
+    }
+
+    #[test]
     fn only_four_layers_carry_textures() {
         let mut instances: Vec<Instance> = (0..5).map(|_| instance("mask_texturestatic", r#"{"Texture": {"path": "Art/n.dds"}, "Channel to Affect": {"value": 1}}"#)).collect();
         instances.push(instance("channeltochannel", r#"{"To Channel": {"value": 1}}"#));
@@ -748,7 +1059,7 @@ mod tests {
 
     #[test]
     fn a_graph_that_forces_a_blend_sets_it_or_leaves_the_material_out() {
-        let forcing = |name: &str, mode: &str| Instance { name: name.to_string(), params: HashMap::new(), blend: Some(mode.to_string()) };
+        let forcing = |name: &str, mode: &str| Instance { name: name.to_string(), params: HashMap::new(), blend: Some(mode.to_string()), unlit: false, writes: Writes::default(), light: LightSwitch::default() };
         assert_eq!(Look::from_instances(&[forcing("forcepremulalphablend", "PremultipliedAlphaBlend")]).blend, Blend::Premultiplied);
         let blur = Look::from_instances(&[forcing("blur_centerobject", "Shimmer")]);
         assert_eq!((blur.left_out, blur.bend, blur.skipped.len()), (None, Some(Bend::Blur(100.0)), 0));
@@ -757,7 +1068,24 @@ mod tests {
         assert_eq!(Look::from_instances(&[instance("subsurfacerefraction", "{}")]).left_out, Some(BENDS));
         assert_eq!(Look::from_instances(&[forcing("forcealphatestshadowonly", "ShadowOnlyAlphaTest")]).left_out, Some(SHADOW_ONLY));
         assert_eq!(Look::from_instances(&[instance("field_liquid_init", "{}")]).left_out, Some(LIQUID));
+        assert_eq!(Look::from_instances(&[instance("sim_fire_loop_texinit", "{}")]).left_out, Some(SIMULATED));
+        assert_eq!(Look::from_instances(&[instance("sim_smokecontactfade", "{}")]).left_out, Some(SIMULATED));
         assert_eq!(Look::from_instances(&[forcing("cutout", "DepthOverride")]).skipped, vec!["cutout".to_string()]);
+    }
+
+    #[test]
+    fn the_ambient_graph_gives_a_card_light_of_its_own() {
+        let card = Look::from_instances(&[instance("basiccolour", "{}"), instance("ambient", r#"{"ambient": {"value": [0.15, 0.15, 0.15, 0.0]}}"#)]);
+        assert_eq!((card.ambient, card.lit, card.skipped.len()), ([0.15; 3], true, 0));
+        assert_eq!(Look::from_instances(&[instance("ambient", "{}")]).ambient, [0.0; 3]);
+    }
+
+    #[test]
+    fn a_material_drawn_only_by_graphs_this_view_does_not_read_is_left_out() {
+        let none = serde_json::json!({});
+        assert_eq!(Look::of_doc(&none, &[instance("fogcard", "{}"), instance("softalphaparticle", "{}")]).left_out, Some(UNREAD));
+        assert_eq!(Look::of_doc(&none, &[instance("fogcard", "{}"), instance("mask_uvs_static", r#"{"Channel to Affect": {"value": 1}}"#)]).left_out, None);
+        assert_eq!(Look::of_doc(&none, &[instance("forceadditive", "{}")]).left_out, None);
     }
 
     #[test]
@@ -814,5 +1142,46 @@ mod tests {
         let power = 2.0 / 0.9 - 1.0;
         assert!((smooth_step(0.5, 2.0, 0.1) - 2.0 * 0.25_f32.powf(power)).abs() < 1e-5);
         assert_eq!(smooth_step(3.0, 2.0, 0.1), 1.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn skipped_modules_real_data() {
+        let (reader, index) = crate::parsers::real_source();
+        let bundles = crate::bundles::extract::FileByFile::new(&index, Some(&reader), None);
+        let mut loader = |p: &str| bundles.read(p);
+        let mut paths: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| { let p = p.to_ascii_lowercase(); p.ends_with(".mat") && (p.contains("particles") || p.starts_with("metadata/effects")) }).collect();
+        paths.sort();
+        let (mut graphs, mut read, mut drawn, mut unread, mut whole) = (Graphs::default(), 0, 0, 0, 0);
+        let mut by_name: HashMap<String, (usize, usize, String)> = HashMap::new();
+        for path in &paths {
+            let Some(doc) = read_json(path, &mut loader) else { continue };
+            read += 1;
+            let look = Look::of_doc(&doc, &graphs.instances(&doc, &mut loader));
+            if look.left_out.is_some() {
+                unread += (look.left_out == Some(UNREAD)) as usize;
+                continue;
+            }
+            drawn += 1;
+            whole += look.skipped.is_empty() as usize;
+            for name in &look.skipped {
+                let parent = doc.get("graphinstances").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.get("parent")?.as_str()).find(|p| p.to_ascii_lowercase().trim_end_matches(".fxgraph").ends_with(name.as_str())).unwrap_or("").to_string();
+                let entry = by_name.entry(name.clone()).or_insert((0, 0, parent));
+                entry.0 += 1;
+                entry.1 += (look.skipped.len() == 1) as usize;
+            }
+        }
+        let mut names: Vec<_> = by_name.into_iter().collect();
+        names.sort_by_key(|n| std::cmp::Reverse(n.1 .0));
+        println!("{} materials read, {} drawn ({} with every module read), {} left out as unread", read, drawn, whole, unread);
+        for (name, (count, alone, parent)) in &names {
+            let doc = read_json(parent, &mut loader);
+            let nodes = doc.as_ref().and_then(|d| d.get("nodes")).and_then(Value::as_array);
+            let mut outputs: Vec<String> = nodes.into_iter().flatten().filter(|n| n.get("stage").is_some()).filter_map(|n| n.get("type")?.as_str()).filter(|t| !t.starts_with("Input")).map(str::to_string).collect();
+            outputs.sort();
+            outputs.dedup();
+            let flags: Vec<String> = doc.as_ref().and_then(Value::as_object).into_iter().flatten().map(|(k, _)| k.clone()).filter(|k| !matches!(k.as_str(), "version" | "nodes" | "links" | "shader_group")).collect();
+            println!("{count:6} {alone:6} {name} | {} | {}", outputs.join(","), flags.join(","));
+        }
     }
 }

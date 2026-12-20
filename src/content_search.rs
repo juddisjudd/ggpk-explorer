@@ -239,7 +239,7 @@ mod tests {
     fn the_scope_leaves_out_binary_kinds_and_tables_unless_asked() {
         let paths = ["art/a.dds", "art/a.dds.header", "metadata/a.ao", "metadata/b.ot", "data/mods.datc64", "audio/a.ogg"];
         let files = paths.iter().enumerate().map(|(i, path)| (i as u64, FileInfo { path_hash: i as u64, bundle_index: 0, file_offset: 0, file_size: 10, path: path.to_string() })).collect();
-        let index = Index { bundles: Vec::new(), files };
+        let index = Index { files, ..Index::default() };
         let names = |scope: &str, tables: bool| {
             let query = ContentQuery { text: "x".into(), scope: Query::parse(scope), match_case: false, tables };
             let mut found: Vec<&str> = in_scope(&index, &query).iter().map(|file| file.path.as_str()).collect();

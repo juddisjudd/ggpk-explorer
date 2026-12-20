@@ -74,6 +74,7 @@ pub struct ContentView {
     hideouts: Vec<(u64, HideoutSlot)>,
     /// Hideout files the user switched from the 3D view to their JSON.
     hideout_json_view: std::collections::HashSet<u64>,
+    room_3d_view: std::collections::HashSet<u64>,
     /// What monsters carry, read from the tables once for an index and game.
     carried: std::sync::Arc<std::sync::Mutex<Option<CarriedItems>>>,
     animation_state: HashMap<u64, crate::ui::animated_object_viewer::AnimationState>,
@@ -202,6 +203,7 @@ impl Default for ContentView {
             animated_objects: Vec::new(),
             hideouts: Vec::new(),
             hideout_json_view: std::collections::HashSet::new(),
+            room_3d_view: std::collections::HashSet::new(),
             carried: Default::default(),
             animation_state: HashMap::new(),
             object_inspector: std::collections::HashSet::new(),
@@ -935,9 +937,13 @@ impl ContentView {
                                                 Some(text) => {
                                                     let ext = file_info.path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
                                                     let mut raw = self.raw_text_view.contains(&hash);
+                                                    let mut in_3d = self.room_3d_view.contains(&hash);
                                                     ui.horizontal(|ui| {
                                                         if ui.toggle_value(&mut raw, "Raw").on_hover_text("Show the file text instead of the dedicated view").changed() {
                                                             if raw { self.raw_text_view.insert(hash); } else { self.raw_text_view.remove(&hash); }
+                                                        }
+                                                        if ext == "arm" && !raw && ui.toggle_value(&mut in_3d, "3D").on_hover_text("The room's tiles in 3D, from the master.tsi beside it or one folder up").changed() {
+                                                            if in_3d { self.room_3d_view.insert(hash); } else { self.room_3d_view.remove(&hash); }
                                                         }
                                                     });
                                                     let mut wanted_thumbs: Vec<String> = Vec::new();
@@ -958,6 +964,10 @@ impl ContentView {
                                                                         self.show_linked_text(ui, hash, &text)
                                                                     }
                                                                 }
+                                                            }
+                                                            "arm" if in_3d => {
+                                                                self.show_hideout(ui, hash, &file_info.path, reader.clone(), index);
+                                                                None
                                                             }
                                                             "arm" => {
                                                                 let parsed = self.room_cache.entry(hash).or_insert_with(|| crate::parsers::arm::parse(&text).map(std::sync::Arc::new)).clone();
@@ -2377,12 +2387,12 @@ impl ContentView {
     }
 
     /// Starts building the hideout or tile at `path` off the UI thread, once.
-    fn ensure_hideout(&mut self, hash: u64, path: &str, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) {
+    fn ensure_hideout(&mut self, hash: u64, build: Build, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) {
         if self.hideouts.iter().any(|(h, _)| *h == hash) {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let (index, steam, path) = (index.clone(), self.steam_loader.clone(), path.to_string());
+        let (index, steam) = (index.clone(), self.steam_loader.clone());
         std::thread::spawn(move || {
             let one = |p: &str| -> Option<Vec<u8>> {
                 let fi = find_file_info_by_path(&index, p)?;
@@ -2390,12 +2400,26 @@ impl ContentView {
             };
             let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_deref(), steam.as_ref());
             let files = crate::ui::hideout_viewer::Files { one: &one, many: &many };
-            let built = if path.to_ascii_lowercase().ends_with(".tdt") {
-                crate::ui::hideout_viewer::Hideout::tile(&path, &files)
-            } else {
-                crate::ui::hideout_viewer::Hideout::load(&path, &files)
+            let (built, client) = match build {
+                Build::Area(area, held) => (crate::ui::hideout_viewer::Hideout::area(&area.name, &area.graph, &area.env, area.seeded(), &held, &files), None),
+                Build::Generated(area, layout, held, client) => (crate::ui::hideout_viewer::Hideout::generated(&area.name, &layout, &area.graph, &area.env, &held, &files), client),
+                Build::File(path) if path.to_ascii_lowercase().ends_with(".tdt") => (crate::ui::hideout_viewer::Hideout::tile(&path, &files), None),
+                Build::File(path) if path.to_ascii_lowercase().ends_with(".arm") => (crate::ui::hideout_viewer::Hideout::room(&path, &files), None),
+                Build::File(path) => (crate::ui::hideout_viewer::Hideout::load(&path, &files), None),
             };
-            let _ = tx.send(built);
+            let built = std::sync::Arc::new(built);
+            let _ = tx.send(built.clone());
+            // The client names the area's shaders once the area is shown, since the first time on a patch takes it most of a minute.
+            if let (Some((install, keep)), Some(lighting)) = (client, built.lighting.as_ref()) {
+                let shading = (|| {
+                    let exe = crate::dat::exe_layout::client_binary(&install).ok_or("there is no game client beside this install")?;
+                    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+                    let by_file = crate::bundles::extract::FileByFile::new(&index, reader.as_deref(), steam.as_ref());
+                    let (read, holds, list) = (|p: &str| by_file.read(p), |p: &str| by_file.holds(p), |p: &str| by_file.list(p));
+                    crate::ui::hideout_viewer::shade(&built, &bytes, crate::level_gen::client::Source { read: &read, holds: &holds, list: &list }, &keep, &files)
+                })();
+                let _ = lighting.game.set(std::sync::Arc::new(shading.unwrap_or_else(crate::ui::mesh_preview::GameShading::left_out)));
+            }
         });
         self.hideouts.push((hash, HideoutSlot::Loading(rx)));
         // A hideout's ground runs to millions of triangles, so only the last two opened are kept.
@@ -2409,7 +2433,7 @@ impl ContentView {
         let (_, slot) = self.hideouts.iter_mut().find(|(h, _)| *h == hash)?;
         if let HideoutSlot::Loading(rx) = slot {
             match rx.try_recv() {
-                Ok(built) => *slot = HideoutSlot::Ready(std::sync::Arc::new(built)),
+                Ok(built) => *slot = HideoutSlot::Ready(built),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     let mut failed = crate::ui::hideout_viewer::Hideout::empty();
                     failed.left_out.push("Building it stopped with an error.".to_string());
@@ -2428,14 +2452,39 @@ impl ContentView {
     }
 
     /// A hideout or tile in 3D, or a note while it is built.
+    /// The Levels page's area laid out like a hideout, under a key of its own for each set of quest flags held; the flags that change it once it is built.
+    pub fn show_level(&mut self, ui: &mut egui::Ui, area: &crate::ui::levels_page::Area, held: &[String], reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) -> Option<Vec<String>> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        ("level", &area.graph, &area.name, held).hash(&mut hasher);
+        // The Levels page stands in for `show`, which is where textures are otherwise taken in.
+        self.mesh_textures.poll(ui.ctx(), |_, material| std::sync::Arc::new(material));
+        self.show_built(ui, hasher.finish(), Build::Area(area.clone(), held.to_vec()), reader, index)
+    }
+
+    /// An area as the client's generator laid it out, under a key of its own for each seed and set of quest flags held; the flags that change it once it is built.
+    /// Shows a level the client laid out; `client` is the install the client sits in and the folder this patch's client runs are kept in, for the game's own shaders.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_generated(&mut self, ui: &mut egui::Ui, area: &crate::ui::levels_page::Area, layout: &std::sync::Arc<crate::level_gen::client::Layout>, held: &[String], client: Option<(std::path::PathBuf, std::path::PathBuf)>, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) -> Option<Vec<String>> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        ("generated", &area.id, layout.level, layout.seed, held).hash(&mut hasher);
+        self.mesh_textures.poll(ui.ctx(), |_, material| std::sync::Arc::new(material));
+        self.show_built(ui, hasher.finish(), Build::Generated(area.clone(), layout.clone(), held.to_vec(), client), reader, index)
+    }
+
     fn show_hideout(&mut self, ui: &mut egui::Ui, hash: u64, path: &str, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) {
-        self.ensure_hideout(hash, path, reader.clone(), index);
+        self.show_built(ui, hash, Build::File(path.to_string()), reader, index);
+    }
+
+    fn show_built(&mut self, ui: &mut egui::Ui, hash: u64, build: Build, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) -> Option<Vec<String>> {
+        self.ensure_hideout(hash, build, reader.clone(), index);
         let Some(hideout) = self.hideout(ui.ctx(), hash) else {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(egui::RichText::new("Placing tiles").weak());
             });
-            return;
+            return None;
         };
         let state = self.mesh_view_state.entry(hash).or_insert_with(crate::ui::mesh_preview::MeshPreviewState::looking_down);
         let mut wanted = Vec::new();
@@ -2444,6 +2493,7 @@ impl ContentView {
         if let Some(p) = opened {
             self.open_path(index, &p);
         }
+        Some(hideout.story_flags.clone())
     }
 
     fn keep_animated_object(&mut self, hash: u64, slot: AnimatedSlot) {
@@ -2970,8 +3020,16 @@ fn json_body(text: &str) -> Option<(String, serde_json::Value)> {
 type CarriedItems = ((usize, bool), std::sync::Arc<HashMap<String, crate::ui::animated_object_viewer::Carried>>);
 type Batch<D> = Vec<(String, Option<D>)>;
 
+/// What a hideout-style view is built from: a file the user opened, or an area of the Levels page.
+enum Build {
+    File(String),
+    /// An area of the Levels page, with the quest flags its objects are drawn for.
+    Area(crate::ui::levels_page::Area, Vec<String>),
+    Generated(crate::ui::levels_page::Area, std::sync::Arc<crate::level_gen::client::Layout>, Vec<String>, Option<(std::path::PathBuf, std::path::PathBuf)>),
+}
+
 enum HideoutSlot {
-    Loading(std::sync::mpsc::Receiver<crate::ui::hideout_viewer::Hideout>),
+    Loading(std::sync::mpsc::Receiver<std::sync::Arc<crate::ui::hideout_viewer::Hideout>>),
     Ready(std::sync::Arc<crate::ui::hideout_viewer::Hideout>),
 }
 
@@ -3063,20 +3121,41 @@ fn fetch_mesh_textures(
     steam_loader: Option<&crate::bundles::steam::SteamBundleLoader>,
     materials: Vec<String>,
 ) -> Batch<crate::ui::mesh_preview::Material> {
-    use crate::ui::material_viewer::{colour_texture, glow, is_opaque, is_shadow_only, surface_texture};
+    use crate::ui::material_viewer::{alpha_cut, colour_texture, glow, is_depth_override, is_minimap_only, is_opaque, is_opaque_pass, is_shadow_only, is_untextured, is_water, own_alpha_cut, surface_texture, ALPHA_CUT};
     use crate::ui::mesh_preview::{GlowMap, Material, MeshTexture};
+    use rayon::iter::{IntoParallelIterator, ParallelIterator};
+    // A whole room asks for hundreds of materials at once, which at full size would not fit in memory.
+    let largest = match materials.len() {
+        0..=16 => 1024,
+        17..=64 => 512,
+        _ => 256,
+    };
     // PoE 2 keeps some textures only as a `.dds.header` stub of their smallest mips.
     let decode = |texture: &str| {
         let info = resolve_texture_path(index, texture).or_else(|| find_file_info_by_path(index, &format!("{}.header", texture)))?;
-        decode_dds_rgba(dds_payload(&extract_bundle_file_sync(info, index, reader, steam_loader)?))
+        decode_dds_rgba_sized(dds_payload(&extract_bundle_file_sync(info, index, reader, steam_loader)?), largest).map(|(image, _)| image)
     };
+    let blends = std::sync::Mutex::new(HashMap::<String, (Option<String>, Option<f32>)>::new());
+    let blend_and_cut = |graph: &str| {
+        let key = graph.to_ascii_lowercase();
+        if let Some(known) = blends.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return known.clone();
+        }
+        let blend = find_file_info_by_path(index, graph)
+            .and_then(|info| extract_bundle_file_sync(info, index, reader, steam_loader))
+            .and_then(|bytes| serde_json::from_str::<serde_json::Value>(crate::parsers::utils::decode_text_lossy(&bytes).trim_start_matches('\u{feff}')).ok())
+            .map_or((None, None), |graph| (graph["overriden_blend_mode"].as_str().map(str::to_string), own_alpha_cut(&graph)));
+        blends.lock().unwrap_or_else(|e| e.into_inner()).insert(key, blend.clone());
+        blend
+    };
+    let graph_blend = |graph: &str| blend_and_cut(graph).0;
     materials
-        .into_iter()
+        .into_par_iter()
         .map(|material| {
             // Effects ask for their textures by name, with no material around them.
             if material.to_ascii_lowercase().ends_with(".dds") {
                 let colour = decode(&material).map(|image| MeshTexture::new(&image));
-                return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, glow: None, hidden: false }));
+                return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, glow: None, hidden: false, minimap_only: false, water: false, depth_override: false, opaque: false }));
             }
             let doc = find_file_info_by_path(index, &material)
                 .and_then(|info| extract_bundle_file_sync(info, index, reader, steam_loader))
@@ -3087,14 +3166,17 @@ fn fetch_mesh_textures(
                     if is_opaque(&doc) {
                         image.pixels_mut().for_each(|pixel| pixel.0[3] = 255);
                     }
-                    MeshTexture::new(&image)
+                    MeshTexture::cut_at(&image, alpha_cut(&doc, |graph| blend_and_cut(graph).1).unwrap_or(ALPHA_CUT))
                 });
                 let surface = surface_texture(&doc).and_then(|(texture, packing)| Some((MeshTexture::new(&decode(&texture)?), packing)));
                 let glow = glow(&doc).and_then(|g| {
                     let mask = g.mask.as_deref().and_then(decode).map(|image| MeshTexture::new(&image));
                     Some(GlowMap { texture: MeshTexture::new(&decode(&g.texture)?), mask, colour: g.colour })
                 });
-                Material { colour, surface, glow, hidden: is_shadow_only(&doc) }
+                let (minimap_only, depth_override, water) = (is_minimap_only(&doc), is_depth_override(&doc, graph_blend), is_water(&doc, graph_blend));
+                // A material that names no texture would be drawn in a colour of our own, which the game never shows.
+                let hidden = minimap_only || depth_override || is_shadow_only(&doc) || (is_untextured(&doc) && !water);
+                Material { colour, surface, glow, hidden, minimap_only, water, depth_override, opaque: is_opaque_pass(&doc, graph_blend) }
             });
             (material, read)
         })

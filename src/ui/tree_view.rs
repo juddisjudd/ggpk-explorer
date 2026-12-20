@@ -29,6 +29,60 @@ pub struct TreeView {
     typed_at: Option<std::time::Instant>,
     // Display State
     render_limit: std::cell::Cell<usize>,
+    viewing: Option<Viewing>,
+    /// The nodes from the top of the tree down to what the viewer has open.
+    open_path: Vec<usize>,
+    reveal: Option<Reveal>,
+}
+
+/// What the viewer has open, in the terms the tree finds it by.
+#[derive(Clone, PartialEq)]
+enum Viewing {
+    File(u64),
+    Folder(String),
+}
+
+impl Viewing {
+    fn of(selection: &Option<crate::ui::app::FileSelection>) -> Option<Self> {
+        match selection {
+            Some(crate::ui::app::FileSelection::BundleFile(hash)) => Some(Self::File(*hash)),
+            Some(crate::ui::app::FileSelection::Folder { path, .. }) => Some(Self::Folder(path.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// Opening the folders down to what the viewer has open, and scrolling to it, after it was opened from somewhere other than the tree.
+#[derive(Default)]
+struct Reveal {
+    started: Option<std::time::Instant>,
+    shown: std::cell::Cell<Option<std::time::Instant>>,
+}
+
+impl Reveal {
+    /// Long enough for the opened folders to finish their animation and the scroll to land.
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+    /// A filter or the row limit can hide the row, and the folders are not held open past this.
+    const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn done(&self) -> bool {
+        match (self.shown.get(), self.started) {
+            (Some(shown), _) => shown.elapsed() > Self::SETTLE,
+            (None, Some(started)) => started.elapsed() > Self::GIVE_UP,
+            (None, None) => false,
+        }
+    }
+}
+
+/// Paints the row of what the viewer has open across the whole tree, under the row's text.
+fn mark_row(ui: &mut egui::Ui, backdrop: egui::layers::ShapeIdx, row: egui::Rect) {
+    let rect = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), row.y_range());
+    let (fill, bar) = match ui.visuals().dark_mode {
+        true => (egui::Color32::from_rgb(40, 40, 46), egui::Color32::from_rgb(236, 236, 240)),
+        false => (egui::Color32::from_rgb(220, 225, 238), egui::Color32::from_rgb(24, 24, 28)),
+    };
+    ui.painter().set(backdrop, egui::Shape::rect_filled(rect, 0.0, fill));
+    ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())), 0.0, bar);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +142,9 @@ impl Default for TreeView {
             typed: String::new(),
             typed_at: None,
             render_limit: std::cell::Cell::new(2000),
+            viewing: None,
+            open_path: Vec::new(),
+            reveal: None,
         }
     }
 }
@@ -181,6 +238,24 @@ impl TreeView {
 
         parts.reverse();
         parts.join("/")
+    }
+
+    fn path_to(&self, viewing: &Option<Viewing>) -> Vec<usize> {
+        let root = self.root_id;
+        let target = match viewing {
+            Some(Viewing::File(hash)) => self.nodes.iter().position(|node| node.file_hash == Some(*hash)),
+            Some(Viewing::Folder(path)) => root.and_then(|root| {
+                path.split('/').filter(|part| !part.is_empty()).try_fold(root, |at, part| {
+                    self.nodes[at].children.iter().copied().find(|&child| self.nodes[child].file_hash.is_none() && self.nodes[child].name == part)
+                })
+            }),
+            None => None,
+        };
+        let mut path: Vec<usize> = std::iter::successors(target, |&at| self.nodes[at].parent)
+            .take_while(|&at| Some(at) != root)
+            .collect();
+        path.reverse();
+        path
     }
 
     fn build_flat_tree(index: &Index) -> Vec<FlatNode> {
@@ -436,6 +511,20 @@ impl TreeView {
             }
         }
 
+        let viewing = Viewing::of(selected_file);
+        if viewing != self.viewing {
+            self.open_path = self.path_to(&viewing);
+            self.reveal = (!self.open_path.is_empty()).then(Reveal::default);
+            self.viewing = viewing;
+        }
+        if let Some(reveal) = &mut self.reveal {
+            reveal.started.get_or_insert_with(std::time::Instant::now);
+            match reveal.done() {
+                true => self.reveal = None,
+                false => ui.ctx().request_repaint(),
+            }
+        }
+
         if let Some(root_id) = self.root_id {
             if !self.nodes.is_empty() {
                 let mut render_count = 0;
@@ -450,14 +539,22 @@ impl TreeView {
             let root_offset = reader.root_offset;
             self.render_directory(ui, reader, root_offset, "Root", selected_file, &mut action, schema);
         }
-        
+
+        // A row clicked in the tree is already in view, so it is marked but not scrolled to.
+        if matches!(action, TreeViewAction::Select) {
+            self.viewing = Viewing::of(selected_file);
+            self.open_path = self.path_to(&self.viewing);
+            self.reveal = None;
+        }
+
         action
     }
 
-    fn render_node(&self, ui: &mut egui::Ui, node_idx: usize, _depth: usize, selected_file: &mut Option<crate::ui::app::FileSelection>, action: &mut TreeViewAction, schema: Option<&crate::dat::schema::Schema>, render_count: &mut usize) {
+    /// Draws a node and what is open below it; gives back its row when it was drawn.
+    fn render_node(&self, ui: &mut egui::Ui, node_idx: usize, _depth: usize, selected_file: &mut Option<crate::ui::app::FileSelection>, action: &mut TreeViewAction, schema: Option<&crate::dat::schema::Schema>, render_count: &mut usize) -> Option<egui::Rect> {
         if *render_count > 2000 {
             ui.label(egui::RichText::new("... Truncated (Too many items) ...").color(egui::Color32::YELLOW));
-            return;
+            return None;
         }
         
         let node = &self.nodes[node_idx];
@@ -468,17 +565,18 @@ impl TreeView {
             let has_matching_children = if node_idx < self.matched_descendants.len() { self.matched_descendants[node_idx] } else { false };
             
             if !matches && !has_matching_children {
-                return;
+                return None;
             }
         }
         
         *render_count += 1;
         let use_filter_expand = !self.active_search_term.is_empty() && self.match_count < 500;
+        let is_viewing = self.open_path.last() == Some(&node_idx);
+        let on_path = !is_viewing && self.open_path.contains(&node_idx);
 
         if let Some(hash) = node.file_hash {
             // The leading spaces leave room for the dot that says what kind of file this is.
             let mut label = egui::RichText::new(format!("    {}", node.name));
-            let is_selected = matches!(selected_file, Some(crate::ui::app::FileSelection::BundleFile(selected_hash)) if *selected_hash == hash);
             
             // A table the schema lacks is amber when its columns are guessed, and dim when it has no rows to guess from.
             let mut note = None;
@@ -498,7 +596,15 @@ impl TreeView {
             }
 
             ui.push_id(hash, |ui| {
-                let response = ui.selectable_label(is_selected, label);
+                let backdrop = ui.painter().add(egui::Shape::Noop);
+                if is_viewing {
+                    ui.visuals_mut().widgets.hovered.weak_bg_fill = egui::Color32::TRANSPARENT;
+                }
+                let response = ui.selectable_label(false, label);
+                if is_viewing {
+                    mark_row(ui, backdrop, response.rect);
+                    self.scroll_if_revealing(&response);
+                }
                 let response = match note {
                     Some(note) => response.on_hover_text(note),
                     None => response,
@@ -522,41 +628,60 @@ impl TreeView {
                         ui.close_menu();
                     }
                 });
-            });
+                Some(response.rect)
+            })
+            .inner
 
         } else {
             let node_path = self.node_path(node_idx);
-            let is_selected = matches!(selected_file, Some(crate::ui::app::FileSelection::Folder { path, .. }) if path == &node_path);
-
-            let open_state = if use_filter_expand { Some(true) } else { None };
-
-            let text_color = if ui.visuals().dark_mode {
-                if is_selected {
-                    egui::Color32::from_rgb(236, 236, 240)
-                } else {
-                    egui::Color32::from_rgb(200, 200, 206)
-                }
-            } else {
-                if is_selected {
-                    egui::Color32::from_rgb(20, 20, 24)
-                } else {
-                    egui::Color32::from_rgb(40, 40, 48)
-                }
+            let open_state = match use_filter_expand || (on_path && self.reveal.is_some()) {
+                true => Some(true),
+                false => None,
             };
 
+            let text_color = match (ui.visuals().dark_mode, is_viewing || on_path) {
+                (true, true) => egui::Color32::from_rgb(236, 236, 240),
+                (true, false) => egui::Color32::from_rgb(200, 200, 206),
+                (false, true) => egui::Color32::from_rgb(20, 20, 24),
+                (false, false) => egui::Color32::from_rgb(40, 40, 48),
+            };
+
+            let backdrop = ui.painter().add(egui::Shape::Noop);
             let response = egui::CollapsingHeader::new(
                 egui::RichText::new(&node.name).color(text_color),
             )
             .id_salt(ui.make_persistent_id(node_idx))
             .open(open_state)
             .show(ui, |ui| {
+                let mut path_row = None;
                 for &child_idx in &node.children {
-                    self.render_node(ui, child_idx, 0, selected_file, action, schema, render_count);
+                    let row = self.render_node(ui, child_idx, 0, selected_file, action, schema, render_count);
+                    if self.open_path.contains(&child_idx) {
+                        path_row = row;
+                    }
                     if *render_count > 2000 {
                         break;
                     }
                 }
+                path_row
             });
+
+            let header = response.header_response.rect;
+            if is_viewing {
+                mark_row(ui, backdrop, header);
+                self.scroll_if_revealing(&response.header_response);
+            }
+            // The folder's guide line is drawn brighter down to the row on the way to what is open.
+            if let Some(Some(row)) = response.body_returned {
+                let x = row.left() - 0.5 * ui.spacing().indent;
+                let top = ui.painter().round_pos_to_pixel_center(egui::pos2(x, header.bottom() + ui.spacing().item_spacing.y));
+                let bottom = ui.painter().round_pos_to_pixel_center(egui::pos2(x, row.center().y));
+                let colour = match ui.visuals().dark_mode {
+                    true => egui::Color32::from_rgb(120, 120, 130),
+                    false => egui::Color32::from_rgb(130, 130, 142),
+                };
+                ui.painter().line_segment([top, bottom], egui::Stroke::new(1.0_f32, colour));
+            }
 
             if response.header_response.clicked() {
                 let mut hashes = Vec::new();
@@ -585,6 +710,16 @@ impl TreeView {
                     ui.close_menu();
                 }
             });
+            Some(header)
+        }
+    }
+
+    fn scroll_if_revealing(&self, row: &egui::Response) {
+        if let Some(reveal) = &self.reveal {
+            row.scroll_to_me(Some(egui::Align::Center));
+            if reveal.shown.get().is_none() {
+                reveal.shown.set(Some(std::time::Instant::now()));
+            }
         }
     }
 
@@ -750,7 +885,7 @@ mod filter_tests {
     fn a_filter_keeps_matching_files_and_the_folders_above_them() {
         let paths = ["art/items/sword.dds", "art/items/axe.dds", "metadata/items/sword.ot", "readme.txt"];
         let files = paths.iter().enumerate().map(|(i, path)| (i as u64, FileInfo { path_hash: i as u64, bundle_index: 0, file_offset: 0, file_size: 0, path: path.to_string() })).collect();
-        let index = Index { bundles: Vec::new(), files };
+        let index = Index { files, ..Index::default() };
         let tree = TreeView::build_flat_tree(&index);
         let nodes: Vec<(usize, Option<u64>)> = tree.iter().map(|node| (node.parent.unwrap_or(0), node.file_hash)).collect();
         let named = |flags: &[bool]| -> Vec<String> {
@@ -769,5 +904,19 @@ mod filter_tests {
         assert_eq!(count, 2);
         assert_eq!(named(&results), ["axe.dds", "sword.dds"]);
         assert_eq!(hashes, [1, 0], "the shorter name ranks first");
+    }
+
+    #[test]
+    fn what_the_viewer_has_open_is_found_with_the_folders_above_it() {
+        let paths = ["art/items/sword.dds", "art/items/axe.dds", "metadata/items/sword.ot"];
+        let files = paths.iter().enumerate().map(|(i, path)| (i as u64, FileInfo { path_hash: i as u64, bundle_index: 0, file_offset: 0, file_size: 0, path: path.to_string() })).collect();
+        let tree = TreeView::new_with_nodes(None, TreeView::build_flat_tree(&Index { files, ..Index::default() }));
+        let names = |path: Vec<usize>| -> Vec<String> { path.iter().map(|&at| tree.nodes[at].name.clone()).collect() };
+
+        assert_eq!(names(tree.path_to(&Some(Viewing::File(2)))), ["metadata", "items", "sword.ot"]);
+        assert_eq!(names(tree.path_to(&Some(Viewing::Folder("art/items".into())))), ["art", "items"]);
+        assert!(tree.path_to(&Some(Viewing::Folder("art/weapons".into()))).is_empty());
+        assert!(tree.path_to(&Some(Viewing::File(9))).is_empty());
+        assert!(tree.path_to(&None).is_empty());
     }
 }

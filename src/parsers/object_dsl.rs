@@ -150,6 +150,21 @@ impl Lexer {
         }
     }
 
+    /// The quoted string on the lines after a bare `key =`, taken; nothing is taken when another token comes first.
+    fn string_follows(&mut self) -> Option<Tok> {
+        let save = self.pos;
+        loop {
+            match self.next_tok() {
+                Some(Tok::Newline) => continue,
+                Some(t @ (Tok::Str(_) | Tok::Raw(_))) => return Some(t),
+                _ => {
+                    self.pos = save;
+                    return None;
+                }
+            }
+        }
+    }
+
     /// Skips newlines and reports whether the next token is `{` without consuming it.
     fn brace_follows(&mut self) -> bool {
         let save = self.pos;
@@ -193,6 +208,25 @@ impl Lexer {
             }
             match c {
                 '"' => in_str = true,
+                '/' if self.peek() == Some('/') => {
+                    while let Some(n) = self.peek().filter(|n| *n != '\n') {
+                        out.push(n);
+                        self.pos += 1;
+                    }
+                }
+                '/' if self.peek() == Some('*') => {
+                    out.push('*');
+                    self.pos += 1;
+                    let mut star = false;
+                    while let Some(n) = self.peek() {
+                        out.push(n);
+                        self.pos += 1;
+                        if star && n == '/' {
+                            break;
+                        }
+                        star = n == '*';
+                    }
+                }
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
@@ -270,9 +304,12 @@ fn parse_block(lex: &mut Lexer, file: &mut ObjectFile, top: bool) -> Block {
                 Some(t) => line.push(t),
             }
         }
-        if !opens && line.iter().all(|t| matches!(t, Tok::Word(_) | Tok::Str(_))) && lex.brace_follows() {
+        let value_follows = line.len() == 2 && line[1] == Tok::Eq;
+        if !opens && (value_follows || line.iter().all(|t| matches!(t, Tok::Word(_) | Tok::Str(_)))) && lex.brace_follows() {
             while !matches!(lex.next_tok(), Some(Tok::LBrace) | None) {}
             opens = true;
+        } else if !opens && value_follows {
+            line.extend(lex.string_follows());
         }
 
         if opens {
@@ -381,6 +418,21 @@ mod tests {
         assert_eq!(client.children.len(), 2);
         assert_eq!(client.children[0].props[0].key, "skin");
         assert_eq!(client.children[0].props[0].value, "Art/Models/X.sm");
+    }
+
+    #[test]
+    fn keeps_a_script_that_opens_on_the_line_after_its_key() {
+        let doc = parse("client\n{\n\tStateMachine\n\t{\n\t\ton_or_create_state_visible_1 =\n\t\t{\n\t\t\tIfState( hide, 1, { DisableRendering(); }, { EnableRendering(); } ); // shut } here\n\t\t\t/* } */\n\t\t}\n\t\tcreate_state_open_0 = { Pause(); }\n\t}\n}\n");
+        let machine = &doc.components[0].children[0];
+        assert_eq!(machine.props.len(), 2);
+        let states = parse("StateMachine\n{\n\tdefine_shared_state =\n\t\"\n\t\tvisible;\n\t\thide;\n\t\"\n\tper_player_quest_flag_state_visible_1 = \"IronCountKilled\"\n}\n");
+        assert_eq!(states.components[0].props.len(), 2);
+        assert_eq!(states.components[0].props[0].value.split_whitespace().collect::<Vec<_>>(), vec!["visible;", "hide;"]);
+        assert_eq!(machine.props[0].key, "on_or_create_state_visible_1");
+        assert!(machine.props[0].value.starts_with('{') && machine.props[0].value.ends_with('}'));
+        assert!(machine.props[0].value.contains("EnableRendering"));
+        assert_eq!(machine.props[1].key, "create_state_open_0");
+        assert!(machine.children.is_empty());
     }
 
     #[test]

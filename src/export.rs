@@ -605,10 +605,7 @@ mod tests {
 
     #[test]
     fn groups_bundle_exports_by_bundle_index() {
-        let mut index = BundleIndex {
-            bundles: Vec::new(),
-            files: std::collections::HashMap::new(),
-        };
+        let mut index = BundleIndex::default();
         index.files.insert(
             10,
             crate::bundles::index::FileInfo {

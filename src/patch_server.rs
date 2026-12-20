@@ -31,7 +31,7 @@ fn servers(game: Game) -> &'static [&'static str] {
 pub fn logged_protocol(install_root: &Path) -> Option<u8> {
     const MARKER: &str = "Send patching protocol version ";
     ["logs/LatestClient.txt", "logs/Client.txt"].iter().find_map(|name| {
-        let log = crate::data_export::read_tail(&install_root.join(name), 512 * 1024).ok()?;
+        let log = crate::data_export::read_tail(&install_root.join(name), MARKER, crate::data_export::LOG_REACH).ok()?;
         let after = &log[log.rfind(MARKER)? + MARKER.len()..];
         after[..after.find(|c: char| !c.is_ascii_digit()).unwrap_or(after.len())].parse().ok()
     })

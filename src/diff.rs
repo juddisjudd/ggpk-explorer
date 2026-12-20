@@ -39,10 +39,18 @@ pub fn save_snapshot(meta: &SnapshotMeta, index: &Index, game: crate::settings::
     let filename = format!("{}_{}.{}", meta.created_at, meta.patch_version, SNAPSHOT_EXT);
     let path = snapshot_dir(game).join(filename);
     let file = std::fs::File::create(&path)?;
-    let mut writer = std::io::BufWriter::new(file);
-    bincode::serialize_into(&mut writer, &(meta, index))
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    write_snapshot(std::io::BufWriter::new(file), meta, index)?;
     Ok(path)
+}
+
+/// A snapshot keeps the index's bundles and files alone, the layout every snapshot has been written in.
+fn write_snapshot(writer: impl io::Write, meta: &SnapshotMeta, index: &Index) -> io::Result<()> {
+    bincode::serialize_into(writer, &(meta, (&index.bundles, &index.files))).map_err(io::Error::other)
+}
+
+fn read_snapshot(reader: impl io::Read) -> io::Result<(SnapshotMeta, Index)> {
+    let (meta, (bundles, files)) = bincode::deserialize_from(reader).map_err(io::Error::other)?;
+    Ok((meta, Index { bundles, files, ..Index::default() }))
 }
 
 pub fn take_snapshot(index: &Index, patch_version: &str, source: &str, game: crate::settings::Game) -> io::Result<PathBuf> {
@@ -63,9 +71,7 @@ pub fn read_snapshot_meta(path: &Path) -> io::Result<SnapshotMeta> {
 }
 
 pub fn load_snapshot(path: &Path) -> io::Result<(SnapshotMeta, Index)> {
-    let file = std::fs::File::open(path)?;
-    let mut reader = std::io::BufReader::new(file);
-    bincode::deserialize_from(&mut reader).map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+    read_snapshot(std::io::BufReader::new(std::fs::File::open(path)?))
 }
 
 /// All saved snapshots, newest first. Unreadable files are skipped.
@@ -225,7 +231,7 @@ mod tests {
                 },
             );
         }
-        Index { bundles, files: map }
+        Index { bundles, files: map, ..Index::default() }
     }
 
     #[test]
@@ -308,10 +314,11 @@ mod tests {
             file_count: 1,
             bundle_count: 1,
         };
-        let bytes = bincode::serialize(&(&meta, &index)).unwrap();
+        let mut bytes = Vec::new();
+        write_snapshot(&mut bytes, &meta, &index).unwrap();
         let head: SnapshotMeta = bincode::deserialize(&bytes).unwrap();
         assert_eq!(head.patch_version, "1.2.3");
-        let (meta2, index2): (SnapshotMeta, Index) = bincode::deserialize(&bytes).unwrap();
+        let (meta2, index2) = read_snapshot(&bytes[..]).unwrap();
         assert_eq!(meta2.file_count, 1);
         assert_eq!(index2.files.len(), 1);
     }

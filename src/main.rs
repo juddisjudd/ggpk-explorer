@@ -3,6 +3,7 @@
 mod ggpk;
 mod dat;
 mod calc;
+pub mod level_gen;
 mod ooz;
 pub mod bundles;
 mod ui;
@@ -23,6 +24,7 @@ pub mod patch_server;
 pub mod search;
 pub mod skill_tree_export;
 pub mod parsers;
+pub mod shader;
 pub mod adapters;
 
 fn main() -> eframe::Result<()> {

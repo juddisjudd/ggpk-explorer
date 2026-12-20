@@ -2,7 +2,8 @@
 
 use crate::dat::client_image::Image;
 use iced_x86::{ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 const STACK_TOP: u64 = 0x7F00_0000_0000;
 const STACK_BYTES: u64 = 0x80_0000;
@@ -57,6 +58,28 @@ pub struct Returned {
     pub xmm0: u128,
 }
 
+// The interpreter looks up every instruction and memory page by address, and the standard hash costs more than the work.
+#[derive(Default, Clone, Copy)]
+struct AddressHash(u64);
+
+impl Hasher for AddressHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(*b as u64);
+        }
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+}
+
+type Fast = BuildHasherDefault<AddressHash>;
+
 #[derive(Clone, Copy)]
 struct Saved {
     gpr: [u64; 16],
@@ -78,12 +101,20 @@ pub struct Cpu<'i, 'a> {
     pf: bool,
     rip: u64,
     /// Pages written so far; a page of the program is copied here when first written.
-    pages: HashMap<u64, Box<[u8; PAGE as usize]>>,
+    pages: HashMap<u64, Box<[u8; PAGE as usize]>, Fast>,
     /// Ranges that read as zero until written.
     zero: Vec<(u64, u64)>,
-    decoded: HashMap<u64, Instruction>,
-    hooks: Vec<u64>,
+    decoded: HashMap<u64, Instruction, Fast>,
+    hooks: HashSet<u64, Fast>,
+    /// Where `gs` points: the thread's information block, for code that reaches its thread-local storage.
+    pub gs: u64,
     pub max_steps: usize,
+    /// Instructions run since the processor was made.
+    pub steps: u64,
+    /// Each call still running: where it went and where its return address sits.
+    frames: Vec<(u64, u64)>,
+    /// The instruction run last, so a stop at a bad address can say what sent it there.
+    last: u64,
 }
 
 fn mask(size: usize) -> u64 {
@@ -122,6 +153,42 @@ fn to_i32(x: f64) -> u32 {
     if r.is_finite() && r >= i32::MIN as f64 && r <= i32::MAX as f64 { r as i32 as u32 } else { 0x8000_0000 }
 }
 
+fn float_lanes(a: u128, b: u128, f: impl Fn(f32, f32) -> f32) -> u128 {
+    (0..4).fold(0u128, |acc, i| acc | (f(f32::from_bits((a >> (32 * i)) as u32), f32::from_bits((b >> (32 * i)) as u32)).to_bits() as u128) << (32 * i))
+}
+
+fn lane_of(v: u128, bits: u32, i: u32) -> u64 {
+    ((v >> (bits * i)) as u64) & if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 }
+}
+
+fn interleave(a: u128, b: u128, bits: u32, high: bool) -> u128 {
+    let n = 64 / bits;
+    let start = if high { n } else { 0 };
+    (0..n).fold(0u128, |acc, i| acc | (lane_of(a, bits, start + i) as u128) << (bits * 2 * i) | (lane_of(b, bits, start + i) as u128) << (bits * (2 * i + 1)))
+}
+
+fn saturate(v: i64, lo: i64, hi: i64) -> u64 {
+    v.clamp(lo, hi) as u64
+}
+
+fn truncate_f32(x: f32, round: bool) -> u32 {
+    let x = if round { x.round_ties_even() } else { x.trunc() };
+    if x.is_finite() && x >= i32::MIN as f32 && x < i32::MAX as f32 { x as i32 as u32 } else { 0x8000_0000 }
+}
+
+fn compare(predicate: u8, a: f64, b: f64) -> bool {
+    match predicate & 7 {
+        0 => a == b,
+        1 => a < b,
+        2 => a <= b,
+        3 => a.is_nan() || b.is_nan(),
+        4 => a != b,
+        5 => !(a < b),
+        6 => !(a <= b),
+        _ => !a.is_nan() && !b.is_nan(),
+    }
+}
+
 fn is_high_byte(reg: Register) -> bool {
     matches!(reg, Register::AH | Register::CH | Register::DH | Register::BH)
 }
@@ -139,11 +206,15 @@ impl<'i, 'a> Cpu<'i, 'a> {
             of: false,
             pf: false,
             rip: 0,
-            pages: HashMap::new(),
+            pages: HashMap::default(),
             zero: vec![(STACK_TOP - STACK_BYTES, STACK_TOP)],
-            decoded: HashMap::new(),
-            hooks: Vec::new(),
+            decoded: HashMap::default(),
+            hooks: HashSet::default(),
+            gs: 0,
             max_steps: MAX_STEPS,
+            steps: 0,
+            frames: Vec::new(),
+            last: 0,
         }
     }
 
@@ -154,9 +225,7 @@ impl<'i, 'a> Cpu<'i, 'a> {
 
     /// Makes the program stop at `at` and ask the host to answer.
     pub fn hook(&mut self, at: u64) {
-        if !self.hooks.contains(&at) {
-            self.hooks.push(at);
-        }
+        self.hooks.insert(at);
     }
 
     pub fn reg(&self, reg: Register) -> u64 {
@@ -177,6 +246,9 @@ impl<'i, 'a> Cpu<'i, 'a> {
     }
 
     fn enter(&mut self, host: &mut dyn Host, at: u64, args: &[u64]) -> Result<Returned, String> {
+        if self.gpr[RSP] == 0 {
+            self.frames.clear();
+        }
         let below = if self.gpr[RSP] == 0 { STACK_TOP - PAGE } else { self.gpr[RSP] - NESTED_GAP };
         let mut rsp = (below - 0x20 - 8 * args.len() as u64) & !0xF;
         for (i, v) in args.iter().enumerate() {
@@ -194,17 +266,47 @@ impl<'i, 'a> Cpu<'i, 'a> {
                 let here = self.rip;
                 if host.answer(self, here)? {
                     self.rip = self.pop()?;
+                    self.drop_frames();
                     if self.rip == RETURN {
                         return Ok(Returned { rax: self.gpr[0], xmm0: self.xmm[0] });
                     }
                     continue;
                 }
             }
+            self.steps += 1;
             if self.step()? {
                 return Ok(Returned { rax: self.gpr[0], xmm0: self.xmm[0] });
             }
         }
         Err(format!("did not return within {} steps", self.max_steps))
+    }
+
+    fn drop_frames(&mut self) {
+        while self.frames.last().is_some_and(|&(_, slot)| slot < self.gpr[RSP]) {
+            self.frames.pop();
+        }
+    }
+
+    /// The functions still running, innermost last, as the program called them.
+    pub fn backtrace(&self) -> Vec<u64> {
+        self.frames.iter().map(|&(target, _)| target).collect()
+    }
+
+    /// Every page written so far, by address.
+    pub fn written(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.pages.iter().map(|(at, page)| (*at, &page[..]))
+    }
+
+    /// Puts back a page saved from [`Cpu::written`].
+    pub fn restore(&mut self, at: u64, bytes: &[u8]) {
+        let mut page = Box::new([0u8; PAGE as usize]);
+        page.copy_from_slice(&bytes[..PAGE as usize]);
+        self.pages.insert(at, page);
+    }
+
+    /// Where the interpreter stands, and the instruction it ran before that.
+    pub fn at(&self) -> (u64, u64) {
+        (self.rip, self.last)
     }
 
     fn in_image(&self, addr: u64) -> bool {
@@ -332,6 +434,7 @@ impl<'i, 'a> Cpu<'i, 'a> {
     fn address(&self, ins: &Instruction, op: u32) -> Result<u64, String> {
         ins.virtual_address(op, 0, |reg, _, _| match reg {
             Register::ES | Register::CS | Register::SS | Register::DS => Some(0),
+            Register::GS => Some(self.gs),
             r if r.is_gpr() => self.get(r).ok(),
             _ => None,
         })
@@ -449,6 +552,454 @@ impl<'i, 'a> Cpu<'i, 'a> {
         };
     }
 
+    fn flags_word(&self) -> u64 {
+        u64::from(self.cf) | 2 | u64::from(self.pf) << 2 | u64::from(self.zf) << 6 | u64::from(self.sf) << 7 | u64::from(self.of) << 11
+    }
+
+    fn set_flags_word(&mut self, v: u64) {
+        (self.cf, self.pf, self.zf, self.sf) = (v & 1 != 0, v & 4 != 0, v & 0x40 != 0, v & 0x80 != 0);
+        if v > 0xFF {
+            self.of = v & 0x800 != 0;
+        }
+    }
+
+    /// A string instruction's step over `rsi` and `rdi`: what it reads at `rsi` and `rdi` and where both go next.
+    fn string_step(&mut self, width: usize, uses_rsi: bool, uses_rdi: bool) -> Result<(u64, u64), String> {
+        let (s, d) = (if uses_rsi { self.read(self.gpr[6], width)? as u64 } else { 0 }, if uses_rdi { self.read(self.gpr[7], width)? as u64 } else { 0 });
+        if uses_rsi {
+            self.gpr[6] = self.gpr[6].wrapping_add(width as u64);
+        }
+        if uses_rdi {
+            self.gpr[7] = self.gpr[7].wrapping_add(width as u64);
+        }
+        Ok((s, d))
+    }
+
+    /// The instructions past the common ones; false for one this interpreter does not know.
+    fn step_more(&mut self, ins: &Instruction, size: usize) -> Result<bool, String> {
+        let m = ins.mnemonic();
+        match m {
+            Mnemonic::Xadd => {
+                let (a, b) = (self.int(ins, 0, size)?, self.int(ins, 1, size)?);
+                let r = self.add_flags(a, b, size, false);
+                self.set_int(ins, 1, size, a)?;
+                self.set_int(ins, 0, size, r)?;
+            }
+            Mnemonic::Xchg => {
+                let (a, b) = (self.int(ins, 0, size)?, self.int(ins, 1, size)?);
+                self.set_int(ins, 0, size, b)?;
+                self.set_int(ins, 1, size, a)?;
+            }
+            Mnemonic::Cmpxchg => {
+                let (a, acc) = (self.int(ins, 0, size)?, self.gpr[0] & mask(size));
+                self.add_flags(acc, a, size, true);
+                if acc == a {
+                    let v = self.int(ins, 1, size)?;
+                    self.set_int(ins, 0, size, v)?;
+                } else {
+                    let reg = match size {
+                        1 => Register::AL,
+                        2 => Register::AX,
+                        4 => Register::EAX,
+                        _ => Register::RAX,
+                    };
+                    self.set(reg, a)?;
+                }
+            }
+            Mnemonic::Not => {
+                let a = self.int(ins, 0, size)?;
+                self.set_int(ins, 0, size, !a & mask(size))?;
+            }
+            Mnemonic::Bsf | Mnemonic::Bsr => {
+                let a = self.int(ins, 1, size)?;
+                self.zf = a == 0;
+                if a != 0 {
+                    let v = if m == Mnemonic::Bsf { a.trailing_zeros() } else { 63 - a.leading_zeros() };
+                    self.set_int(ins, 0, size, v as u64)?;
+                }
+            }
+            Mnemonic::Tzcnt | Mnemonic::Lzcnt | Mnemonic::Popcnt => {
+                let a = self.int(ins, 1, size)?;
+                let bits = size as u32 * 8;
+                let v = match m {
+                    Mnemonic::Tzcnt => a.trailing_zeros().min(bits),
+                    Mnemonic::Lzcnt => a.leading_zeros() - (64 - bits),
+                    _ => a.count_ones(),
+                };
+                self.cf = m != Mnemonic::Popcnt && a == 0;
+                self.zf = if m == Mnemonic::Popcnt { a == 0 } else { v == 0 };
+                self.set_int(ins, 0, size, v as u64)?;
+            }
+            Mnemonic::Bswap => {
+                let a = self.int(ins, 0, size)?;
+                let v = if size == 8 { a.swap_bytes() } else { (a as u32).swap_bytes() as u64 };
+                self.set_int(ins, 0, size, v)?;
+            }
+            Mnemonic::Btc => {
+                let (a, bit) = (self.int(ins, 0, size)?, self.int(ins, 1, size)? % (size as u64 * 8));
+                self.cf = a >> bit & 1 == 1;
+                self.set_int(ins, 0, size, a ^ 1 << bit)?;
+            }
+            Mnemonic::Shld | Mnemonic::Shrd => {
+                let (a, b) = (self.int(ins, 0, size)?, self.int(ins, 1, size)?);
+                let bits = size as u32 * 8;
+                let n = (self.int(ins, 2, 1)? & if size == 8 { 63 } else { 31 }) as u32;
+                if n > 0 {
+                    let wide = if m == Mnemonic::Shld { ((a as u128) << bits | b as u128) << n >> bits } else { ((b as u128) << bits | a as u128) >> n };
+                    let r = wide as u64 & mask(size);
+                    self.cf = if m == Mnemonic::Shld { a >> (bits - n) & 1 == 1 } else { a >> (n - 1) & 1 == 1 };
+                    self.result_flags(r, size);
+                    self.set_int(ins, 0, size, r)?;
+                }
+            }
+            Mnemonic::Shlx | Mnemonic::Shrx | Mnemonic::Sarx => {
+                let (a, n) = (self.int(ins, 1, size)?, self.int(ins, 2, size)? & if size == 8 { 63 } else { 31 });
+                let r = match m {
+                    Mnemonic::Shlx => a << n,
+                    Mnemonic::Shrx => a >> n,
+                    _ => (sign_extend(a, size) >> n) as u64,
+                };
+                self.set_int(ins, 0, size, r & mask(size))?;
+            }
+            Mnemonic::Andn => {
+                let r = !self.int(ins, 1, size)? & self.int(ins, 2, size)? & mask(size);
+                self.result_flags(r, size);
+                (self.cf, self.of) = (false, false);
+                self.set_int(ins, 0, size, r)?;
+            }
+            Mnemonic::Bzhi => {
+                let (a, n) = (self.int(ins, 1, size)?, self.int(ins, 2, size)? & 0xFF);
+                let r = if n >= size as u64 * 8 { a } else { a & ((1u64 << n) - 1) };
+                self.cf = n >= size as u64 * 8;
+                self.result_flags(r, size);
+                self.set_int(ins, 0, size, r)?;
+            }
+            Mnemonic::Cwde => self.set(Register::EAX, sign_extend(self.gpr[0] & 0xFFFF, 2) as u32 as u64)?,
+            Mnemonic::Cbw => self.set(Register::AX, sign_extend(self.gpr[0] & 0xFF, 1) as u16 as u64)?,
+            Mnemonic::Cwd => self.set(Register::DX, if (self.gpr[0] as i16) < 0 { 0xFFFF } else { 0 })?,
+            Mnemonic::Stc => self.cf = true,
+            Mnemonic::Clc => self.cf = false,
+            Mnemonic::Cmc => self.cf = !self.cf,
+            Mnemonic::Cld | Mnemonic::Pause | Mnemonic::Lfence | Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1 | Mnemonic::Prefetcht2 | Mnemonic::Prefetchnta | Mnemonic::Prefetchw | Mnemonic::Vzeroupper => {}
+            Mnemonic::Lahf => self.set(Register::AH, self.flags_word() & 0xFF)?,
+            Mnemonic::Sahf => {
+                let v = self.gpr[0] >> 8 & 0xFF;
+                self.set_flags_word(v);
+            }
+            Mnemonic::Pushfq | Mnemonic::Pushf => {
+                let v = self.flags_word();
+                self.push(v)?;
+            }
+            Mnemonic::Popfq | Mnemonic::Popf => {
+                let v = self.pop()?;
+                self.set_flags_word(v | 0x1000);
+            }
+            Mnemonic::Leave => {
+                self.gpr[RSP] = self.gpr[5];
+                self.gpr[5] = self.pop()?;
+            }
+            Mnemonic::Sal => {
+                let a = self.int(ins, 0, size)?;
+                let n = (self.int(ins, 1, 1)? & if size == 8 { 63 } else { 31 }) as u32;
+                if n > 0 {
+                    self.cf = a >> (size as u32 * 8 - n) & 1 == 1;
+                    let r = a << n & mask(size);
+                    self.result_flags(r, size);
+                    self.set_int(ins, 0, size, r)?;
+                }
+            }
+            Mnemonic::Rcl => {
+                let mut a = self.int(ins, 0, size)?;
+                let n = (self.int(ins, 1, 1)? & if size == 8 { 63 } else { 31 }) as u32;
+                for _ in 0..n {
+                    let out = a >> (size * 8 - 1) & 1 == 1;
+                    a = (a << 1 | u64::from(self.cf)) & mask(size);
+                    self.cf = out;
+                }
+                self.set_int(ins, 0, size, a)?;
+            }
+            Mnemonic::Lodsb | Mnemonic::Lodsw | Mnemonic::Lodsd | Mnemonic::Lodsq => {
+                let width = ins.memory_size().size();
+                let (s, _) = self.string_step(width, true, false)?;
+                let reg = [Register::AL, Register::AX, Register::EAX, Register::RAX][width.trailing_zeros() as usize];
+                self.set(reg, s)?;
+            }
+            Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq | Mnemonic::Cmpsb | Mnemonic::Cmpsw | Mnemonic::Cmpsd | Mnemonic::Cmpsq if ins.op0_kind() != OpKind::Register => {
+                let width = ins.memory_size().size();
+                let scan = matches!(m, Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd | Mnemonic::Scasq);
+                let repeat = ins.has_repe_prefix() || ins.has_repne_prefix();
+                loop {
+                    if repeat && self.gpr[1] == 0 {
+                        break;
+                    }
+                    let (s, d) = self.string_step(width, !scan, true)?;
+                    let left = if scan { self.gpr[0] & mask(width) } else { s };
+                    self.add_flags(left, d, width, true);
+                    if !repeat {
+                        break;
+                    }
+                    self.gpr[1] -= 1;
+                    if (ins.has_repe_prefix() && !self.zf) || (ins.has_repne_prefix() && self.zf) {
+                        break;
+                    }
+                }
+            }
+            Mnemonic::Rdtsc | Mnemonic::Rdtscp => {
+                self.gpr[0] = self.steps & 0xFFFF_FFFF;
+                self.gpr[2] = self.steps >> 32;
+                if ins.mnemonic() == Mnemonic::Rdtscp {
+                    self.gpr[1] = 0;
+                }
+            }
+            Mnemonic::Cpuid => {
+                let (a, b, c, d) = match self.gpr[0] as u32 {
+                    0 => (1, 0x756E_6547, 0x6C65_746E, 0x4965_6E69),
+                    1 => (0x0001_06A0, 0, 0, 1 << 25 | 1 << 26),
+                    _ => (0, 0, 0, 0),
+                };
+                (self.gpr[0], self.gpr[3], self.gpr[1], self.gpr[2]) = (a, b, c, d);
+            }
+            Mnemonic::Xgetbv => (self.gpr[0], self.gpr[2]) = (0, 0),
+            Mnemonic::Addps | Mnemonic::Subps | Mnemonic::Mulps | Mnemonic::Divps | Mnemonic::Minps | Mnemonic::Maxps | Mnemonic::Sqrtps => {
+                let (a, b) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?);
+                let r = match m {
+                    Mnemonic::Addps => float_lanes(a, b, |x, y| x + y),
+                    Mnemonic::Subps => float_lanes(a, b, |x, y| x - y),
+                    Mnemonic::Mulps => float_lanes(a, b, |x, y| x * y),
+                    Mnemonic::Divps => float_lanes(a, b, |x, y| x / y),
+                    Mnemonic::Minps => float_lanes(a, b, |x, y| if x < y { x } else { y }),
+                    Mnemonic::Maxps => float_lanes(a, b, |x, y| if x > y { x } else { y }),
+                    _ => float_lanes(b, 0, |x, _| x.sqrt()),
+                };
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Cmpps | Mnemonic::Cmpss | Mnemonic::Cmppd | Mnemonic::Cmpsd if ins.op0_kind() == OpKind::Register => {
+                let (a, b, p) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, if matches!(m, Mnemonic::Cmpss) { 4 } else if m == Mnemonic::Cmpsd { 8 } else { 16 })?, ins.immediate8());
+                let r = match m {
+                    Mnemonic::Cmpps => (0..4).fold(0u128, |acc, i| acc | if compare(p, f32::from_bits(lane_of(a, 32, i) as u32) as f64, f32::from_bits(lane_of(b, 32, i) as u32) as f64) { 0xFFFF_FFFFu128 << (32 * i) } else { 0 }),
+                    Mnemonic::Cmppd => (0..2).fold(0u128, |acc, i| acc | if compare(p, double(a, i), double(b, i)) { (u64::MAX as u128) << (64 * i) } else { 0 }),
+                    Mnemonic::Cmpss => (a & !0xFFFF_FFFFu128) | if compare(p, lane(a) as f64, lane(b) as f64) { 0xFFFF_FFFF } else { 0 },
+                    _ => (a & !(u64::MAX as u128)) | if compare(p, double(a, 0), double(b, 0)) { u64::MAX as u128 } else { 0 },
+                };
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Shufps => {
+                let (a, b, p) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?, ins.immediate8() as u32);
+                let pick = |v: u128, i: u32| lane_of(v, 32, p >> (2 * i) & 3) as u128;
+                self.set_vector(ins, 0, 16, pick(a, 0) | pick(a, 1) << 32 | pick(b, 2) << 64 | pick(b, 3) << 96)?;
+            }
+            Mnemonic::Shufpd => {
+                let (a, b, p) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?, ins.immediate8() as u32);
+                self.set_vector(ins, 0, 16, lane_of(a, 64, p & 1) as u128 | (lane_of(b, 64, p >> 1 & 1) as u128) << 64)?;
+            }
+            Mnemonic::Unpcklps | Mnemonic::Unpckhps | Mnemonic::Unpckhpd | Mnemonic::Punpcklbw | Mnemonic::Punpcklwd | Mnemonic::Punpckhbw | Mnemonic::Punpckhwd | Mnemonic::Punpckhdq | Mnemonic::Punpckhqdq => {
+                let (a, b) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?);
+                let r = match m {
+                    Mnemonic::Unpcklps => interleave(a, b, 32, false),
+                    Mnemonic::Unpckhps | Mnemonic::Punpckhdq => interleave(a, b, 32, true),
+                    Mnemonic::Unpckhpd | Mnemonic::Punpckhqdq => interleave(a, b, 64, true),
+                    Mnemonic::Punpcklbw => interleave(a, b, 8, false),
+                    Mnemonic::Punpcklwd => interleave(a, b, 16, false),
+                    Mnemonic::Punpckhbw => interleave(a, b, 8, true),
+                    _ => interleave(a, b, 16, true),
+                };
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Movmskps | Mnemonic::Movmskpd | Mnemonic::Pmovmskb => {
+                let v = self.vector(ins, 1, 16)?;
+                let bits = match m {
+                    Mnemonic::Movmskps => 32,
+                    Mnemonic::Movmskpd => 64,
+                    _ => 8,
+                };
+                let r = (0..128 / bits).fold(0u64, |acc, i| acc | ((v >> (bits * i + bits - 1)) as u64 & 1) << i);
+                self.set_int(ins, 0, size, r)?;
+            }
+            Mnemonic::Movlhps => {
+                let (a, b) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?);
+                self.set_vector(ins, 0, 16, (a & u64::MAX as u128) | (b & u64::MAX as u128) << 64)?;
+            }
+            Mnemonic::Movhlps => {
+                let (a, b) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?);
+                self.set_vector(ins, 0, 16, (a & !(u64::MAX as u128)) | b >> 64)?;
+            }
+            Mnemonic::Movlps | Mnemonic::Movlpd | Mnemonic::Movhps | Mnemonic::Movhpd => {
+                let high = matches!(m, Mnemonic::Movhps | Mnemonic::Movhpd);
+                if ins.op0_kind() == OpKind::Memory {
+                    let v = self.vector(ins, 1, 16)?;
+                    self.set_vector(ins, 0, 8, if high { v >> 64 } else { v } & u64::MAX as u128)?;
+                } else {
+                    let (a, v) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 8)? & u64::MAX as u128);
+                    self.set_vector(ins, 0, 16, if high { (a & u64::MAX as u128) | v << 64 } else { (a & !(u64::MAX as u128)) | v })?;
+                }
+            }
+            Mnemonic::Cvttps2dq | Mnemonic::Cvtps2dq => {
+                let v = self.vector(ins, 1, 16)?;
+                let r = (0..4).fold(0u128, |acc, i| acc | (truncate_f32(f32::from_bits(lane_of(v, 32, i) as u32), m == Mnemonic::Cvtps2dq) as u128) << (32 * i));
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Cvtsi2sd => {
+                let from = Self::width(ins, 1);
+                let v = sign_extend(self.int(ins, 1, from)?, from) as f64;
+                let old = self.vector(ins, 0, 16)?;
+                self.set_vector(ins, 0, 16, with_double(old, v))?;
+            }
+            Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si => {
+                let x = double(self.vector(ins, 1, 8)?, 0);
+                let x = if m == Mnemonic::Cvtsd2si { x.round_ties_even() } else { x.trunc() };
+                let v = match size {
+                    8 if x.is_finite() && x >= i64::MIN as f64 && x < i64::MAX as f64 => x as i64 as u64,
+                    8 => 1 << 63,
+                    _ if x.is_finite() && x >= i32::MIN as f64 && x <= i32::MAX as f64 => x as i32 as u32 as u64,
+                    _ => 1 << 31,
+                };
+                self.set_int(ins, 0, size, v)?;
+            }
+            Mnemonic::Cvttpd2dq | Mnemonic::Cvtpd2dq => {
+                let v = self.vector(ins, 1, 16)?;
+                let lane = |x: f64| -> u128 {
+                    let x = if m == Mnemonic::Cvtpd2dq { x.round_ties_even() } else { x.trunc() };
+                    (if x.is_nan() || x < i32::MIN as f64 || x > i32::MAX as f64 { i32::MIN } else { x as i32 }) as u32 as u128
+                };
+                self.set_vector(ins, 0, 16, lane(double(v, 0)) | lane(double(v, 1)) << 32)?;
+            }
+            Mnemonic::Cvtpd2ps => {
+                let v = self.vector(ins, 1, 16)?;
+                self.set_vector(ins, 0, 16, ((double(v, 0) as f32).to_bits() as u128) | ((double(v, 1) as f32).to_bits() as u128) << 32)?;
+            }
+            Mnemonic::Pshufb => {
+                let (a, b) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?);
+                let r = (0..16).fold(0u128, |acc, i| {
+                    let s = lane_of(b, 8, i) as u32;
+                    acc | if s & 0x80 != 0 { 0 } else { (lane_of(a, 8, s & 15) as u128) << (8 * i) }
+                });
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Pshuflw | Mnemonic::Pshufhw => {
+                let (v, p) = (self.vector(ins, 1, 16)?, ins.immediate8() as u32);
+                let start = if m == Mnemonic::Pshufhw { 4 } else { 0 };
+                let mut r = v;
+                for i in 0..4 {
+                    let w = lane_of(v, 16, start + (p >> (2 * i) & 3)) as u128;
+                    r = (r & !(0xFFFFu128 << (16 * (start + i)))) | w << (16 * (start + i));
+                }
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Pmuludq => {
+                let (a, b) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?);
+                let r = (lane_of(a, 32, 0) * lane_of(b, 32, 0)) as u128 | ((lane_of(a, 32, 2) * lane_of(b, 32, 2)) as u128) << 64;
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Paddb | Mnemonic::Paddw | Mnemonic::Psubb | Mnemonic::Psubw | Mnemonic::Pmulld | Mnemonic::Pmullw | Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd | Mnemonic::Pcmpeqq | Mnemonic::Pcmpgtb | Mnemonic::Pcmpgtw | Mnemonic::Pcmpgtd | Mnemonic::Pminub | Mnemonic::Pmaxub | Mnemonic::Pminsw | Mnemonic::Pmaxsw | Mnemonic::Pminsd | Mnemonic::Pmaxsd | Mnemonic::Pminud | Mnemonic::Pmaxud | Mnemonic::Pavgb | Mnemonic::Pavgw => {
+                let (a, b) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?);
+                let bits = match m {
+                    Mnemonic::Paddb | Mnemonic::Psubb | Mnemonic::Pcmpeqb | Mnemonic::Pcmpgtb | Mnemonic::Pminub | Mnemonic::Pmaxub | Mnemonic::Pavgb => 8,
+                    Mnemonic::Pmulld | Mnemonic::Pcmpeqd | Mnemonic::Pcmpgtd | Mnemonic::Pminsd | Mnemonic::Pmaxsd | Mnemonic::Pminud | Mnemonic::Pmaxud => 32,
+                    Mnemonic::Pcmpeqq => 64,
+                    _ => 16,
+                };
+                let all = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                let signed = |x: u64| sign_extend(x, bits as usize / 8);
+                let r = lanes(a, b, bits, |x, y| match m {
+                    Mnemonic::Paddb | Mnemonic::Paddw => x.wrapping_add(y),
+                    Mnemonic::Psubb | Mnemonic::Psubw => x.wrapping_sub(y),
+                    Mnemonic::Pmulld | Mnemonic::Pmullw => x.wrapping_mul(y),
+                    Mnemonic::Pcmpeqb | Mnemonic::Pcmpeqw | Mnemonic::Pcmpeqd | Mnemonic::Pcmpeqq => if x == y { all } else { 0 },
+                    Mnemonic::Pcmpgtb | Mnemonic::Pcmpgtw | Mnemonic::Pcmpgtd => if signed(x) > signed(y) { all } else { 0 },
+                    Mnemonic::Pminub | Mnemonic::Pminud => x.min(y),
+                    Mnemonic::Pmaxub | Mnemonic::Pmaxud => x.max(y),
+                    Mnemonic::Pminsw | Mnemonic::Pminsd => if signed(x) < signed(y) { x } else { y },
+                    Mnemonic::Pmaxsw | Mnemonic::Pmaxsd => if signed(x) > signed(y) { x } else { y },
+                    _ => (x + y + 1) >> 1,
+                });
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Psllw | Mnemonic::Psrlw | Mnemonic::Psraw => {
+                let (a, n) = (self.vector(ins, 0, 16)?, self.count(ins)?);
+                let r = lanes(a, 0, 16, |x, _| match m {
+                    _ if n >= 16 && m != Mnemonic::Psraw => 0,
+                    Mnemonic::Psllw => x << n,
+                    Mnemonic::Psrlw => x >> n,
+                    _ => ((x as u16 as i16) >> n.min(15)) as u16 as u64,
+                });
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Packsswb | Mnemonic::Packuswb | Mnemonic::Packssdw | Mnemonic::Packusdw => {
+                let (a, b) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?);
+                let (from, to) = if matches!(m, Mnemonic::Packssdw | Mnemonic::Packusdw) { (32, 16) } else { (16, 8) };
+                let (lo, hi) = match m {
+                    Mnemonic::Packsswb => (-128, 127),
+                    Mnemonic::Packuswb => (0, 255),
+                    Mnemonic::Packssdw => (-32768, 32767),
+                    _ => (0, 65535),
+                };
+                let n = 128 / from;
+                let r = (0..2 * n).fold(0u128, |acc, i| {
+                    let v = if i < n { a } else { b };
+                    let x = sign_extend(lane_of(v, from, i % n), from as usize / 8);
+                    acc | ((saturate(x, lo, hi) & ((1 << to) - 1)) as u128) << (to * i)
+                });
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Pextrb | Mnemonic::Pextrw | Mnemonic::Pextrd | Mnemonic::Pextrq => {
+                let (v, i) = (self.vector(ins, 1, 16)?, ins.immediate8() as u32);
+                let bits = match m {
+                    Mnemonic::Pextrb => 8,
+                    Mnemonic::Pextrw => 16,
+                    Mnemonic::Pextrd => 32,
+                    _ => 64,
+                };
+                let x = lane_of(v, bits, i % (128 / bits));
+                if ins.op0_kind() == OpKind::Memory {
+                    self.set_int(ins, 0, bits as usize / 8, x)?;
+                } else {
+                    self.set_int(ins, 0, size, x)?;
+                }
+            }
+            Mnemonic::Pinsrb | Mnemonic::Pinsrw | Mnemonic::Pinsrd | Mnemonic::Pinsrq => {
+                let bits = match m {
+                    Mnemonic::Pinsrb => 8,
+                    Mnemonic::Pinsrw => 16,
+                    Mnemonic::Pinsrd => 32,
+                    _ => 64,
+                };
+                let (a, i) = (self.vector(ins, 0, 16)?, ins.immediate8() as u32 % (128 / bits));
+                let x = match ins.op1_kind() {
+                    OpKind::Memory => self.read(self.address(ins, 1)?, bits as usize / 8)? as u64,
+                    _ => self.get(ins.op1_register())?,
+                } & if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                let keep = !(((if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 }) as u128) << (bits * i));
+                self.set_vector(ins, 0, 16, (a & keep) | (x as u128) << (bits * i))?;
+            }
+            Mnemonic::Palignr => {
+                let (a, b, n) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?, ins.immediate8() as u32);
+                let r = match n {
+                    0 => b,
+                    1..=15 => b >> (8 * n) | a << (8 * (16 - n)),
+                    16 => a,
+                    17..=31 => a >> (8 * (n - 16)),
+                    _ => 0,
+                };
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Pblendvb => {
+                let (a, b, sel) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?, self.xmm[0]);
+                let r = (0..16).fold(0u128, |acc, i| acc | (if lane_of(sel, 8, i) & 0x80 != 0 { lane_of(b, 8, i) } else { lane_of(a, 8, i) } as u128) << (8 * i));
+                self.set_vector(ins, 0, 16, r)?;
+            }
+            Mnemonic::Ptest => {
+                let (a, b) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?);
+                (self.zf, self.cf, self.of, self.sf, self.pf) = (a & b == 0, !a & b == 0, false, false, false);
+            }
+            Mnemonic::Andnpd => {
+                let (a, b) = (self.vector(ins, 0, 16)?, self.vector(ins, 1, 16)?);
+                self.set_vector(ins, 0, 16, !a & b)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     fn push(&mut self, value: u64) -> Result<(), String> {
         self.gpr[RSP] = self.gpr[RSP].wrapping_sub(8);
         self.write(self.gpr[RSP], 8, value as u128)
@@ -481,6 +1032,7 @@ impl<'i, 'a> Cpu<'i, 'a> {
     /// Runs one instruction; true once the function returns to its caller.
     fn step(&mut self) -> Result<bool, String> {
         let ins = self.decode()?;
+        self.last = ins.ip();
         self.rip = ins.next_ip();
         let size = Self::width(&ins, 0);
         match ins.mnemonic() {
@@ -558,6 +1110,57 @@ impl<'i, 'a> Cpu<'i, 'a> {
                     self.set_int(&ins, 0, size, r)?;
                 }
             }
+            Mnemonic::Stosb | Mnemonic::Stosw | Mnemonic::Stosd | Mnemonic::Stosq => {
+                let width = ins.memory_size().size();
+                let count = if ins.has_rep_prefix() { self.gpr[1] } else { 1 };
+                let value = self.gpr[0].to_le_bytes();
+                if count as u128 * width as u128 > 1 << 32 {
+                    return Err(format!("a string store of {count:#x} items at {:#x}", self.rip));
+                }
+                let bytes: Vec<u8> = (0..count as usize * width).map(|i| value[i % width]).collect();
+                self.store(self.gpr[7], &bytes)?;
+                self.gpr[7] = self.gpr[7].wrapping_add(bytes.len() as u64);
+                if ins.has_rep_prefix() {
+                    self.gpr[1] = 0;
+                }
+            }
+            Mnemonic::Movsb | Mnemonic::Movsw | Mnemonic::Movsq | Mnemonic::Movsd if ins.op0_kind() == OpKind::MemoryESRDI => {
+                let width = ins.memory_size().size();
+                let count = if ins.has_rep_prefix() { self.gpr[1] } else { 1 };
+                let len = count as usize * width;
+                if len > 1 << 32 {
+                    return Err(format!("a string move of {len:#x} bytes at {:#x}", self.rip));
+                }
+                let (from, to) = (self.gpr[6], self.gpr[7]);
+                if to > from && to < from + len as u64 {
+                    for i in 0..len as u64 {
+                        let b = self.read(from + i, 1)? as u8;
+                        self.store(to + i, &[b])?;
+                    }
+                } else {
+                    let mut buf = vec![0u8; len];
+                    self.load(from, &mut buf)?;
+                    self.store(to, &buf)?;
+                }
+                self.gpr[6] = from.wrapping_add(len as u64);
+                self.gpr[7] = to.wrapping_add(len as u64);
+                if ins.has_rep_prefix() {
+                    self.gpr[1] = 0;
+                }
+            }
+            Mnemonic::Rol | Mnemonic::Ror => {
+                let a = self.int(&ins, 0, size)?;
+                let bits = size as u32 * 8;
+                let n = (self.int(&ins, 1, 1)? & if size == 8 { 63 } else { 31 }) as u32 % bits;
+                let r = match ins.mnemonic() {
+                    Mnemonic::Rol => (a << n | a >> ((bits - n) % bits)) & mask(size),
+                    _ => (a >> n | a << ((bits - n) % bits)) & mask(size),
+                };
+                if n > 0 {
+                    self.cf = if ins.mnemonic() == Mnemonic::Rol { r & 1 == 1 } else { r >> (bits - 1) & 1 == 1 };
+                }
+                self.set_int(&ins, 0, size, r)?;
+            }
             Mnemonic::Imul if ins.op_count() > 1 => {
                 let (a, b) = match ins.op_count() {
                     2 => (self.int(&ins, 0, size)?, self.int(&ins, 1, size)?),
@@ -615,6 +1218,7 @@ impl<'i, 'a> Cpu<'i, 'a> {
                 };
                 if ins.mnemonic() == Mnemonic::Call {
                     self.push(ins.next_ip())?;
+                    self.frames.push((target, self.gpr[RSP]));
                 }
                 self.rip = target;
             }
@@ -623,6 +1227,7 @@ impl<'i, 'a> Cpu<'i, 'a> {
                 if ins.op_count() == 1 {
                     self.gpr[RSP] = self.gpr[RSP].wrapping_add(ins.immediate16() as u64);
                 }
+                self.drop_frames();
                 return Ok(self.rip == RETURN);
             }
             m if CMOV.contains(&m) => {
@@ -856,6 +1461,16 @@ impl<'i, 'a> Cpu<'i, 'a> {
                 });
                 self.set_vector(&ins, 0, 16, r)?;
             }
+            Mnemonic::Psrldq | Mnemonic::Pslldq => {
+                let (a, n) = (self.vector(&ins, 0, 16)?, ins.immediate8() as u32);
+                let r = match n {
+                    16.. => 0,
+                    _ if ins.mnemonic() == Mnemonic::Psrldq => a >> (8 * n),
+                    _ => a << (8 * n),
+                };
+                self.set_vector(&ins, 0, 16, r)?;
+            }
+            _ if self.step_more(&ins, size)? => {}
             _ => return Err(format!("cannot run {:?} at {:#x}", ins.mnemonic(), ins.ip())),
         }
         Ok(false)
@@ -1016,7 +1631,7 @@ mod tests {
     #[test]
     fn stops_at_an_instruction_it_does_not_know() {
         let mut a = CodeAssembler::new(64).unwrap();
-        a.rdtsc().unwrap();
+        a.rdrand(eax).unwrap();
         a.ret().unwrap();
         let code = a.assemble(BASE).unwrap();
         assert!(run(&image(&code), BASE as u32, &[]).unwrap_err().starts_with("cannot run"));

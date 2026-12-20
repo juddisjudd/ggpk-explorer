@@ -128,6 +128,55 @@ fn graph_names(doc: &Value) -> impl Iterator<Item = String> + '_ {
     parents.map(|parent| parent.rsplit('/').next().unwrap_or(parent).to_ascii_lowercase())
 }
 
+/// The graphs the material is built from, by path.
+pub fn graph_paths(doc: &Value) -> Vec<String> {
+    doc.get("graphinstances").and_then(|g| g.as_array()).into_iter().flatten().filter_map(|inst| Some(inst.get("parent")?.as_str()?.to_string())).collect()
+}
+
+/// The alpha a graph or a material's instance of one cuts its shapes out below, which its file keeps from 0 to 255.
+pub fn own_alpha_cut(doc: &Value) -> Option<f32> {
+    doc.get("alphatest_threshold").and_then(Value::as_u64).map(|t| t as f32 / 255.0)
+}
+
+/// The alpha a material's shapes are cut out below when one of its graphs or its instances of them sets it; `graph_cut` gives a graph's own.
+pub fn alpha_cut(doc: &Value, graph_cut: impl Fn(&str) -> Option<f32>) -> Option<f32> {
+    let instances = doc.get("graphinstances").and_then(|g| g.as_array()).into_iter().flatten();
+    doc.get("defaultgraph").into_iter().chain(instances).filter_map(|i| own_alpha_cut(i).or_else(|| graph_cut(i.get("parent")?.as_str()?))).last()
+}
+
+/// The alpha every cut-out blend mode of the client cuts below unless a graph sets its own (its blend modes' table at 0x4bd8f50, sent by 0x156dd60).
+pub const ALPHA_CUT: f32 = 128.0 / 255.0;
+
+/// Whether the material is a water surface: one the engine draws as water by its `shadertype`, or one a graph draws over the scene behind it; `graph_blend` gives a graph's `overriden_blend_mode`.
+pub fn is_water(doc: &Value, graph_blend: impl Fn(&str) -> Option<String>) -> bool {
+    let typed = doc.get("shadertype").and_then(|t| t.as_str()).is_some_and(|t| {
+        let t = t.to_ascii_lowercase();
+        t.contains("water") || t == "ocean"
+    });
+    typed || graph_paths(doc).iter().any(|graph| graph_blend(graph).is_some_and(|blend| blend.eq_ignore_ascii_case("BackgroundGBufferSurfaces")))
+}
+
+/// Whether the material names no texture to colour its shapes with or make them glow, so only its graphs say how it looks.
+pub fn is_untextured(doc: &Value) -> bool {
+    colour_texture(doc).is_none() && glow(doc).is_none()
+}
+
+/// Whether the game draws the material in its opaque pass: neither the material nor any graph it is built from sets another blend.
+pub fn is_opaque_pass(doc: &Value, graph_blend: impl Fn(&str) -> Option<String>) -> bool {
+    is_opaque(doc) && graph_paths(doc).iter().all(|graph| graph_blend(graph).is_none_or(|blend| blend.eq_ignore_ascii_case("Opaque")))
+}
+
+/// Whether the material is drawn only into depth, as the far plane (a graph's `DepthOverride` blend).
+pub fn is_depth_override(doc: &Value, graph_blend: impl Fn(&str) -> Option<String>) -> bool {
+    let named = doc.pointer("/defaultgraph/overriden_blend_mode").and_then(Value::as_str).is_some_and(|mode| mode.eq_ignore_ascii_case("DepthOverride"));
+    named || graph_paths(doc).iter().any(|graph| graph_blend(graph).is_some_and(|blend| blend.eq_ignore_ascii_case("DepthOverride")))
+}
+
+/// Whether the material is drawn only on the minimap, never in the world.
+pub fn is_minimap_only(doc: &Value) -> bool {
+    doc.get("minimaponly").and_then(Value::as_bool) == Some(true)
+}
+
 /// Whether the material only casts a shadow, so the shapes it covers are never seen.
 pub fn is_shadow_only(doc: &Value) -> bool {
     graph_names(doc).any(|graph| graph.contains("shadowonly"))
@@ -342,6 +391,23 @@ mod tests {
     }
 
     #[test]
+    fn a_graph_that_overrides_depth_marks_its_material() {
+        let cutout = json!({ "graphinstances": [{ "parent": "Metadata/Art/Textures/Misc/cutoutc.fxgraph" }, { "parent": "Metadata/Effects/Graphs/General/BasicColour.fxgraph" }] });
+        let blend = |graph: &str| graph.ends_with("cutoutc.fxgraph").then(|| "DepthOverride".to_string());
+        assert!(is_depth_override(&cutout, blend));
+        assert!(!is_depth_override(&json!({ "graphinstances": [{ "parent": "Metadata/Effects/Graphs/General/BasicColour.fxgraph" }] }), blend));
+        assert!(is_depth_override(&json!({ "defaultgraph": { "overriden_blend_mode": "DepthOverride" } }), |_: &str| None));
+    }
+
+    #[test]
+    fn the_last_graph_to_set_an_alpha_cut_gives_it() {
+        let cut = |doc: &Value| alpha_cut(doc, |graph| graph.ends_with("Thresh.fxgraph").then_some(0.25));
+        assert_eq!(cut(&json!({ "graphinstances": [{ "parent": "Spec.fxgraph" }] })), None);
+        assert_eq!(cut(&json!({ "graphinstances": [{ "parent": "Thresh.fxgraph" }, { "parent": "Spec.fxgraph" }] })), Some(0.25));
+        assert_eq!(cut(&json!({ "graphinstances": [{ "parent": "Thresh.fxgraph", "alphatest_threshold": 51 }] })), Some(0.2));
+    }
+
+    #[test]
     fn graphs_say_when_a_material_is_cut_out_or_only_casts_a_shadow() {
         let shadow = json!({ "graphinstances": [{ "parent": "Metadata/Art/Textures/Misc/black_shadowonlyc.fxgraph" }, { "parent": "Metadata/Effects/Graphs/General/ForceOpaqueShadowOnly.fxgraph" }] });
         assert!(is_shadow_only(&shadow) && is_opaque(&shadow));
@@ -349,5 +415,16 @@ mod tests {
         assert!(!is_shadow_only(&cut_out) && !is_opaque(&cut_out));
         let plain = json!({ "graphinstances": [{ "parent": "Metadata/Effects/Graphs/General/ForceOpaqueNoShadow.fxgraph" }] });
         assert!(!is_shadow_only(&plain) && is_opaque(&plain));
+    }
+
+    #[test]
+    fn water_is_named_by_its_shader_type_or_drawn_over_the_scene_by_a_graph() {
+        let none = |_: &str| None;
+        assert!(is_water(&json!({ "version": 4, "shadertype": "NonsplashyFlowingWater" }), none));
+        assert!(is_water(&json!({ "shadertype": "Ocean" }), none));
+        let still = json!({ "graphinstances": [{ "parent": "Metadata/Effects/Graphs/Environment/StillWater.fxgraph" }] });
+        assert!(is_water(&still, |g: &str| g.ends_with("StillWater.fxgraph").then(|| "BackgroundGBufferSurfaces".to_string())));
+        let wet_rock = json!({ "graphinstances": [{ "parent": "Metadata/Effects/Graphs/General/BasicWaterMinus.fxgraph" }] });
+        assert!(!is_water(&wet_rock, |_: &str| Some("Opaque".to_string())));
     }
 }

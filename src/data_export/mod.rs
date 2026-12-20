@@ -56,11 +56,14 @@ impl DataExportOptions {
     }
 }
 
+/// How far back from a log's end its patch lines are looked for.
+pub(crate) const LOG_REACH: u64 = 32 * 1024 * 1024;
+
 /// The patch an install is on, read from the client log it writes on every
 /// launch (`Web root: https://patch-poe2.poecdn.com/<version>/`).
 pub fn detect_version(install_root: &Path) -> Option<String> {
     for name in ["logs/LatestClient.txt", "logs/Client.txt"] {
-        let Ok(text) = read_tail(&install_root.join(name), 512 * 1024) else { continue };
+        let Ok(text) = read_tail(&install_root.join(name), "poecdn.com/", LOG_REACH) else { continue };
         if let Some(version) = scan_version(&text) {
             return Some(version);
         }
@@ -71,7 +74,7 @@ pub fn detect_version(install_root: &Path) -> Option<String> {
 /// Which game an install belongs to, from the patch host its client log names.
 pub fn detect_game(install_root: &Path) -> Option<crate::settings::Game> {
     for name in ["logs/LatestClient.txt", "logs/Client.txt"] {
-        let Ok(text) = read_tail(&install_root.join(name), 512 * 1024) else { continue };
+        let Ok(text) = read_tail(&install_root.join(name), "poecdn.com/", LOG_REACH) else { continue };
         if let Some((game, _)) = scan_patch(&text) {
             return Some(game);
         }
@@ -129,13 +132,28 @@ pub(crate) fn create_out_dir(out: &Path) -> Result<(), String> {
     })
 }
 
-/// Reads the last `limit` bytes of a file; logs grow to hundreds of megabytes
-/// and only the newest lines say which patch is installed.
-pub(crate) fn read_tail(path: &Path, limit: u64) -> std::io::Result<String> {
+/// The end of a log from the last stretch that holds `marker`, stepping back a
+/// stretch at a time but never more than `limit` bytes from the end. Logs grow
+/// to hundreds of megabytes, and a launch writes its patch lines first, then
+/// often half a megabyte more within minutes.
+pub(crate) fn read_tail(path: &Path, marker: &str, limit: u64) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
+    const STRETCH: u64 = 512 * 1024;
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
-    file.seek(SeekFrom::Start(size.saturating_sub(limit)))?;
+    let floor = size.saturating_sub(limit);
+    let mut start = size;
+    while start > floor {
+        start = start.saturating_sub(STRETCH).max(floor);
+        let mut stretch = vec![0u8; (STRETCH + marker.len() as u64).min(size - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut stretch)?;
+        if stretch.windows(marker.len().max(1)).any(|w| w == marker.as_bytes()) {
+            start = start.saturating_sub(4096);
+            break;
+        }
+    }
+    file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -603,6 +621,20 @@ mod tests {
             scan_version("Web root: https://patch.poecdn.com/3.25.0.1/").as_deref(),
             Some("3.25.0.1")
         );
+    }
+
+    #[test]
+    fn a_launch_that_logs_megabytes_after_its_patch_line_still_names_the_patch() {
+        let dir = std::env::temp_dir().join(format!("ggpk-log-reach-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
+        let mut log = String::from("2026/12/16 22:08:13 [INFO Client 18144] Web root: https://patch-poe2.poecdn.com/1.0.0.5/\n");
+        while log.len() < 3 * 1024 * 1024 {
+            log.push_str("2026/12/16 22:08:14 [DEBUG Client 18144] Loading a file the patch line is long gone above\n");
+        }
+        std::fs::write(dir.join("logs/LatestClient.txt"), &log).unwrap();
+        assert_eq!(detect_version(&dir).as_deref(), Some("1.0.0.5"));
+        assert_eq!(detect_game(&dir), Some(crate::settings::Game::Poe2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

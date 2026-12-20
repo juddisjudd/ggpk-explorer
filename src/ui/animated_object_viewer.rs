@@ -352,6 +352,11 @@ fn bone_links(skeleton: &Skeleton) -> Vec<(usize, usize)> {
 impl AnimatedObject {
     /// The object at `path` as the client would draw it, holding what its files and its monster variety hang on it; `None` when it names no skeleton and no mesh.
     pub fn load_carrying(path: &str, carried: Option<&Carried>, loader: &mut Loader<'_>) -> Option<Self> {
+        Self::load_playing(path, carried, &crate::ui::effects::Packs::default(), loader)
+    }
+
+    /// The object as `load_carrying` reads it, playing `packs` as well as its own effects.
+    pub fn load_playing(path: &str, carried: Option<&Carried>, packs: &crate::ui::effects::Packs, loader: &mut Loader<'_>) -> Option<Self> {
         let (recipe, docs) = recipe(path, loader);
         if recipe.is_empty() {
             return None;
@@ -393,7 +398,7 @@ impl AnimatedObject {
         }
         let links = skeleton.as_ref().map(bone_links).unwrap_or_default();
         let held: Vec<Held> = hung.iter().map(|h| Held { at: h.at.clone(), name: h.name.clone(), docs: &h.docs, skeleton: &h.skeleton, first: h.first, blade: h.blade }).collect();
-        let effects = skeleton.as_ref().map(|s| Effects::load(&docs, s, &held, loader)).filter(|e| !e.is_empty());
+        let effects = skeleton.as_ref().map(|s| Effects::load(&docs, s, &held, packs, loader)).filter(|e| !e.is_empty());
         let rest = match (&mesh, &skeleton) {
             (Some(m), Some(s)) if m.is_skinned() => bounds(&m.posed(&s.skinning(&s.bind)).positions),
             (Some(m), _) => Some((m.min, m.max)),
@@ -469,7 +474,7 @@ impl AnimationState {
 }
 
 /// The clip to start on: an idle if there is one, else something that moves on the spot, else the first.
-fn first_clip(skeleton: &Skeleton) -> Option<usize> {
+pub(crate) fn first_clip(skeleton: &Skeleton) -> Option<usize> {
     let named = |words: &[&str]| skeleton.clips.iter().position(|c| words.iter().any(|w| c.name.to_ascii_lowercase().contains(w)) && c.base.is_none());
     named(&["idle"]).or_else(|| named(&["walk", "run"])).or_else(|| (!skeleton.clips.is_empty()).then_some(0))
 }
@@ -519,8 +524,9 @@ impl AnimatedObjectViewer {
             version: frame.version,
             effects: object.effects.as_ref().zip(anim.effect_frame.as_ref()).map(|(effects, (_, frame))| Shown { frame, looks: &effects.looks, meshes: &effects.meshes }),
             bounds: anim.view,
+            palette: None,
         });
-        MeshPreview::show_posed(ui, id, mesh, motion.as_ref(), preview, materials, wanted);
+        MeshPreview::show_posed(ui, id, mesh, motion.as_ref(), None, preview, materials, wanted);
         opened
     }
 

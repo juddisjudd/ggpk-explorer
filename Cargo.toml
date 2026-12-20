@@ -44,6 +44,7 @@ anyhow = "1.0"
 webp = "0.3"
 zstd = "0.14"
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
+spirv-cross2 = { version = "0.7.2", default-features = false, features = ["glsl"] }
 
 [target.'cfg(windows)'.dependencies]
 velopack = "=1.2.161"

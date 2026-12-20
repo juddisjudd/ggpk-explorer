@@ -6,6 +6,7 @@ pub mod hex_viewer;
 pub mod settings_window;
 pub mod patch_page;
 pub mod search_page;
+pub mod levels_page;
 pub mod file_kind;
 pub mod home;
 pub mod data_export_window;

@@ -26,10 +26,15 @@ pub struct DirectoryInfo {
     pub recursive_size: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Index {
     pub bundles: Vec<BundleInfo>,
     pub files: HashMap<u64, FileInfo>,
+    /// Streamed files no stub names, such as each area's colour table, reached only by their path's hash.
+    pub unnamed: HashMap<u64, FileInfo>,
+    /// The hidden Vulkan shaders, by the hash of their path and without it, for drawing with the game's own shaders.
+    #[serde(skip)]
+    pub hidden: Vec<FileInfo>,
 }
 
 /// Sentinel bundle_index value meaning "read this file as a loose FILE record
@@ -107,12 +112,12 @@ impl Index {
         let populated_count = files_map.values().filter(|f| !f.path.is_empty()).count();
         println!("Index::read: {}/{} files have paths", populated_count, files_map.len());
         
-        Ok(Self { bundles, files: files_map })
+        Ok(Self { bundles, files: files_map, ..Self::default() })
     }
 
     /// The index of a GGPK with no bundles: every file is a record of its own.
     pub fn from_ggpk_records(reader: &crate::ggpk::reader::GgpkReader) -> Self {
-        let mut index = Self { bundles: Vec::new(), files: HashMap::new() };
+        let mut index = Self::default();
         index.add_ggpk_loose_files(reader);
         index
     }
@@ -178,8 +183,8 @@ impl Index {
         )
     }
 
-    /// The streamed index lists no paths, so each texture takes the name of the `.dds.header` stub beside it.
-    fn name_streamed_textures(&mut self, bundles: Vec<BundleInfo>, files: HashMap<u64, FileInfo>) -> usize {
+    /// The streamed index lists no paths, so each texture takes the name of the `.dds.header` stub beside it; the rest are kept by hash.
+    fn name_streamed_textures(&mut self, bundles: Vec<BundleInfo>, mut files: HashMap<u64, FileInfo>) -> usize {
         let first_bundle = self.bundles.len() as u32;
         self.bundles.extend(bundles);
         let named: Vec<(u64, String)> = self
@@ -197,8 +202,13 @@ impl Index {
             .collect();
         let added = named.len();
         for (hash, path) in named {
-            let streamed = &files[&hash];
-            self.files.insert(hash, FileInfo { bundle_index: first_bundle + streamed.bundle_index, path, ..streamed.clone() });
+            let streamed = files.remove(&hash).expect("named from the streamed list");
+            self.files.insert(hash, FileInfo { bundle_index: first_bundle + streamed.bundle_index, path, ..streamed });
+        }
+        for (hash, streamed) in files {
+            if !self.files.contains_key(&hash) {
+                self.unnamed.insert(hash, FileInfo { bundle_index: first_bundle + streamed.bundle_index, path: String::new(), ..streamed });
+            }
         }
         added
     }
@@ -215,6 +225,13 @@ impl Index {
         let mut reader = std::io::BufReader::new(file);
         bincode::deserialize_from(&mut reader)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    }
+
+    /// An index cache written before the hash-only list, which held the bundles and files alone.
+    pub fn load_from_older_cache<P: AsRef<std::path::Path>>(path: P) -> std::io::Result<Self> {
+        let reader = std::io::BufReader::new(std::fs::File::open(path)?);
+        let (bundles, files) = bincode::deserialize_from(reader).map_err(std::io::Error::other)?;
+        Ok(Self { bundles, files, ..Self::default() })
     }
 
     fn parse_paths(directories: &[DirectoryInfo], dir_data: &[u8], files: &mut HashMap<u64, FileInfo>, hash_algo: HashAlgorithm) {
@@ -466,12 +483,25 @@ pub fn is_shader_cache_path(path: &str) -> bool {
 }
 
 impl Index {
-    /// Removes shader-cache entries; returns how many were dropped.
+    /// Removes shader-cache entries, the Vulkan ones still found by their path; returns how many were dropped.
     pub fn drop_shader_cache(&mut self) -> usize {
         let before = self.files.len();
-        self.files.retain(|_, f| !is_shader_cache_path(&f.path));
+        let vulkan = |path: &str| path.get(..18).is_some_and(|p| p.eq_ignore_ascii_case("shadercachevulkan/"));
+        self.hidden = self
+            .files
+            .extract_if(|_, f| is_shader_cache_path(&f.path))
+            .filter(|(_, f)| vulkan(&f.path))
+            .map(|(_, f)| FileInfo { path_hash: murmur_hash64a(f.path.to_ascii_lowercase().as_bytes()), path: String::new(), ..f })
+            .collect();
+        self.hidden.sort_unstable_by_key(|f| f.path_hash);
+        self.hidden.shrink_to_fit();
         self.files.shrink_to_fit();
         before - self.files.len()
+    }
+
+    /// A file this index does not list, by `murmur_hash64a` of its lowercase path.
+    pub fn unlisted(&self, hash: u64) -> Option<&FileInfo> {
+        self.unnamed.get(&hash).or_else(|| self.hidden.binary_search_by_key(&hash, |f| f.path_hash).ok().map(|i| &self.hidden[i]))
     }
 }
 
@@ -485,12 +515,23 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_shader_is_found_only_by_its_path() {
+        let shader = file("shadercachevulkan/59/592693b16c834d6e57d7bc21f68fdbb4", 0);
+        let mut index = Index { files: [(shader.path_hash, shader.clone())].into_iter().collect(), ..Index::default() };
+        assert_eq!(index.drop_shader_cache(), 1);
+        assert!(index.files.is_empty());
+        let found = crate::bundles::extract::find_file_info_by_path(&index, "ShaderCacheVulkan/59/592693b16c834d6e57d7bc21f68fdbb4").expect("the hidden shader");
+        assert_eq!((found.file_offset, found.path.as_str()), (shader.file_offset, ""));
+    }
+
+    #[test]
     fn streamed_textures_take_their_stubs_names() {
         let stub = file("art/a_colour.dds.header", 0);
         let other = file("art/b.txt", 0);
         let mut index = Index {
             bundles: vec![BundleInfo { name: "Tiny.V0".to_string(), uncompressed_size: 1 }],
             files: [(stub.path_hash, stub), (other.path_hash, other)].into_iter().collect(),
+            ..Index::default()
         };
         let full = file("art/a_colour.dds", 1);
         let unnamed = file("art/minimap.dds", 0);
@@ -502,5 +543,8 @@ mod tests {
         assert_eq!((added.path.as_str(), added.bundle_index, added.file_offset, added.file_size), ("art/a_colour.dds", 2, 7, 9));
         assert_eq!(index.bundles[added.bundle_index as usize].name, "HighQ/b");
         assert!(!index.files.contains_key(&unnamed.path_hash));
+        let kept = &index.unnamed[&unnamed.path_hash];
+        assert_eq!((kept.path.as_str(), kept.bundle_index), ("", 1));
+        assert!(!index.unnamed.contains_key(&full.path_hash));
     }
 }

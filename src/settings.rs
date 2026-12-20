@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-/// Filename for the cached, parsed `Bundles2/_.index.bin` with its streamed textures (bincode); the `.v2.` drops caches built without them.
-pub const INDEX_CACHE_FILENAME: &str = "bundles2.v2.cache";
-/// Index caches from before the streamed textures, removed with the rest.
-const RETIRED_INDEX_CACHE_FILENAMES: [&str; 1] = ["bundles2.cache"];
+/// Filename for the cached, parsed `Bundles2/_.index.bin` with its streamed textures (bincode); the `.v3.` drops caches built without the unnamed ones.
+pub const INDEX_CACHE_FILENAME: &str = "bundles2.v3.cache";
+/// Index caches from before the streamed textures and the unnamed ones, newest first, removed once a snapshot no longer needs them.
+const RETIRED_INDEX_CACHE_FILENAMES: [&str; 2] = ["bundles2.v2.cache", "bundles2.cache"];
 /// Filename for the cached tree-view node list built from the index.
 /// The `.v2.` marks the tree node schema version — bump it if `TreeView`'s
 /// cached node layout changes so old caches are ignored rather than
@@ -176,7 +176,8 @@ impl AppSettings {
         }
     }
 
-    fn install_root(&self, game: Game) -> Option<&std::path::Path> {
+    /// The folder the saved install of `game` sits in, where its client and log are.
+    pub fn install_root(&self, game: Game) -> Option<&std::path::Path> {
         std::path::Path::new(self.ggpk_path_for(game).or(self.steam_path_for(game))?).parent()
     }
 
@@ -303,10 +304,15 @@ impl AppSettings {
             return;
         }
         let cache = Self::index_cache_path(game);
-        if !cache.exists() {
+        let older = || RETIRED_INDEX_CACHE_FILENAMES.iter().map(|name| Self::cache_dir(game).join(name)).find(|path| path.exists());
+        let loaded = if cache.exists() {
+            crate::bundles::index::Index::load_from_cache(&cache)
+        } else if let Some(older) = older() {
+            crate::bundles::index::Index::load_from_older_cache(older)
+        } else {
             return;
-        }
-        match crate::bundles::index::Index::load_from_cache(&cache) {
+        };
+        match loaded {
             Ok(mut index) => {
                 index.drop_shader_cache();
                 match crate::diff::take_snapshot(&index, old_version, "auto (pre-patch index cache)", game) {
@@ -319,12 +325,10 @@ impl AppSettings {
     }
 
     pub fn sync_cache_to_patch(version: &str, game: Game) -> std::io::Result<bool> {
-        for retired in RETIRED_INDEX_CACHE_FILENAMES {
-            let _ = std::fs::remove_file(Self::cache_dir(game).join(retired));
-        }
         let stamped = std::fs::read_to_string(Self::cache_dir(game).join(CACHE_STAMP_FILENAME)).ok();
         let stamped = stamped.as_deref().map(str::trim);
         if stamped == Some(version) {
+            Self::remove_retired_caches(game);
             return Ok(false);
         }
         let settings = Self::load();
@@ -334,8 +338,15 @@ impl AppSettings {
             Self::snapshot_outgoing(stamped.unwrap_or(&saved_version), game);
             Self::clear_cache(game)?;
         }
+        Self::remove_retired_caches(game);
         Self::stamp_cache_patch(version, game)?;
         Ok(!adopt)
+    }
+
+    fn remove_retired_caches(game: Game) {
+        for retired in RETIRED_INDEX_CACHE_FILENAMES {
+            let _ = std::fs::remove_file(Self::cache_dir(game).join(retired));
+        }
     }
 
     pub fn clear_cache(game: Game) -> std::io::Result<()> {

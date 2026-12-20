@@ -123,6 +123,41 @@ impl Bundle {
         Ok(output)
     }
 
+    /// The `len` bytes from `start` of the decompressed bundle, decompressing only the chunks that hold them.
+    pub fn decompress_range_from_slice(&self, data: &[u8], start: usize, len: usize) -> io::Result<Vec<u8>> {
+        const SAFE_SPACE: usize = 64;
+        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
+        let (size, chunk) = (self.uncompressed_size as usize, self.chunk_size as usize);
+        let end = start.checked_add(len).filter(|end| *end <= size).ok_or_else(|| bad("Range past the bundle's end"))?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        if chunk == 0 {
+            return Err(bad("Bundle has no chunk size"));
+        }
+        let (first, last) = (start / chunk, (end - 1) / chunk);
+        let sizes = self.block_sizes.get(first..=last).ok_or_else(|| bad("Range past the bundle's blocks"))?;
+        let mut input = self.data_offset as usize + self.block_sizes[..first].iter().map(|s| *s as usize).sum::<usize>();
+        let mut output = vec![0u8; (last - first + 1) * chunk + SAFE_SPACE];
+        let mut written = 0;
+        for (i, &block) in sizes.iter().enumerate() {
+            let block = block as usize;
+            let compressed = data.get(input..input + block).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Compressed block out of bounds"))?;
+            let dst_len = std::cmp::min(size - (first + i) * chunk, chunk);
+            let src_len = i32::try_from(block).map_err(|_| bad("Compressed block too large"))?;
+            let ret = unsafe { Ooz_Decompress(compressed.as_ptr(), src_len, output.as_mut_ptr().add(written), dst_len, 0, 0, 0, ptr::null_mut(), 0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0, 0) };
+            if ret != dst_len as i32 {
+                return Err(bad(&format!("Ooz_Decompress failed: returned {ret}, expected {dst_len}")));
+            }
+            input += block;
+            written += dst_len;
+        }
+        let from = start - first * chunk;
+        output.truncate(from + len);
+        output.drain(..from);
+        Ok(output)
+    }
+
     pub fn decompress_from_slice(&self, data: &[u8]) -> io::Result<Vec<u8>> {
         const SAFE_SPACE: usize = 64;
         let size = self.uncompressed_size as usize;
