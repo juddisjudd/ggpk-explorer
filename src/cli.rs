@@ -202,6 +202,14 @@ CALC OPTIONS:
         --area-level <N>   The zone the character stands in, which sets its elemental resistance
                            penalty (default: the enemy's level)
         --set <STAT=N>     Give a stat outright, replacing what the data gave it; repeat for more
+        --squire           Also work out the Squire Summon Squire raises: its monster's object types,
+                           the client's default monster stats for it, and what the character passes
+                           on to it through MinionStats
+          --squire-item <SLOT=BASE> An item the Squire holds; --quality, --mod and the rest follow it
+          --squire-skill <GEM> A skill the Squire uses; --gem-level and the rest follow it
+          --squire-stat <STAT=N> A stat on the Squire on top; repeat for more
+          --squire-why <STAT> As --why, for the Squire
+          --summon-level <N> Summon Squire's level (default 1)
         --stat <STAT>      Also show this stat; repeat for more
         --why <STAT>       Show what the stat's calculator read, with each value and its source
         --all              Show every derived stat that is not 0
@@ -1337,6 +1345,106 @@ const SPELL_SHEET: [&str; 8] = [
     "hundred_times_damage_per_second",
 ];
 
+/// What each item holds, as the item code works it out.
+fn item_lines(items: &[crate::calc::items::Equipped]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for item in items {
+        lines.push(String::new());
+        let slot = item.slot.map_or("?", |s| s.name());
+        lines.push(format!("{}: {} ({})", slot, item.name, item.class));
+        if let Some(w) = &item.weapon {
+            let damage: Vec<String> = ["physical", "fire", "cold", "lightning", "chaos"]
+                .iter()
+                .zip(w.damage)
+                .filter(|(_, (low, high))| *low != 0 || *high != 0)
+                .map(|(kind, (low, high))| format!("{} {}-{}", kind, low, high))
+                .collect();
+            lines.push(format!("    {}; attack time {} ms; crit {:.2}%", if damage.is_empty() { "no damage".to_string() } else { damage.join(", ") }, w.attack_time, w.crit as f64 / 100.0));
+        }
+        if let Some(d) = &item.defences {
+            lines.push(format!("    armour {}, evasion {}, energy shield {}, block {}%", d.armour, d.evasion, d.energy_shield, d.block));
+        }
+        if item.weapon.is_none() && item.defences.is_none() {
+            lines.extend(item.stats.iter().map(|(stat, v, _)| format!("    {} {}", stat, v)));
+        }
+    }
+    lines
+}
+
+/// A skill's damage as its calculators work it out: each hand's numbers for an attack, then the sheet and any ailment.
+fn skill_lines(engine: &mut crate::calc::Engine<'_, '_>, number: &std::collections::HashMap<&str, u32>, base: &crate::calc::character::BaseStats) -> Vec<String> {
+    let Some(skill) = &base.skill else { return Vec::new() };
+    let mut lines = Vec::new();
+    lines.push(String::new());
+    let set = skill.stat_sets.get(skill.stat_set).map_or("?", |s| s.as_str());
+    lines.push(format!("{} ({}), stat set {} of {} ({}); types {}", skill.name, skill.granted_effect, skill.stat_set, skill.stat_sets.len(), set, skill.types.join(", ")));
+    let sheet: &[&str] = if skill.is_attack() { &ATTACK_SHEET } else { &SPELL_SHEET };
+    let hands: Vec<&str> = if skill.is_attack() { ["main_hand", "off_hand"].into_iter().filter(|h| base.values.get(&format!("skill_uses_{}", h)).is_some_and(|v| *v != 0)).collect() } else { vec!["spell"] };
+    if skill.is_attack() {
+        for hand in &hands {
+            let mut value = |stat: String| number.get(stat.as_str()).map_or(0, |n| engine.value(*n) as i64);
+            let ranges: Vec<String> = ["total", "physical", "fire", "cold", "lightning", "chaos"]
+                .iter()
+                .filter_map(|kind| {
+                    let (low, high) = (value(format!("{}_minimum_{}_damage", hand, kind)), value(format!("{}_maximum_{}_damage", hand, kind)));
+                    (high > 0 || *kind == "total").then(|| format!("{} {}-{}", kind, low, high))
+                })
+                .collect();
+            let hit: Vec<String> = ["min", "mid", "max"].iter().map(|r| value(format!("display_{}_chance_to_hit_%_at_{}_range", hand, r)).to_string()).collect();
+            lines.push(format!("    {}: {}", hand.replace('_', " "), ranges.join(", ")));
+            lines.push(format!(
+                "        crit {:.2}%, crit damage bonus +{}%, attack time {} ms, accuracy {}, hit chance {}% near, {}% mid, {}% far",
+                value(format!("{}_critical_strike_chance", hand)) as f64 / 100.0,
+                value(format!("{}_critical_hit_damage_bonus", hand)),
+                value(format!("{}_attack_duration_ms", hand)),
+                value(format!("{}_accuracy_rating", hand)),
+                hit[0],
+                hit[1],
+                hit[2]
+            ));
+        }
+    }
+    let ailments: Vec<String> = hands.iter().flat_map(|hand| ["ignite", "bleeding", "poison"].into_iter().flat_map(move |a| ["minimum", "maximum"].map(|end| format!("display_{}_roll_{}_{}_damage_per_minute", end, hand, a)))).collect();
+    let width = sheet.iter().map(|s| s.len()).chain(ailments.iter().map(|s| s.len())).max().unwrap_or(0);
+    for stat in sheet.iter().filter(|s| number.contains_key(*s)) {
+        lines.push(format!("    {:width$}  {}", stat, engine.value(number[stat]), width = width));
+    }
+    for stat in ailments.iter().filter(|s| number.contains_key(s.as_str())) {
+        let v = engine.value(number[stat.as_str()]);
+        if v != 0 {
+            lines.push(format!("    {:width$}  {}", stat, v, width = width));
+        }
+    }
+    lines
+}
+
+/// What a stat's calculator read the last time it ran, and where each base value came from.
+fn why_lines(engine: &mut crate::calc::Engine<'_, '_>, number: &std::collections::HashMap<&str, u32>, stats: &[String], base: &crate::calc::character::BaseStats, stat: &str) -> Vec<String> {
+    let name = |n: u32| (n as usize).checked_sub(1).and_then(|i| stats.get(i)).map_or("?", |s| s.as_str());
+    let mut lines = Vec::new();
+    let n = number[stat];
+    let v = engine.value(n);
+    lines.push(String::new());
+    match engine.reads(n) {
+        Some(reads) => {
+            lines.push(format!("{} = {}, from:", stat, v));
+            for read in reads.clone() {
+                let source = if engine.is_derived(read) {
+                    "derived".to_string()
+                } else {
+                    base.sources.get(name(read)).map_or("not given".to_string(), |s| s.join(", "))
+                };
+                let value = engine.value(read);
+                if value != 0 || base.values.contains_key(name(read)) {
+                    lines.push(format!("    {} = {} ({})", name(read), value, source));
+                }
+            }
+        }
+        None => lines.push(format!("{} = {}: not derived; {}", stat, v, base.sources.get(stat).map_or("not given".to_string(), |s| s.join(", ")))),
+    }
+    lines
+}
+
 /// Reads `NAME=V1,V2` into the name and its whole-number values.
 fn name_and_values(given: &str, flag: &str) -> Result<(String, Vec<i64>), String> {
     let (name, values) = given.split_once('=').unwrap_or((given, ""));
@@ -1352,6 +1460,7 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
     use crate::calc::character::{self, Build};
     use crate::calc::enemy::{self, EnemySpec};
     use crate::calc::items::{ItemSpec, Slot};
+    use crate::calc::minion::{self, MinionSpec};
     use crate::calc::skills::SkillSpec;
     use crate::calc::{Engine, Rule};
     use crate::dat::client_image::Image;
@@ -1365,6 +1474,8 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
     let mut build = Build { level: 1, ..Build::default() };
     let mut enemy = EnemySpec::default();
     let (mut shown, mut why, mut all): (Vec<String>, Vec<String>, bool) = (Vec::new(), Vec::new(), false);
+    let (mut squire, mut squire_why, mut summon_level): (Option<MinionSpec>, Vec<String>, Option<i64>) = (None, Vec::new(), None);
+    let (mut item_for_squire, mut skill_for_squire) = (false, false);
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1388,10 +1499,18 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
                 let given = value(&mut i)?;
                 let (slot, base) = given.split_once('=').ok_or_else(|| format!("--item needs SLOT=BASE, not {}", given))?;
                 build.items.push(ItemSpec::new(Slot::parse(slot)?, base.trim()));
+                item_for_squire = false;
+            }
+            "--squire-item" => {
+                let given = value(&mut i)?;
+                let (slot, base) = given.split_once('=').ok_or_else(|| format!("--squire-item needs SLOT=BASE, not {}", given))?;
+                squire.get_or_insert_with(MinionSpec::default).items.push(ItemSpec::new(Slot::parse(slot)?, base.trim()));
+                item_for_squire = true;
             }
             "--quality" | "--mod" | "--item-stat" | "--no-implicits" => {
                 let flag = arg;
-                let item = build.items.last_mut().ok_or_else(|| format!("{} belongs to an item: give --item first", flag))?;
+                let last = if item_for_squire { squire.as_mut().and_then(|s| s.items.last_mut()) } else { build.items.last_mut() };
+                let item = last.ok_or_else(|| format!("{} belongs to an item: give --item or --squire-item first", flag))?;
                 match flag {
                     "--quality" => item.quality = value(&mut i)?.parse().map_err(|_| "--quality needs a whole number".to_string())?,
                     "--mod" => item.mods.push(name_and_values(&value(&mut i)?, flag)?),
@@ -1402,10 +1521,18 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
                     _ => item.no_implicits = true,
                 }
             }
-            "--skill" => build.skill = Some(SkillSpec { gem: value(&mut i)?, level: 1, ..SkillSpec::default() }),
+            "--skill" => {
+                build.skill = Some(SkillSpec { gem: value(&mut i)?, level: 1, ..SkillSpec::default() });
+                skill_for_squire = false;
+            }
+            "--squire-skill" => {
+                squire.get_or_insert_with(MinionSpec::default).skill = Some(SkillSpec { gem: value(&mut i)?, level: 1, ..SkillSpec::default() });
+                skill_for_squire = true;
+            }
             "--gem-level" | "--gem-quality" | "--stat-set" | "--support" => {
                 let flag = arg;
-                let skill = build.skill.as_mut().ok_or_else(|| format!("{} belongs to a skill: give --skill first", flag))?;
+                let last = if skill_for_squire { squire.as_mut().and_then(|s| s.skill.as_mut()) } else { build.skill.as_mut() };
+                let skill = last.ok_or_else(|| format!("{} belongs to a skill: give --skill or --squire-skill first", flag))?;
                 let given = value(&mut i)?;
                 let number = |s: &str| s.trim().parse::<i64>().map_err(|_| format!("{} needs a whole number, not {}", flag, s));
                 match flag {
@@ -1429,6 +1556,21 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
             "--enemy-stat" => {
                 let (stat, values) = name_and_values(&value(&mut i)?, arg)?;
                 enemy.stats.push((stat, values.first().copied().ok_or("--enemy-stat needs STAT=N")?));
+            }
+            "--squire" => {
+                squire.get_or_insert_with(MinionSpec::default);
+            }
+            "--squire-stat" => {
+                let (stat, values) = name_and_values(&value(&mut i)?, arg)?;
+                squire.get_or_insert_with(MinionSpec::default).stats.push((stat, values.first().copied().ok_or("--squire-stat needs STAT=N")?));
+            }
+            "--summon-level" => {
+                summon_level = Some(value(&mut i)?.parse().map_err(|_| "--summon-level needs a whole number".to_string())?);
+                squire.get_or_insert_with(MinionSpec::default);
+            }
+            "--squire-why" => {
+                squire_why.push(value(&mut i)?);
+                squire.get_or_insert_with(MinionSpec::default);
             }
             "--stat" => shown.push(value(&mut i)?),
             "--why" => why.push(value(&mut i)?),
@@ -1471,11 +1613,23 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
         build.set.push((MONSTER_LEVEL_OVERRIDE.to_string(), level));
     }
     build.area_level = build.area_level.or(enemy.level).or(Some(build.level.min(82) as i64));
-    let base = character::base_stats(&tables, &crate::parsers::utils::decode_text_lossy(&ot), &build)?;
+    let character_ot = crate::parsers::utils::decode_text_lossy(&ot);
+    let base = character::base_stats(&tables, &character_ot, &build)?;
+    let squire = match &squire {
+        Some(spec) => {
+            let summon = SkillSpec { gem: minion::SUMMON_SQUIRE.to_string(), level: summon_level.unwrap_or(1), ..SkillSpec::default() };
+            let owner = character::base_stats(&tables, &character_ot, &Build { skill: Some(summon), ..build.clone() })?;
+            let squire = minion::squire(&tables, &files, build.level as i64, spec)?;
+            let passed = minion::passed_on(&tables, minion::SQUIRE_TYPE, squire.companion);
+            let granted = owner.skill.as_ref().map(|s| minion::granted(&tables, s)).unwrap_or_default();
+            Some((owner, squire, passed, granted))
+        }
+        None => None,
+    };
     let monster_ot = crate::dat::relational::FileSource::fetch(&files, enemy::MONSTER_OT).map(|b| crate::parsers::utils::decode_text_lossy(&b));
     let number: HashMap<&str, u32> = stats.iter().enumerate().map(|(i, id)| (id.as_str(), i as u32 + 1)).collect();
     let unknown: Vec<&String> = base.values.keys().filter(|k| !number.contains_key(k.as_str())).collect();
-    for stat in shown.iter().chain(&why) {
+    for stat in shown.iter().chain(&why).chain(&squire_why) {
         if !number.contains_key(stat.as_str()) {
             return Err(format!("no stat {:?} in Stats", stat));
         }
@@ -1491,6 +1645,10 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
     let (served, table_notes) = crate::calc::load_tables(&files, &table_paths);
     let (rules, mut rule_notes) = crate::calc::rules::table_rules(&image, &anchors.calculators, &number, &tables);
     let (enemy_rules, _) = crate::calc::rules::table_rules(&image, &anchors.calculators, &number, &tables);
+    let squire_rules = squire.as_ref().map(|_| {
+        let rules = || crate::calc::rules::table_rules(&image, &anchors.calculators, &number, &tables).0;
+        (rules(), rules())
+    });
     if table_calls.is_none() {
         rule_notes.push("the client's table calls were not found, so calculators that read a table stop".to_string());
     }
@@ -1532,68 +1690,8 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
                 for stat in wanted {
                     lines.push(format!("    {:width$}  {}", stat, engine.value(number[stat]), width = width));
                 }
-                for item in &base.items {
-                    lines.push(String::new());
-                    let slot = item.slot.map_or("?", |s| s.name());
-                    lines.push(format!("{}: {} ({})", slot, item.name, item.class));
-                    if let Some(w) = &item.weapon {
-                        let damage: Vec<String> = ["physical", "fire", "cold", "lightning", "chaos"]
-                            .iter()
-                            .zip(w.damage)
-                            .filter(|(_, (low, high))| *low != 0 || *high != 0)
-                            .map(|(kind, (low, high))| format!("{} {}-{}", kind, low, high))
-                            .collect();
-                        lines.push(format!("    {}; attack time {} ms; crit {:.2}%", if damage.is_empty() { "no damage".to_string() } else { damage.join(", ") }, w.attack_time, w.crit as f64 / 100.0));
-                    }
-                    if let Some(d) = &item.defences {
-                        lines.push(format!("    armour {}, evasion {}, energy shield {}, block {}%", d.armour, d.evasion, d.energy_shield, d.block));
-                    }
-                    if item.weapon.is_none() && item.defences.is_none() {
-                        lines.extend(item.stats.iter().map(|(stat, v, _)| format!("    {} {}", stat, v)));
-                    }
-                }
-                if let Some(skill) = &base.skill {
-                    lines.push(String::new());
-                    let set = skill.stat_sets.get(skill.stat_set).map_or("?", |s| s.as_str());
-                    lines.push(format!("{} ({}), stat set {} of {} ({}); types {}", skill.name, skill.granted_effect, skill.stat_set, skill.stat_sets.len(), set, skill.types.join(", ")));
-                    let sheet: &[&str] = if skill.is_attack() { &ATTACK_SHEET } else { &SPELL_SHEET };
-                    let hands: Vec<&str> = if skill.is_attack() { ["main_hand", "off_hand"].into_iter().filter(|h| base.values.get(&format!("skill_uses_{}", h)).is_some_and(|v| *v != 0)).collect() } else { vec!["spell"] };
-                    if skill.is_attack() {
-                        for hand in &hands {
-                            let mut value = |stat: String| number.get(stat.as_str()).map_or(0, |n| engine.value(*n) as i64);
-                            let ranges: Vec<String> = ["total", "physical", "fire", "cold", "lightning", "chaos"]
-                                .iter()
-                                .filter_map(|kind| {
-                                    let (low, high) = (value(format!("{}_minimum_{}_damage", hand, kind)), value(format!("{}_maximum_{}_damage", hand, kind)));
-                                    (high > 0 || *kind == "total").then(|| format!("{} {}-{}", kind, low, high))
-                                })
-                                .collect();
-                            let hit: Vec<String> = ["min", "mid", "max"].iter().map(|r| value(format!("display_{}_chance_to_hit_%_at_{}_range", hand, r)).to_string()).collect();
-                            lines.push(format!("    {}: {}", hand.replace('_', " "), ranges.join(", ")));
-                            lines.push(format!(
-                                "        crit {:.2}%, crit damage bonus +{}%, attack time {} ms, accuracy {}, hit chance {}% near, {}% mid, {}% far",
-                                value(format!("{}_critical_strike_chance", hand)) as f64 / 100.0,
-                                value(format!("{}_critical_hit_damage_bonus", hand)),
-                                value(format!("{}_attack_duration_ms", hand)),
-                                value(format!("{}_accuracy_rating", hand)),
-                                hit[0],
-                                hit[1],
-                                hit[2]
-                            ));
-                        }
-                    }
-                    let ailments: Vec<String> = hands.iter().flat_map(|hand| ["ignite", "bleeding", "poison"].into_iter().flat_map(move |a| ["minimum", "maximum"].map(|end| format!("display_{}_roll_{}_{}_damage_per_minute", end, hand, a)))).collect();
-                    let width = sheet.iter().map(|s| s.len()).chain(ailments.iter().map(|s| s.len())).max().unwrap_or(0);
-                    for stat in sheet.iter().filter(|s| number.contains_key(*s)) {
-                        lines.push(format!("    {:width$}  {}", stat, engine.value(number[stat]), width = width));
-                    }
-                    for stat in ailments.iter().filter(|s| number.contains_key(s.as_str())) {
-                        let v = engine.value(number[stat.as_str()]);
-                        if v != 0 {
-                            lines.push(format!("    {:width$}  {}", stat, v, width = width));
-                        }
-                    }
-                }
+                lines.extend(item_lines(&base.items));
+                lines.extend(skill_lines(&mut engine, &number, &base));
                 if let Some(ot) = &monster_ot {
                     let level = enemy.level.unwrap_or_else(|| number.get(MONSTER_LEVEL).map_or(build.level as i64, |&n| engine.value(n) as i64));
                     let (values, _) = enemy::base_stats(ot, level, &enemy);
@@ -1661,6 +1759,72 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
                         lines.extend(foe_failures.iter().take(5).map(|f| format!("        {}", f)));
                     }
                 }
+                if let (Some((owner_base, squire, passed, granted)), Some((owner_rules, squire_rules))) = (&squire, squire_rules) {
+                    let inputs_of = |values: &std::collections::BTreeMap<String, i64>| -> HashMap<u32, i32> { values.iter().filter_map(|(k, v)| Some((*number.get(k.as_str())?, *v as i32))).collect() };
+                    let mut owner = Engine::new(&image, &anchors, &constants)?;
+                    let mut minion = Engine::new(&image, &anchors, &constants)?;
+                    if let Some(calls) = table_calls {
+                        owner.serve_tables(calls, &served)?;
+                        minion.serve_tables(calls, &served)?;
+                    }
+                    for (stat, rule) in owner_rules {
+                        owner.rule(stat, rule);
+                    }
+                    for &(stat, value) in &pinned_character {
+                        owner.rule(stat, Rule { reads: Vec::new(), work: Box::new(move |_| value) });
+                    }
+                    for (stat, rule) in squire_rules {
+                        minion.rule(stat, rule);
+                    }
+                    owner.set_inputs(inputs_of(&owner_base.values));
+                    let mut squire_base = squire.base.clone();
+                    for (stat, value, source) in granted {
+                        squire_base.add(stat, *value, &format!("{}, granted to the minion", source));
+                    }
+                    let mut reached = Vec::new();
+                    for (from, to) in passed {
+                        let Some(&n) = number.get(from.as_str()) else { continue };
+                        let v = owner.value(n) as i64;
+                        if v == 0 {
+                            continue;
+                        }
+                        for stat in to {
+                            squire_base.add(stat, v, &format!("its owner's {}", from));
+                        }
+                        reached.push(format!("{} {} as {}", from, v, to.join(", ")));
+                    }
+                    minion.set_inputs(inputs_of(&squire_base.values));
+                    lines.push(String::new());
+                    let summon = match summon_level {
+                        Some(level) => format!("Summon Squire level {}", level),
+                        None => "Summon Squire level 1, since the tables do not say what level Esteemed Mentor grants it at: give --summon-level".to_string(),
+                    };
+                    lines.push(format!("{} level {} ({}), from {}", squire_base.class, squire_base.values.get("level").copied().unwrap_or(0), squire.variety, summon));
+                    let width = SHEET.iter().map(|s| s.len()).max().unwrap_or(0);
+                    for stat in SHEET.iter().filter(|s| number.contains_key(*s)) {
+                        lines.push(format!("    {:width$}  {}", stat, minion.value(number[stat]), width = width));
+                    }
+                    lines.extend(item_lines(&squire_base.items));
+                    lines.extend(skill_lines(&mut minion, &number, &squire_base));
+                    lines.push(String::new());
+                    lines.push(format!("What its owner passes on (MinionStats), {} stat(s):", reached.len()));
+                    lines.extend(reached.iter().map(|r| format!("    {}", r)));
+                    lines.push(format!("What Summon Squire grants the Squire itself, {} stat(s):", granted.len()));
+                    lines.extend(granted.iter().map(|(stat, value, _)| format!("    {} {}", stat, value)));
+                    for stat in &squire_why {
+                        lines.extend(why_lines(&mut minion, &number, &stats, &squire_base, stat));
+                    }
+                    let notes: Vec<&String> = squire_base.notes.iter().collect();
+                    if !notes.is_empty() {
+                        lines.push(String::new());
+                        lines.extend(notes.iter().map(|n| format!("Squire: {}", n)));
+                    }
+                    let failures: Vec<String> = minion.failures().iter().chain(owner.failures()).map(|(n, why)| format!("{}: {}", name(*n), why)).collect();
+                    if !failures.is_empty() {
+                        lines.push(format!("{} of the Squire's and its owner's calculators stopped and count as 0:", failures.len()));
+                        lines.extend(failures.iter().take(5).map(|f| format!("    {}", f)));
+                    }
+                }
                 if all {
                     let mut derived: Vec<u32> = engine.derived().collect();
                     derived.sort_by_key(|n| name(*n));
@@ -1674,26 +1838,7 @@ pub fn run_calc(args: &[String]) -> Result<(), String> {
                     }
                 }
                 for stat in &why {
-                    let n = number[stat.as_str()];
-                    let v = engine.value(n);
-                    lines.push(String::new());
-                    match engine.reads(n) {
-                        Some(reads) => {
-                            lines.push(format!("{} = {}, from:", stat, v));
-                            for read in reads.clone() {
-                                let source = if engine.is_derived(read) {
-                                    "derived".to_string()
-                                } else {
-                                    base.sources.get(name(read)).map_or("not given".to_string(), |s| s.join(", "))
-                                };
-                                let value = engine.value(read);
-                                if value != 0 || base.values.contains_key(name(read)) {
-                                    lines.push(format!("    {} = {} ({})", name(read), value, source));
-                                }
-                            }
-                        }
-                        None => lines.push(format!("{} = {}: not derived; {}", stat, v, base.sources.get(stat.as_str()).map_or("not given".to_string(), |s| s.join(", ")))),
-                    }
+                    lines.extend(why_lines(&mut engine, &number, &stats, &base, stat));
                 }
                 let failures = engine.failures();
                 if !failures.is_empty() {

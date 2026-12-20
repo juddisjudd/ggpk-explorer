@@ -53,12 +53,12 @@ pub struct BaseStats {
 }
 
 impl BaseStats {
-    fn add(&mut self, stat: &str, value: i64, source: &str) {
+    pub fn add(&mut self, stat: &str, value: i64, source: &str) {
         *self.values.entry(stat.to_string()).or_default() += value;
         self.sources.entry(stat.to_string()).or_default().push(format!("{} {}", source, value));
     }
 
-    fn set(&mut self, stat: &str, value: i64, source: &str) {
+    pub fn set(&mut self, stat: &str, value: i64, source: &str) {
         self.values.insert(stat.to_string(), value);
         self.sources.insert(stat.to_string(), vec![format!("{} {}", source, value)]);
     }
@@ -66,7 +66,11 @@ impl BaseStats {
 
 /// The `Stats` block of an object type, as whole numbers.
 pub fn object_stats(text: &str) -> Vec<(String, i64)> {
-    let file = object_dsl::parse(text);
+    file_stats(&object_dsl::parse(text))
+}
+
+/// The `Stats` block of a parsed object type, as whole numbers.
+pub fn file_stats(file: &object_dsl::ObjectFile) -> Vec<(String, i64)> {
     file.components
         .iter()
         .filter(|c| c.name == "Stats")
@@ -142,8 +146,17 @@ pub fn base_stats(reader: &RelationalReader, character_ot: &str, build: &Build) 
             }
         }
     }
-    for spec in &build.items {
-        let item = items::equip(reader, spec, build.level as i64)?;
+    gear(reader, &build.items, build.skill.as_ref(), build.level as i64, &mut out)?;
+    for (stat, value) in &build.set {
+        out.set(stat, *value, "given");
+    }
+    Ok(out)
+}
+
+/// Adds what the items and the skill give, the skill told which hands hold weapons.
+pub fn gear(reader: &RelationalReader, items: &[ItemSpec], skill: Option<&SkillSpec>, level: i64, out: &mut BaseStats) -> Result<(), String> {
+    for spec in items {
+        let item = items::equip(reader, spec, level)?;
         for (stat, value, source) in &item.stats {
             out.add(stat, *value, source);
         }
@@ -154,7 +167,7 @@ pub fn base_stats(reader: &RelationalReader, character_ot: &str, build: &Build) 
     if two_handed && out.items.iter().any(|i| i.slot == Some(Slot::OffHand)) {
         out.notes.push("a two-handed weapon is in the main hand, so the off-hand item cannot be held with it in game".to_string());
     }
-    if let Some(spec) = &build.skill {
+    if let Some(spec) = skill {
         let off_hand_weapon = out.items.iter().any(|i| i.slot == Some(Slot::OffHand) && i.weapon.is_some());
         let mut skill = skills::skill(reader, spec, off_hand_weapon)?;
         if skill.is_attack() {
@@ -169,10 +182,7 @@ pub fn base_stats(reader: &RelationalReader, character_ot: &str, build: &Build) 
         out.notes.extend(skill.notes.iter().cloned());
         out.skill = Some(skill);
     }
-    for (stat, value) in &build.set {
-        out.set(stat, *value, "given");
-    }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

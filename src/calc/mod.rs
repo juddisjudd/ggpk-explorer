@@ -3,6 +3,7 @@
 pub mod character;
 pub mod enemy;
 pub mod items;
+pub mod minion;
 pub mod rules;
 pub mod skills;
 
