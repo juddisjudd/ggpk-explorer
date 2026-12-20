@@ -1,7 +1,7 @@
 use crate::settings::Game;
 use eframe::egui;
 
-/// What the title bar's game switch shows.
+/// What the title bar's game menu shows.
 pub struct GameSwitch {
     /// The game being read, or the one being opened.
     pub game: Game,
@@ -13,6 +13,7 @@ pub struct GameSwitch {
 
 pub struct ChromeActions {
     pub switch_game: Option<Game>,
+    pub open_install_paths: bool,
     pub open_ggpk: bool,
     pub open_steam: bool,
     pub open_settings: bool,
@@ -26,7 +27,6 @@ pub struct ChromeActions {
     pub export_tree: bool,
     pub export_atlas: bool,
     pub export_tables: bool,
-    pub open_about: bool,
     pub open_command_palette: bool,
     pub toggle_inspector: bool,
 }
@@ -35,6 +35,7 @@ impl ChromeActions {
     fn new() -> Self {
         Self {
             switch_game: None,
+            open_install_paths: false,
             open_ggpk: false,
             open_steam: false,
             open_settings: false,
@@ -48,10 +49,22 @@ impl ChromeActions {
             export_tree: false,
             export_atlas: false,
             export_tables: false,
-            open_about: false,
             open_command_palette: false,
             toggle_inspector: false,
         }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum GamePick {
+    Game(Game),
+    InstallPaths,
+}
+
+fn full_name(game: Game) -> &'static str {
+    match game {
+        Game::Poe1 => "Path of Exile 1",
+        Game::Poe2 => "Path of Exile 2",
     }
 }
 
@@ -110,42 +123,78 @@ impl AppChrome {
         )
     }
 
-    /// Both games side by side with the one being read lit, so the other is one click away on every page.
-    fn game_switch(ui: &mut egui::Ui, games: &GameSwitch) -> Option<Game> {
+    /// The game being read, as a menu that holds the other game and the install paths.
+    fn game_menu(ui: &mut egui::Ui, games: &GameSwitch) -> Option<GamePick> {
         let dark_mode = ui.visuals().dark_mode;
         let shade = |dark: u8, light: u8| egui::Color32::from_gray(if dark_mode { dark } else { light });
-        let mut asked = None;
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for game in [Game::Poe1, Game::Poe2] {
-                let lit = games.loaded && games.game == game;
+        let label = if games.loaded { games.game.label() } else { "Choose game" };
+        let ink = match (games.busy, games.loaded) {
+            (true, _) => shade(120, 140),
+            (false, true) => shade(244, 20),
+            (false, false) => shade(161, 75),
+        };
+        let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(12.5), ink);
+        let size = egui::vec2(galley.size().x + 30.0, 24.0);
+        let sense = if games.busy { egui::Sense::hover() } else { egui::Sense::click() };
+        let (rect, response) = ui.allocate_exact_size(size, sense);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !games.busy, label));
+        let popup = ui.make_persistent_id("game_menu");
+        let open = ui.memory(|m| m.is_popup_open(popup));
+        let fill = if open || response.hovered() { shade(46, 218) } else { shade(32, 228) };
+        ui.painter().rect_filled(rect, 4.0, fill);
+        ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0), galley, ink);
+        let tip = egui::pos2(rect.right() - 11.0, rect.center().y + 2.0);
+        let chevron = egui::Stroke::new(1.3_f32, shade(150, 90));
+        ui.painter().line_segment([tip + egui::vec2(-3.5, -3.5), tip], chevron);
+        ui.painter().line_segment([tip, tip + egui::vec2(3.5, -3.5)], chevron);
+        let response = response.on_hover_text(if games.busy { "Opening a game" } else { "Switch game" });
+        if response.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup));
+        }
+
+        let mut pick = None;
+        egui::popup_below_widget(ui, popup, &response, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+            ui.set_min_width(210.0);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            for game in [Game::Poe2, Game::Poe1] {
+                let current = games.loaded && games.game == game;
                 let saved = games.saved[usize::from(game.is_poe2())];
-                let text = match (lit, saved) {
-                    (true, _) => shade(244, 20),
-                    (false, true) => shade(161, 75),
-                    (false, false) => shade(96, 160),
-                };
-                let hint = match (lit, saved) {
-                    (true, _) => format!("Reading {}", game.label()),
-                    (false, true) => format!("Switch to {}", game.label()),
-                    (false, false) => format!("No {} install is saved. Click to set its path.", game.label()),
-                };
-                let button = egui::Button::new(egui::RichText::new(game.label()).size(12.5).color(text))
-                    .fill(if lit { shade(46, 222) } else { egui::Color32::TRANSPARENT })
-                    .stroke(egui::Stroke::NONE)
-                    .rounding(egui::Rounding::same(4.0))
-                    .min_size(egui::vec2(48.0, 24.0));
-                let behind = ui.painter().add(egui::Shape::Noop);
-                let response = ui.add_enabled(!games.busy, button).on_hover_text(hint);
-                if response.hovered() && !lit {
-                    ui.painter().set(behind, egui::Shape::rect_filled(response.rect, 4.0, shade(23, 232)));
-                }
-                if response.clicked() && !lit {
-                    asked = Some(game);
+                if Self::menu_row(ui, full_name(game), current, (!saved).then_some("Set up")).clicked() && !current {
+                    pick = Some(GamePick::Game(game));
                 }
             }
+            ui.separator();
+            if Self::menu_row(ui, "Install paths", false, None).clicked() {
+                pick = Some(GamePick::InstallPaths);
+            }
         });
-        asked
+        if pick.is_some() {
+            ui.memory_mut(|m| m.close_popup());
+        }
+        pick
+    }
+
+    fn menu_row(ui: &mut egui::Ui, label: &str, checked: bool, note: Option<&str>) -> egui::Response {
+        let dark_mode = ui.visuals().dark_mode;
+        let shade = |dark: u8, light: u8| egui::Color32::from_gray(if dark_mode { dark } else { light });
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 26.0), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, checked, label));
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 4.0, shade(39, 230));
+        }
+        let ink = shade(236, 24);
+        if checked {
+            let c = egui::pos2(rect.left() + 12.0, rect.center().y);
+            let tick = egui::Stroke::new(1.5_f32, ink);
+            ui.painter().line_segment([c + egui::vec2(-3.5, 0.0), c + egui::vec2(-1.0, 3.0)], tick);
+            ui.painter().line_segment([c + egui::vec2(-1.0, 3.0), c + egui::vec2(4.0, -3.5)], tick);
+        }
+        let font = egui::FontId::proportional(12.5);
+        ui.painter().text(egui::pos2(rect.left() + 26.0, rect.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), ink);
+        if let Some(note) = note {
+            ui.painter().text(egui::pos2(rect.right() - 8.0, rect.center().y), egui::Align2::RIGHT_CENTER, note, egui::FontId::proportional(11.5), shade(130, 110));
+        }
+        response
     }
 
     fn nav_button_menu(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -367,7 +416,11 @@ impl AppChrome {
                         );
 
                         ui.add_space(10.0);
-                        actions.switch_game = Self::game_switch(ui, games);
+                        match Self::game_menu(ui, games) {
+                            Some(GamePick::Game(game)) => actions.switch_game = Some(game),
+                            Some(GamePick::InstallPaths) => actions.open_install_paths = true,
+                            None => {}
+                        }
                         ui.add_space(6.0);
 
                         let mut open_ggpk = false;
@@ -492,10 +545,6 @@ impl AppChrome {
                             actions.open_settings = true;
                         }
 
-                        if Self::nav_button(ui, "About").clicked() {
-                            actions.open_about = true;
-                        }
-
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if Self::win_button_close(ui).clicked() {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -547,51 +596,65 @@ impl AppChrome {
 mod tests {
     use super::*;
 
-    /// Draws the switch, clicks the game labelled `label`, and returns what the switch asked for.
-    fn clicked(games: &GameSwitch, label: &str) -> Option<Game> {
-        fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
-            match shape {
-                egui::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
-                _ => None,
-            }
+    fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+            _ => None,
         }
+    }
+
+    /// Opens the menu by clicking its button, which reads `button`, then clicks the row `row`; returns what the menu asked for.
+    fn picked(games: &GameSwitch, button: &str, row: &str) -> Option<GamePick> {
         let ctx = egui::Context::default();
-        let (mut at, mut asked) = (egui::Pos2::ZERO, None);
-        for step in 0..4 {
-            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-            let events = match step {
-                0 => vec![],
-                1 => vec![egui::Event::PointerMoved(at)],
-                2 => vec![button(true)],
-                _ => vec![button(false)],
-            };
+        let mut picked = None;
+        let mut frame = |events: Vec<egui::Event>| {
             let output = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| asked = asked.or(AppChrome::game_switch(ui, games)));
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if let Some(pick) = AppChrome::game_menu(ui, games) {
+                        picked = Some(pick);
+                    }
+                });
             });
-            at = output.shapes.iter().find_map(|s| find(&s.shape, label)).expect("the switch did not draw this game");
+            output.shapes
+        };
+        let click = |at: egui::Pos2| {
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]]
+        };
+        let shapes = frame(vec![]);
+        let at = shapes.iter().find_map(|s| find(&s.shape, button)).expect("the menu button did not draw");
+        let mut shapes = Vec::new();
+        for events in click(at) {
+            shapes = frame(events);
         }
-        asked
+        shapes = frame(vec![]).into_iter().chain(shapes).collect();
+        let at = shapes.iter().find_map(|s| find(&s.shape, row))?;
+        for events in click(at) {
+            frame(events);
+        }
+        picked
     }
 
     #[test]
-    fn the_switch_asks_for_the_game_that_is_not_being_read() {
+    fn the_menu_asks_for_the_game_that_is_not_being_read() {
         let reading_poe1 = GameSwitch { game: Game::Poe1, loaded: true, busy: false, saved: [true, true] };
-        assert_eq!(clicked(&reading_poe1, "PoE 2"), Some(Game::Poe2));
-        assert_eq!(clicked(&reading_poe1, "PoE 1"), None);
+        assert_eq!(picked(&reading_poe1, "PoE 1", "Path of Exile 2"), Some(GamePick::Game(Game::Poe2)));
+        assert_eq!(picked(&reading_poe1, "PoE 1", "Path of Exile 1"), None);
+        assert_eq!(picked(&reading_poe1, "PoE 1", "Install paths"), Some(GamePick::InstallPaths));
     }
 
     #[test]
     fn a_game_with_no_install_can_still_be_asked_for() {
         let only_poe2 = GameSwitch { game: Game::Poe2, loaded: true, busy: false, saved: [false, true] };
-        assert_eq!(clicked(&only_poe2, "PoE 1"), Some(Game::Poe1));
+        assert_eq!(picked(&only_poe2, "PoE 2", "Path of Exile 1"), Some(GamePick::Game(Game::Poe1)));
         let nothing_open = GameSwitch { game: Game::Poe2, loaded: false, busy: false, saved: [false, true] };
-        assert_eq!(clicked(&nothing_open, "PoE 2"), Some(Game::Poe2));
+        assert_eq!(picked(&nothing_open, "Choose game", "Path of Exile 2"), Some(GamePick::Game(Game::Poe2)));
     }
 
     #[test]
-    fn the_switch_waits_while_a_load_or_export_runs() {
+    fn the_menu_waits_while_a_load_or_export_runs() {
         let busy = GameSwitch { game: Game::Poe1, loaded: true, busy: true, saved: [true, true] };
-        assert_eq!(clicked(&busy, "PoE 2"), None);
+        assert_eq!(picked(&busy, "PoE 1", "Path of Exile 2"), None);
     }
 }

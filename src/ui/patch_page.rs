@@ -136,12 +136,11 @@ impl PatchPage {
 
     pub fn show(&mut self, ui: &mut egui::Ui, view: &PatchView) -> PatchActions {
         let mut actions = PatchActions::default();
+        let mut leave = crate::ui::components::modal::page_escape(ui.ctx());
         ui.horizontal(|ui| {
             ui.heading("Patch");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Done").clicked() {
-                    self.open = false;
-                }
+                leave |= crate::ui::components::modal::page_close(ui);
                 let ready = view.game.is_some() && !view.version.is_empty() && !view.running;
                 let again = ui.add_enabled(ready, egui::Button::new("Check again"));
                 if again.on_hover_text("Check every table against the schema and the game client, and re-fit what moved").clicked() {
@@ -152,6 +151,9 @@ impl PatchPage {
                 }
             });
         });
+        if leave {
+            self.open = false;
+        }
         ui.add_space(4.0);
         ui.separator();
 

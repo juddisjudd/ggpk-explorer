@@ -23,8 +23,12 @@ pub fn frame(dark_mode: bool) -> egui::Frame {
         })
 }
 
+const DIALOG_SHOWN: &str = "dialog_shown_frame";
+
 /// Dims the app behind a dialog and takes the clicks that land there. Returns whether it was clicked.
 pub fn scrim(ctx: &egui::Context, id: egui::Id) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new(DIALOG_SHOWN), pass));
     let screen = ctx.screen_rect();
     let dark_mode = ctx.style().visuals.dark_mode;
     egui::Area::new(id)
@@ -66,6 +70,18 @@ pub fn header(ui: &mut egui::Ui, title: &str) -> bool {
     });
     divider(ui);
     close
+}
+
+/// Whether a full page should close on Escape; called before the page's widgets, so a field that Escape is leaving still holds the keys.
+pub fn page_escape(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    let dialog = ctx.data(|d| d.get_temp::<u64>(egui::Id::new(DIALOG_SHOWN))).is_some_and(|shown| shown + 1 >= pass);
+    !dialog && ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ctx.memory(|m| m.focused().is_none() && !m.any_popup_open())
+}
+
+/// The close button at the top right of a full page.
+pub fn page_close(ui: &mut egui::Ui) -> bool {
+    close_button(ui).on_hover_text("Close (Esc)").clicked()
 }
 
 fn close_button(ui: &mut egui::Ui) -> egui::Response {

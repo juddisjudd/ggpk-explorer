@@ -60,7 +60,6 @@ pub struct ExplorerApp {
     pub atlas_export_window: crate::ui::data_export_window::DataExportWindow,
     pub table_export_window: crate::ui::data_export_window::DataExportWindow,
     pub diff_window: crate::ui::diff_window::DiffWindow,
-    pub show_about: bool,
     pub update_state: crate::update::UpdateState,
     pub sidebar_expanded: bool,
     pub inspector_open: bool,
@@ -93,9 +92,9 @@ impl ExplorerApp {
 
         let mut style = (*_cc.egui_ctx.style()).clone();
         if is_dark {
-            crate::ui::theme::PremiumDarkTheme::apply_to_style(&mut style);
+            crate::ui::theme::DarkTheme::apply_to_style(&mut style);
         } else {
-            crate::ui::theme::PremiumLightTheme::apply_to_style(&mut style);
+            crate::ui::theme::LightTheme::apply_to_style(&mut style);
         }
         _cc.egui_ctx.set_style(style);
 
@@ -181,7 +180,6 @@ impl ExplorerApp {
                 crate::ui::data_export_window::ExportKind::Tables,
             ),
             diff_window: crate::ui::diff_window::DiffWindow::default(),
-            show_about: false,
             update_state: crate::update::UpdateState::new(),
             sidebar_expanded: true,
             inspector_open: true,
@@ -242,11 +240,20 @@ impl ExplorerApp {
     /// Opens the install saved for `game`, so picking a game in settings
     /// switches what the app is reading rather than only what it will read next
     /// time.
+    /// Pages take turns: opening one closes the rest, so closing it goes back to the file or the home page.
+    fn close_pages(&mut self) {
+        self.settings_window.close();
+        self.patch_page.close();
+        self.search_page.close();
+        self.levels_page.close();
+        self.diff_window.close();
+    }
+
     fn switch_game(&mut self, game: crate::settings::Game, ctx: &egui::Context) {
         let steam = self.settings.steam_path_for(game).map(PathBuf::from).filter(|p| p.join("_.index.bin").exists());
         let ggpk = self.settings.ggpk_path_for(game).map(PathBuf::from).filter(|p| p.exists());
         if steam.is_none() && ggpk.is_none() {
-            self.patch_page.close();
+            self.close_pages();
             self.settings_window.open_games();
             self.status_msg = format!("No {} install found. Set its path here, or open one from File.", game.label());
             return;
@@ -1272,9 +1279,9 @@ impl eframe::App for ExplorerApp {
         if self.last_theme_dark != Some(current_dark) {
             ctx.style_mut(|style| {
                 if current_dark {
-                    crate::ui::theme::PremiumDarkTheme::apply_to_style(style);
+                    crate::ui::theme::DarkTheme::apply_to_style(style);
                 } else {
-                    crate::ui::theme::PremiumLightTheme::apply_to_style(style);
+                    crate::ui::theme::LightTheme::apply_to_style(style);
                 }
             });
             self.last_theme_dark = Some(current_dark);
@@ -1366,16 +1373,22 @@ impl eframe::App for ExplorerApp {
         let is_loaded = self.reader.is_some() || self.bundle_index.is_some();
         let selected_before = self.selected_file.clone();
         let on_home = is_loaded && self.selected_file.is_none();
-        let location = match (self.settings_window.is_open(), self.patch_page.is_open(), self.search_page.is_open(), self.levels_page.is_open()) {
-            (true, ..) => "Settings".to_string(),
-            (false, true, ..) => "Patch".to_string(),
-            (false, false, true, _) => "Search".to_string(),
-            (false, false, false, true) => "Levels".to_string(),
-            (false, false, false, false) if on_home => "Home".to_string(),
-            (false, false, false, false) => self.current_location_label(),
+        let page = [
+            (self.settings_window.is_open(), "Settings"),
+            (self.patch_page.is_open(), "Patch"),
+            (self.search_page.is_open(), "Search"),
+            (self.levels_page.is_open(), "Levels"),
+            (self.diff_window.is_open(), "Patch diff"),
+        ]
+        .into_iter()
+        .find_map(|(open, name)| open.then_some(name));
+        let location = match page {
+            Some(name) => name.to_string(),
+            None if on_home => "Home".to_string(),
+            None => self.current_location_label(),
         };
         // A page has no file for the inspector to describe.
-        let on_page = on_home || self.settings_window.is_open() || self.patch_page.is_open() || self.search_page.is_open() || self.levels_page.is_open();
+        let on_page = on_home || page.is_some();
         // While a game is opening, the switch already shows the one that was asked for.
         let settled = is_loaded && !self.is_loading;
         let games = crate::ui::chrome::GameSwitch {
@@ -1396,6 +1409,10 @@ impl eframe::App for ExplorerApp {
 
         if let Some(game) = chrome_actions.switch_game {
             self.switch_game(game, ctx);
+        }
+        if chrome_actions.open_install_paths {
+            self.close_pages();
+            self.settings_window.open_games();
         }
         if chrome_actions.open_ggpk {
             self.open_ggpk(ctx);
@@ -1439,37 +1456,28 @@ impl eframe::App for ExplorerApp {
             self.start_data_export(options, crate::ui::data_export_window::ExportKind::Tables);
         }
         if chrome_actions.open_settings {
-            self.patch_page.close();
+            self.close_pages();
             self.settings_window.open();
         }
         if chrome_actions.open_patch {
-            self.settings_window.close();
+            self.close_pages();
             self.patch_page.open();
         }
         if chrome_actions.open_home {
-            self.settings_window.close();
-            self.patch_page.close();
-            self.search_page.close();
-            self.levels_page.close();
+            self.close_pages();
             self.selected_file = None;
         }
         if chrome_actions.open_search || ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::F)) {
-            self.settings_window.close();
-            self.patch_page.close();
-            self.levels_page.close();
+            self.close_pages();
             self.search_page.open();
         }
         if chrome_actions.open_levels {
-            self.settings_window.close();
-            self.patch_page.close();
-            self.search_page.close();
+            self.close_pages();
             self.levels_page.open();
         }
         if chrome_actions.open_diff {
+            self.close_pages();
             self.diff_window.open_window();
-        }
-        if chrome_actions.open_about {
-            self.show_about = true;
         }
         if chrome_actions.toggle_inspector {
             self.inspector_open = !self.inspector_open;
@@ -1505,7 +1513,7 @@ impl eframe::App for ExplorerApp {
             is_loaded.then_some(&patch_health),
         );
         if clicks.patch {
-            self.settings_window.close();
+            self.close_pages();
             self.patch_page.open();
         }
         if clicks.update {
@@ -1513,7 +1521,10 @@ impl eframe::App for ExplorerApp {
                 (crate::update::Install::Unavailable, Some(url)) => {
                     let _ = open::that(url);
                 }
-                _ => self.show_about = true,
+                _ => {
+                    self.close_pages();
+                    self.settings_window.open_about();
+                }
             }
         }
 
@@ -1623,15 +1634,17 @@ impl eframe::App for ExplorerApp {
         let reader_available = self.reader.is_some() || self.bundle_index.is_some();
         let schema_ref = self.content_view.dat_viewer.schema.as_ref();
         
-        crate::ui::sidebar::Sidebar::show(
-            ctx,
-            &mut self.sidebar_expanded,
-            &mut self.tree_view,
-            &mut self.selected_file,
-            schema_ref,
-            reader_available,
-            &mut self.export_window
-        );
+        if !self.settings_window.is_open() && !self.levels_page.is_open() && !self.diff_window.is_open() {
+            crate::ui::sidebar::Sidebar::show(
+                ctx,
+                &mut self.sidebar_expanded,
+                &mut self.tree_view,
+                &mut self.selected_file,
+                schema_ref,
+                reader_available,
+                &mut self.export_window
+            );
+        }
 
         if self.inspector_open && !on_page {
             self.show_inspector(ctx);
@@ -1644,11 +1657,13 @@ impl eframe::App for ExplorerApp {
         let mut home_actions = crate::ui::home::HomeActions::default();
         let mut search_actions = crate::ui::search_page::SearchActions::default();
         let mut levels_actions = crate::ui::levels_page::LevelsActions::default();
+        let diff_game = if is_loaded { open_game } else { self.settings.game };
+        self.diff_window.sync(diff_game);
         egui::CentralPanel::default().show(ctx, |ui| {
              if self.settings_window.is_open() {
                  let loaded = (self.reader.is_some() || self.bundle_index.is_some())
                      .then(|| crate::settings::Game::from_is_poe2(self.is_poe2));
-                 self.settings_window.show(ui, &mut self.settings, Some(&schema_date_for_settings), loaded);
+                 self.settings_window.show(ui, &mut self.settings, Some(&schema_date_for_settings), loaded, &mut self.update_state);
              } else if self.patch_page.is_open() {
                  let view = crate::ui::patch_page::PatchView {
                      game: is_loaded.then_some(open_game),
@@ -1661,6 +1676,9 @@ impl eframe::App for ExplorerApp {
              } else if self.search_page.is_open() {
                  let sources = self.bundle_index.as_ref().map(|index| crate::ui::search_page::Sources { index, reader: self.reader.as_ref(), steam: self.content_view.steam_loader.as_ref() });
                  search_actions = self.search_page.show(ui, sources);
+             } else if self.diff_window.is_open() {
+                 let source = self.settings.steam_path_for(diff_game).or(self.settings.ggpk_path_for(diff_game)).cloned().unwrap_or_default();
+                 self.diff_window.show(ui, &self.bundle_index, self.settings.patch_version(diff_game), &source);
              } else if self.levels_page.is_open() {
                  let install = self.settings.install_root(open_game).map(std::path::Path::to_path_buf);
                  let keep = crate::settings::AppSettings::cache_dir(open_game).join(crate::ui::levels_page::KEPT_FOLDER).join(&open_version);
@@ -1745,9 +1763,11 @@ impl eframe::App for ExplorerApp {
             }
         }
         if home_actions.open_patch {
+            self.close_pages();
             self.patch_page.open();
         }
         if home_actions.open_diff {
+            self.close_pages();
             self.diff_window.open_window();
         }
         if home_actions.open_palette {
@@ -1781,8 +1801,7 @@ impl eframe::App for ExplorerApp {
         }
 
         if let Some(hash) = self.command_palette.show(ctx, self.bundle_index.as_ref()) {
-            self.settings_window.close();
-            self.patch_page.close();
+            self.close_pages();
             self.selected_file = Some(FileSelection::BundleFile(hash));
         }
         if let Some(FileSelection::BundleFile(hash)) = &self.selected_file {
@@ -1828,9 +1847,6 @@ impl eframe::App for ExplorerApp {
         }
 
 
-        let diff_game = if is_loaded { open_game } else { self.settings.game };
-        let diff_source = self.settings.steam_path_for(diff_game).or(self.settings.ggpk_path_for(diff_game)).cloned().unwrap_or_default();
-        self.diff_window.show(ctx, &self.bundle_index, diff_game, self.settings.patch_version(diff_game), &diff_source);
         if let Some(hash) = self.diff_window.navigate_to.take() {
             self.selected_file = Some(FileSelection::BundleFile(hash));
         }
@@ -1931,109 +1947,10 @@ impl eframe::App for ExplorerApp {
         }
 
         if self.selected_file.is_some() && self.selected_file != selected_before {
-            self.patch_page.close();
-            self.search_page.close();
-            self.levels_page.close();
+            self.close_pages();
         }
 
         handle_resize_zones(ctx);
-        
-        if self.show_about {
-            use crate::ui::components::{modal, modal_section};
-            let close = modal::show(ctx, "about", "About", 380.0, |ui| {
-                modal::body(ui, |ui| {
-                    let muted = ui.visuals().weak_text_color();
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Image::new(egui::include_image!("../../assets/icon-48x48.png")).fit_to_exact_size(egui::vec2(40.0, 40.0)));
-                        ui.add_space(4.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(egui::RichText::new("GGPK Explorer").size(16.0).strong());
-                            ui.label(egui::RichText::new(format!("Version {} · by Judd", env!("CARGO_PKG_VERSION"))).size(12.0).color(muted));
-                        });
-                    });
-
-                    modal_section(ui, "UPDATES");
-                    if self.update_state.pending {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(egui::RichText::new("Checking...").size(12.5).color(egui::Color32::from_rgb(161, 161, 170)));
-                        });
-                    } else if let Some(ver) = self.update_state.latest_version.clone() {
-                        use crate::update::Install;
-                        ui.label(egui::RichText::new(format!("New version: {}", ver)).size(12.5).color(egui::Color32::from_rgb(74, 222, 128)));
-                        let url = self.update_state.release_url.clone();
-                        let open_page = |ui: &mut egui::Ui, label: &str| {
-                            if let Some(url) = &url {
-                                if ui.button(label).clicked() {
-                                    let _ = open::that(url);
-                                }
-                            }
-                        };
-                        match self.update_state.install().clone() {
-                            Install::Unavailable => open_page(ui, "Download Update"),
-                            Install::Available => {
-                                ui.horizontal(|ui| {
-                                    if ui.button("Install Update").clicked() {
-                                        self.update_state.start_install();
-                                    }
-                                    open_page(ui, "Release Notes");
-                                });
-                            }
-                            Install::Downloading(percent) => {
-                                ui.add(egui::ProgressBar::new(percent as f32 / 100.0).desired_width(220.0).text(format!("Downloading {}%", percent)));
-                            }
-                            Install::Ready => {
-                                if ui.button("Restart to Update").clicked() && self.update_state.apply_on_exit() {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                }
-                            }
-                            Install::Failed(err) => {
-                                ui.label(egui::RichText::new(err).size(12.5).color(egui::Color32::from_rgb(239, 68, 68)));
-                                ui.horizontal(|ui| {
-                                    if ui.button("Try Again").clicked() {
-                                        self.update_state.start_install();
-                                    }
-                                    open_page(ui, "Download from GitHub");
-                                });
-                            }
-                        }
-                    } else if let Some(err) = &self.update_state.error_msg {
-                        ui.label(egui::RichText::new(format!("Error: {}", err)).size(12.5).color(egui::Color32::from_rgb(239, 68, 68)));
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Up to date").size(12.5).color(egui::Color32::from_rgb(113, 113, 122)));
-                            if ui.small_button("Check again").clicked() {
-                                self.update_state = crate::update::UpdateState::new();
-                            }
-                        });
-                    }
-
-                    modal_section(ui, "LINKS");
-                    ui.horizontal(|ui| {
-                        ui.hyperlink_to("GitHub", "https://github.com/juddisjudd/ggpk-explorer");
-                        ui.label(egui::RichText::new("·").color(muted));
-                        ui.hyperlink_to("Ko-fi", "https://ko-fi.com/ohitsjudd");
-                    });
-
-                    modal_section(ui, "BUILT ON");
-                    ui.horizontal(|ui| {
-                        let credits = [("ooz", "https://github.com/zao/ooz"), ("dat-schema", "https://github.com/poe-tool-dev/dat-schema"), ("poe-dat-viewer", "https://github.com/SnosMe/poe-dat-viewer"), ("LibGGPK3", "https://github.com/aianlinb/LibGGPK3")];
-                        for (index, (name, url)) in credits.into_iter().enumerate() {
-                            if index > 0 {
-                                ui.label(egui::RichText::new("·").color(muted));
-                            }
-                            ui.hyperlink_to(name, url);
-                        }
-                    });
-                    ui.add_space(6.0);
-                });
-            });
-            if close {
-                self.show_about = false;
-            }
-        }
     }
 }
 

@@ -174,14 +174,16 @@ impl SearchPage {
     pub fn show(&mut self, ui: &mut egui::Ui, sources: Option<Sources>) -> SearchActions {
         let mut actions = SearchActions::default();
         let dark_mode = ui.visuals().dark_mode;
+        let mut leave = crate::ui::components::modal::page_escape(ui.ctx());
         ui.horizontal(|ui| {
             ui.heading("Search in files");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Done").clicked() {
-                    self.open = false;
-                }
+                leave |= crate::ui::components::modal::page_close(ui);
             });
         });
+        if leave {
+            self.open = false;
+        }
         ui.add_space(4.0);
         ui.separator();
         ui.add_space(6.0);

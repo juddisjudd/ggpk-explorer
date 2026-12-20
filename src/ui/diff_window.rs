@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::bundles::index::Index;
 use crate::diff::{DiffEntry, DiffResult, SnapshotMeta};
 use crate::ui::components::button::{action as action_button, Kind};
-use crate::ui::components::{modal, modal_section};
+use crate::ui::components::modal;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DiffTab {
@@ -95,6 +95,10 @@ impl DiffWindow {
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
     }
 
     fn entries<'a>(result: &'a DiffResult, tab: DiffTab) -> &'a [DiffEntry] {
@@ -263,7 +267,7 @@ impl DiffWindow {
 
     fn show_snapshot_list(&mut self, ui: &mut egui::Ui, index_loaded: bool) -> Option<SnapshotAction> {
         let mut action = None;
-        modal_section(ui, "SNAPSHOTS");
+        section(ui, "Snapshots");
 
         if self.snapshots.is_empty() {
             ui.label(
@@ -313,7 +317,7 @@ impl DiffWindow {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let busy = self.snapshot_rx.is_some() || self.diff_rx.is_some();
-            let snap_btn = action_button(ui, "Take Snapshot", Kind::Primary, index_loaded && !busy);
+            let snap_btn = action_button(ui, "Take snapshot", Kind::Primary, index_loaded && !busy);
             if snap_btn
                 .on_disabled_hover_text("Open a GGPK file or Steam folder first")
                 .clicked()
@@ -336,8 +340,7 @@ impl DiffWindow {
         let Some((meta, _)) = &self.result else { return };
         let old_version = meta.patch_version.clone();
 
-        ui.separator();
-        modal_section(ui, "RESULT");
+        section(ui, "Result");
         ui.label(
             egui::RichText::new(format!("Snapshot {} ({}) vs current index", old_version, meta.created_at_label()))
                 .size(11.5)
@@ -395,6 +398,7 @@ impl DiffWindow {
         let clickable = self.tab != DiffTab::Removed;
 
         let mut navigate = None;
+        let table_height = ui.available_height() - 26.0;
         TableBuilder::new(ui)
             .striped(false)
             .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
@@ -402,6 +406,8 @@ impl DiffWindow {
             .column(Column::exact(88.0))
             .column(Column::exact(88.0))
             .min_scrolled_height(160.0)
+            .max_scroll_height(table_height)
+            .auto_shrink([false, false])
             .header(22.0, |mut header| {
                 let header_color = egui::Color32::from_rgb(113, 113, 122);
                 header.col(|ui| {
@@ -452,14 +458,8 @@ impl DiffWindow {
         }
     }
 
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        current_index: &Option<Arc<Index>>,
-        game: crate::settings::Game,
-        patch_version: &str,
-        source: &str,
-    ) {
+    /// Follows the game being read, and takes in finished snapshots and comparisons whether or not the page is up.
+    pub fn sync(&mut self, game: crate::settings::Game) {
         if self.game != game {
             self.game = game;
             self.selected = None;
@@ -468,53 +468,46 @@ impl DiffWindow {
             self.cache_valid = false;
             self.refresh();
         }
-        if !self.open {
-            return;
-        }
         self.poll();
+    }
 
-        let mut open = self.open;
-        let mut pending: Option<SnapshotAction> = None;
-
-        egui::Window::new("Patch Diff")
-            .title_bar(false)
-            .frame(modal::frame(ctx.style().visuals.dark_mode))
-            .collapsible(false)
-            .resizable(true)
-            .default_size([860.0, 560.0])
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
-                if modal::header(ui, "Patch Diff") {
-                    open = false;
-                }
-                egui::Frame::none().inner_margin(egui::Margin { left: 18.0, right: 18.0, top: 2.0, bottom: 14.0 }).show(ui, |ui| {
-                    pending = self.show_snapshot_list(ui, current_index.is_some());
-
-                    if let Some((msg, is_error)) = &self.status {
-                        let color = if *is_error {
-                            egui::Color32::from_rgb(239, 68, 68)
-                        } else {
-                            egui::Color32::from_rgb(113, 113, 122)
-                        };
-                        ui.label(egui::RichText::new(msg).size(11.0).color(color));
-                    }
-
-                    if self.result.is_some() {
-                        self.show_results(ui, current_index);
-                    }
-                });
+    pub fn show(&mut self, ui: &mut egui::Ui, current_index: &Option<Arc<Index>>, patch_version: &str, source: &str) {
+        let ctx = ui.ctx().clone();
+        let mut leave = modal::page_escape(&ctx);
+        ui.horizontal(|ui| {
+            ui.heading("Patch diff");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                leave |= modal::page_close(ui);
             });
-        self.open = open;
+        });
+        ui.add_space(4.0);
+        ui.separator();
+        ui.spacing_mut().item_spacing.y = 5.0;
 
+        let pending = self.show_snapshot_list(ui, current_index.is_some());
+        if let Some((msg, is_error)) = &self.status {
+            let color = if *is_error {
+                egui::Color32::from_rgb(239, 68, 68)
+            } else {
+                egui::Color32::from_rgb(113, 113, 122)
+            };
+            ui.label(egui::RichText::new(msg).size(11.0).color(color));
+        }
+        if self.result.is_some() {
+            self.show_results(ui, current_index);
+        }
+        if leave {
+            self.open = false;
+        }
         match pending {
             Some(SnapshotAction::Take) => {
                 if let Some(index) = current_index {
-                    self.start_take_snapshot(ctx, index.clone(), patch_version.to_string(), source.to_string());
+                    self.start_take_snapshot(&ctx, index.clone(), patch_version.to_string(), source.to_string());
                 }
             }
             Some(SnapshotAction::Compare(i)) => {
                 if let (Some(index), Some((path, _))) = (current_index, self.snapshots.get(i)) {
-                    self.start_compare(ctx, path.clone(), index.clone());
+                    self.start_compare(&ctx, path.clone(), index.clone());
                 }
             }
             Some(SnapshotAction::Delete(i)) => {
@@ -536,4 +529,9 @@ enum SnapshotAction {
     Take,
     Compare(usize),
     Delete(usize),
+}
+
+fn section(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(8.0);
+    ui.label(egui::RichText::new(text).size(13.0).strong());
 }

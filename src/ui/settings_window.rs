@@ -1,9 +1,9 @@
-//! The settings page. It fills the main area rather than a modal, with a
-//! section per area down the side, so each game can show its own paths, patch
-//! and cache.
+//! The settings page. It fills the window in place of the file tree and the
+//! viewer, with its sections down the side, and saves each change as it is made.
 
 use crate::settings::{AppSettings, Game};
-use crate::ui::components::{card, modal_section};
+use crate::ui::components::{card, modal};
+use crate::update::{Install, UpdateState};
 use eframe::egui;
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
@@ -19,27 +19,29 @@ pub enum SchemaUpdateStatus {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Games,
-    General,
-    Network,
+    Appearance,
     Schema,
-    Cache,
+    Storage,
+    About,
 }
 
 impl Section {
-    const ALL: [Section; 5] = [Section::Games, Section::General, Section::Network, Section::Schema, Section::Cache];
+    const ALL: [Section; 5] = [Section::Games, Section::Appearance, Section::Schema, Section::Storage, Section::About];
 
     fn label(self) -> &'static str {
         match self {
             Section::Games => "Games",
-            Section::General => "General",
-            Section::Network => "Network",
+            Section::Appearance => "Appearance",
             Section::Schema => "Schema",
-            Section::Cache => "Cache",
+            Section::Storage => "Storage",
+            Section::About => "About",
         }
     }
 }
 
 const GAMES: [Game; 2] = [Game::Poe2, Game::Poe1];
+const NAV_WIDTH: f32 = 170.0;
+const CONTENT_WIDTH: f32 = 680.0;
 
 pub struct SettingsWindow {
     open: bool,
@@ -96,6 +98,12 @@ impl SettingsWindow {
         self.open();
     }
 
+    /// Opens on the version and its updates.
+    pub fn open_about(&mut self) {
+        self.section = Section::About;
+        self.open();
+    }
+
     pub fn open(&mut self) {
         self.open = true;
         self.cache_status_msg = None;
@@ -119,7 +127,6 @@ impl SettingsWindow {
             let outcome = match rx.try_recv() {
                 Ok(Ok(version)) => {
                     settings.set_patch_version(game, version);
-                    settings.save();
                     Some("Updated".to_string())
                 }
                 Ok(Err(e)) => Some(format!("Error: {}", e)),
@@ -147,58 +154,68 @@ impl SettingsWindow {
         settings: &mut AppSettings,
         schema_date: Option<&str>,
         loaded: Option<Game>,
+        update: &mut UpdateState,
     ) {
+        let mut leave = modal::page_escape(ui.ctx());
+        let before = serde_json::to_string(settings).ok();
         self.poll(settings);
-
-        ui.horizontal(|ui| {
-            ui.heading("Settings");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Done").clicked() {
-                    settings.save();
-                    self.open = false;
-                }
-            });
-        });
-        ui.add_space(4.0);
-        ui.separator();
 
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(150.0);
+                ui.set_width(NAV_WIDTH);
                 ui.add_space(6.0);
-                for section in Section::ALL {
-                    if ui.selectable_label(self.section == section, section.label()).clicked() {
-                        self.section = section;
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+                    for section in Section::ALL {
+                        let text = egui::RichText::new(section.label()).size(13.0);
+                        if ui.selectable_label(self.section == section, text).clicked() {
+                            self.section = section;
+                        }
                     }
-                }
+                });
             });
             ui.separator();
             ui.vertical(|ui| {
-                ui.set_min_width(420.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                ui.horizontal(|ui| {
+                    ui.heading(self.section.label());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        leave |= modal::page_close(ui);
+                    });
+                });
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_max_width(CONTENT_WIDTH);
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     match self.section {
                         Section::Games => self.games(ui, settings, loaded),
-                        Section::General => Self::general(ui, settings),
-                        Section::Network => self.network(ui, settings),
+                        Section::Appearance => Self::appearance(ui, settings),
                         Section::Schema => self.schema(ui, settings, schema_date),
-                        Section::Cache => self.cache(ui),
+                        Section::Storage => self.storage(ui),
+                        Section::About => Self::about(ui, update),
                     }
                 });
             });
         });
+
+        if serde_json::to_string(settings).ok() != before {
+            settings.save();
+        }
+        if leave {
+            self.open = false;
+        }
     }
 
     fn games(&mut self, ui: &mut egui::Ui, settings: &mut AppSettings, loaded: Option<Game>) {
-        modal_section(ui, "GAMES");
-        note(ui, "Each game keeps its own install paths, caches and exports. Opening one switches what the app reads, as does the PoE 1 / PoE 2 switch in the title bar.");
+        ui.checkbox(&mut settings.auto_detect_patch_version, "Check for a new patch when the app starts")
+            .on_hover_text("Asks the game's own patch server, the way the game client does");
         for game in GAMES {
             ui.add_space(4.0);
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(game.label()).size(14.0).strong());
                     if loaded == Some(game) {
-                        ui.label(egui::RichText::new("LOADED").size(10.0).monospace().color(accent(ui)));
+                        ui.label(egui::RichText::new("Loaded").size(11.5).color(accent(ui)));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let has_install =
@@ -206,7 +223,6 @@ impl SettingsWindow {
                         let label = if loaded == Some(game) { "Reopen" } else { "Open" };
                         if ui.add_enabled(has_install, egui::Button::new(label)).clicked() {
                             settings.game = game;
-                            settings.save();
                             self.requested_game = Some(game);
                         }
                     });
@@ -214,7 +230,7 @@ impl SettingsWindow {
 
                 let mut ggpk = settings.ggpk_path_for(game).cloned().unwrap_or_default();
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("GGPK").size(12.0));
+                    field_label(ui, "GGPK");
                     if ui.text_edit_singleline(&mut ggpk).changed() {
                         settings.set_ggpk_path(game, (!ggpk.is_empty()).then_some(ggpk.clone()));
                     }
@@ -223,7 +239,6 @@ impl SettingsWindow {
                             settings.set_ggpk_path(game, Some(p.to_string_lossy().to_string()));
                             settings.set_steam_path(game, None);
                             settings.game = game;
-                            settings.save();
                             self.requested_game = Some(game);
                         }
                     }
@@ -231,7 +246,7 @@ impl SettingsWindow {
 
                 let mut steam = settings.steam_path_for(game).cloned().unwrap_or_default();
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Steam").size(12.0));
+                    field_label(ui, "Steam");
                     if ui.text_edit_singleline(&mut steam).changed() {
                         settings.set_steam_path(game, (!steam.is_empty()).then_some(steam.clone()));
                     }
@@ -240,21 +255,20 @@ impl SettingsWindow {
                             settings.set_steam_path(game, Some(p.to_string_lossy().to_string()));
                             settings.set_ggpk_path(game, None);
                             settings.game = game;
-                            settings.save();
                             self.requested_game = Some(game);
                         }
                     }
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Patch").size(12.0));
+                    field_label(ui, "Patch");
                     let mut version = settings.patch_version(game).to_string();
-                    if ui.text_edit_singleline(&mut version).changed() {
+                    if ui.text_edit_singleline(&mut version).on_hover_text("Set from the install's client log when it opens").changed() {
                         settings.set_patch_version(game, version);
                     }
                     if self.fetching == Some(game) {
                         ui.spinner();
-                    } else if ui.add_enabled(self.fetching.is_none(), egui::Button::new("Auto Detect")).on_hover_text("Ask the game's patch server which patch is live").clicked() {
+                    } else if ui.add_enabled(self.fetching.is_none(), egui::Button::new("Auto detect")).on_hover_text("Ask the game's patch server which patch is live").clicked() {
                         self.fetching = Some(game);
                         self.fetch_status_msg = Some((game, "Fetching...".to_string()));
                         let (tx, rx) = channel();
@@ -264,67 +278,34 @@ impl SettingsWindow {
                             let _ = tx.send(crate::patch_server::live(game, logged).map(|patch| patch.version));
                         });
                     }
-                    match &self.fetch_status_msg {
-                        Some((asked, msg)) if *asked == game => note(ui, msg),
-                        _ => note(ui, "set from the install's client log when it opens"),
-                    }
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Cache").size(12.0));
-                    note(ui, &size_text(self.cache_sizes[usize::from(game.is_poe2())]));
-                    if ui.small_button("Clear").clicked() {
-                        match AppSettings::clear_cache(game) {
-                            Ok(_) => {
-                                self.cache_sizes[usize::from(game.is_poe2())] = Some(0);
-                                self.cache_status_msg = Some(format!("{} cache cleared", game.label()));
-                            }
-                            Err(e) => self.cache_status_msg = Some(format!("Error: {}", e)),
+                    if let Some((asked, msg)) = &self.fetch_status_msg {
+                        if *asked == game {
+                            note(ui, msg);
                         }
                     }
                 });
             });
         }
-        if let Some(msg) = &self.cache_status_msg {
-            note(ui, msg);
-        }
     }
 
-    fn general(ui: &mut egui::Ui, settings: &mut AppSettings) {
-        modal_section(ui, "APPEARANCE");
+    fn appearance(ui: &mut egui::Ui, settings: &mut AppSettings) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Theme").size(12.5));
-            egui::ComboBox::from_id_salt("theme_selector")
-                .selected_text(match settings.theme.as_str() {
-                    "dark" => "Premium Dark",
-                    "light" => "Premium Light",
-                    _ => "System Preference",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut settings.theme, "system".to_string(), "System Preference");
-                    ui.selectable_value(&mut settings.theme, "dark".to_string(), "Premium Dark");
-                    ui.selectable_value(&mut settings.theme, "light".to_string(), "Premium Light");
-                });
+            field_label(ui, "Theme");
+            for (value, label) in [("system", "System"), ("dark", "Dark"), ("light", "Light")] {
+                ui.selectable_value(&mut settings.theme, value.to_string(), label);
+            }
         });
 
-        ui.separator();
-        modal_section(ui, "FILE TREE");
+        group(ui, "File tree");
         ui.checkbox(&mut settings.hide_shader_cache, "Hide shader cache files").on_hover_text(
             "shadercache*/ holds ~2.8 million compiled shader blobs (two thirds of the index). Hiding them cuts memory and search time.",
         );
-        note(ui, "Takes effect the next time the data source is opened.");
-    }
-
-    fn network(&mut self, ui: &mut egui::Ui, settings: &mut AppSettings) {
-        modal_section(ui, "NETWORK & CDN");
-        ui.checkbox(&mut settings.auto_detect_patch_version, "Ask which patch is live on startup");
-        note(ui, "The game's own patch server is asked, the way the game client asks it. Each game's patch is on its card under Games.");
+        note(ui, "Applies the next time a game is opened.");
     }
 
     fn schema(&mut self, ui: &mut egui::Ui, settings: &mut AppSettings, schema_date: Option<&str>) {
-        modal_section(ui, "SCHEMA");
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Local Path").size(12.5));
+            field_label(ui, "File");
             let mut path = settings.schema_local_path.clone().unwrap_or_default();
             if ui.text_edit_singleline(&mut path).changed() {
                 settings.schema_local_path = if path.is_empty() { None } else { Some(path) };
@@ -338,9 +319,9 @@ impl SettingsWindow {
         if let Some(date) = schema_date {
             note(ui, &format!("Last updated: {}", date));
         }
-        ui.checkbox(&mut settings.auto_update_schema, "Auto-update schema when a newer release is available");
+        ui.checkbox(&mut settings.auto_update_schema, "Update the schema when a newer release is out");
         ui.horizontal(|ui| {
-            if ui.button("Update Schema Now").clicked() {
+            if ui.button("Update now").clicked() {
                 self.schema_status_msg = Some("Updating...".to_string());
                 self.request_update_schema = true;
             }
@@ -352,41 +333,36 @@ impl SettingsWindow {
                     ui.spinner();
                 }
                 SchemaUpdateStatus::UpToDate => {
-                    let color = if ui.visuals().dark_mode {
-                        egui::Color32::from_rgb(74, 222, 128)
-                    } else {
-                        egui::Color32::from_rgb(22, 163, 74)
-                    };
-                    ui.label(egui::RichText::new("Up to date").size(11.5).color(color));
+                    ui.label(egui::RichText::new("Up to date").size(11.5).color(accent(ui)));
                 }
                 SchemaUpdateStatus::UpdateAvailable => {
-                    let color = if ui.visuals().dark_mode {
-                        egui::Color32::from_rgb(250, 204, 21)
-                    } else {
-                        egui::Color32::from_rgb(217, 119, 6)
-                    };
-                    ui.label(egui::RichText::new("Update available").size(11.5).color(color));
+                    ui.label(egui::RichText::new("Update available").size(11.5).color(caution(ui)));
                 }
                 SchemaUpdateStatus::Error(e) => {
-                    ui.label(
-                        egui::RichText::new(format!("Check failed: {}", e))
-                            .size(11.5)
-                            .color(egui::Color32::from_rgb(239, 68, 68)),
-                    );
+                    ui.label(egui::RichText::new(format!("Check failed: {}", e)).size(11.5).color(danger()));
                 }
             }
         });
     }
 
-    fn cache(&mut self, ui: &mut egui::Ui) {
-        modal_section(ui, "CACHE");
-        note(ui, "The bundle index, the file tree and CDN downloads, kept per game beside the app settings.");
+    fn storage(&mut self, ui: &mut egui::Ui) {
+        note(ui, "The bundle index, the file tree and CDN downloads, kept for each game.");
         for game in GAMES {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(game.label()).size(12.5));
+                field_label(ui, game.label());
                 note(ui, &size_text(self.cache_sizes[usize::from(game.is_poe2())]));
+                if ui.small_button("Clear").clicked() {
+                    match AppSettings::clear_cache(game) {
+                        Ok(_) => {
+                            self.cache_sizes[usize::from(game.is_poe2())] = Some(0);
+                            self.cache_status_msg = Some(format!("{} cache cleared", game.label()));
+                        }
+                        Err(e) => self.cache_status_msg = Some(format!("Error: {}", e)),
+                    }
+                }
             });
         }
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.button("Clear both").clicked() {
                 match AppSettings::clear_cache(Game::Poe2).and(AppSettings::clear_cache(Game::Poe1)) {
@@ -397,7 +373,7 @@ impl SettingsWindow {
                     Err(e) => self.cache_status_msg = Some(format!("Error: {}", e)),
                 }
             }
-            if ui.button("Recalculate").clicked() {
+            if ui.button("Measure again").clicked() {
                 self.measure_caches();
             }
             if let Some(msg) = &self.cache_status_msg {
@@ -405,6 +381,106 @@ impl SettingsWindow {
             }
         });
     }
+
+    fn about(ui: &mut egui::Ui, update: &mut UpdateState) {
+        ui.horizontal(|ui| {
+            ui.add(egui::Image::new(egui::include_image!("../../assets/icon-48x48.png")).fit_to_exact_size(egui::vec2(40.0, 40.0)));
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(egui::RichText::new("GGPK Explorer").size(16.0).strong());
+                note(ui, &format!("Version {}, by Judd", env!("CARGO_PKG_VERSION")));
+            });
+        });
+
+        group(ui, "Updates");
+        if update.pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                note(ui, "Checking...");
+            });
+        } else if let Some(version) = update.latest_version.clone() {
+            ui.label(egui::RichText::new(format!("New version: {}", version)).size(12.5).color(accent(ui)));
+            let url = update.release_url.clone();
+            let open_page = |ui: &mut egui::Ui, label: &str| {
+                if let Some(url) = &url {
+                    if ui.button(label).clicked() {
+                        let _ = open::that(url);
+                    }
+                }
+            };
+            match update.install().clone() {
+                Install::Unavailable => open_page(ui, "Download update"),
+                Install::Available => {
+                    ui.horizontal(|ui| {
+                        if ui.button("Install update").clicked() {
+                            update.start_install();
+                        }
+                        open_page(ui, "Release notes");
+                    });
+                }
+                Install::Downloading(percent) => {
+                    ui.add(egui::ProgressBar::new(percent as f32 / 100.0).desired_width(220.0).text(format!("Downloading {}%", percent)));
+                }
+                Install::Ready => {
+                    if ui.button("Restart to update").clicked() && update.apply_on_exit() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                Install::Failed(err) => {
+                    ui.label(egui::RichText::new(err).size(12.5).color(danger()));
+                    ui.horizontal(|ui| {
+                        if ui.button("Try again").clicked() {
+                            update.start_install();
+                        }
+                        open_page(ui, "Download from GitHub");
+                    });
+                }
+            }
+        } else if let Some(err) = update.error_msg.clone() {
+            ui.label(egui::RichText::new(format!("Could not check for updates: {}", err)).size(12.5).color(danger()));
+            if ui.small_button("Check again").clicked() {
+                *update = UpdateState::new();
+            }
+        } else {
+            ui.horizontal(|ui| {
+                note(ui, "Up to date");
+                if ui.small_button("Check again").clicked() {
+                    *update = UpdateState::new();
+                }
+            });
+        }
+
+        group(ui, "Links");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.hyperlink_to("GitHub", "https://github.com/juddisjudd/ggpk-explorer");
+            ui.hyperlink_to("Ko-fi", "https://ko-fi.com/ohitsjudd");
+        });
+
+        group(ui, "Built on");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let credits = [("ooz", "https://github.com/zao/ooz"), ("dat-schema", "https://github.com/poe-tool-dev/dat-schema"), ("poe-dat-viewer", "https://github.com/SnosMe/poe-dat-viewer"), ("LibGGPK3", "https://github.com/aianlinb/LibGGPK3")];
+            for (name, url) in credits {
+                ui.hyperlink_to(name, url);
+            }
+        });
+    }
+}
+
+/// A heading inside a section, for the few sections that hold more than one kind of setting.
+fn group(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.label(egui::RichText::new(text).size(13.0).strong());
+}
+
+/// The name in front of a row's field, a fixed width so the fields line up.
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.allocate_ui_with_layout(egui::vec2(56.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_width(56.0);
+        ui.label(egui::RichText::new(text).size(12.5));
+    });
 }
 
 fn accent(ui: &egui::Ui) -> egui::Color32 {
@@ -412,6 +488,17 @@ fn accent(ui: &egui::Ui) -> egui::Color32 {
         true => egui::Color32::from_rgb(74, 222, 128),
         false => egui::Color32::from_rgb(22, 163, 74),
     }
+}
+
+fn caution(ui: &egui::Ui) -> egui::Color32 {
+    match ui.visuals().dark_mode {
+        true => egui::Color32::from_rgb(250, 204, 21),
+        false => egui::Color32::from_rgb(217, 119, 6),
+    }
+}
+
+fn danger() -> egui::Color32 {
+    egui::Color32::from_rgb(239, 68, 68)
 }
 
 fn note(ui: &mut egui::Ui, text: &str) {

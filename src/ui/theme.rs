@@ -1,9 +1,9 @@
 use eframe::egui;
 use std::collections::BTreeMap;
 
-pub struct PremiumDarkTheme;
+pub struct DarkTheme;
 
-impl PremiumDarkTheme {
+impl DarkTheme {
     pub fn get_visuals() -> egui::Visuals {
         let mut visuals = egui::Visuals::dark();
 
@@ -120,9 +120,9 @@ impl PremiumDarkTheme {
     }
 }
 
-pub struct PremiumLightTheme;
+pub struct LightTheme;
 
-impl PremiumLightTheme {
+impl LightTheme {
     pub fn get_visuals() -> egui::Visuals {
         let mut visuals = egui::Visuals::light();
 
@@ -193,10 +193,10 @@ impl PremiumLightTheme {
 
     pub fn apply_to_style(style: &mut egui::Style) {
         style.visuals = Self::get_visuals();
-        for (text_style, font_id) in PremiumDarkTheme::text_styles() {
+        for (text_style, font_id) in DarkTheme::text_styles() {
             style.text_styles.insert(text_style, font_id);
         }
-        style.spacing = PremiumDarkTheme::spacing();
+        style.spacing = DarkTheme::spacing();
     }
 }
 
@@ -208,16 +208,16 @@ mod tests {
 
     #[test]
     fn test_theme_creation() {
-        let visuals_dark = PremiumDarkTheme::get_visuals();
+        let visuals_dark = DarkTheme::get_visuals();
         assert_ne!(visuals_dark.panel_fill, egui::Color32::WHITE);
         
-        let visuals_light = PremiumLightTheme::get_visuals();
+        let visuals_light = LightTheme::get_visuals();
         assert_eq!(visuals_light.panel_fill, egui::Color32::from_rgb(250, 250, 252));
         
-        let text_styles = PremiumDarkTheme::text_styles();
+        let text_styles = DarkTheme::text_styles();
         assert_eq!(text_styles.len(), 5);
         
-        let spacing = PremiumDarkTheme::spacing();
+        let spacing = DarkTheme::spacing();
         assert!(spacing.item_spacing.x > 0.0);
     }
 }

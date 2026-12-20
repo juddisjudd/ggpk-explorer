@@ -270,14 +270,17 @@ impl LevelsPage {
     pub fn show(&mut self, ui: &mut egui::Ui, sources: Option<&Sources>, draw: &mut Draw<'_>) -> LevelsActions {
         let loaded = sources.is_some();
         let mut actions = LevelsActions::default();
+        let mut leave = crate::ui::components::modal::page_escape(ui.ctx());
         ui.horizontal(|ui| {
             ui.heading("Levels");
+            beta_tag(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Done").clicked() {
-                    self.open = false;
-                }
+                leave |= crate::ui::components::modal::page_close(ui);
             });
         });
+        if leave {
+            self.open = false;
+        }
         ui.add_space(4.0);
         ui.separator();
 
@@ -590,6 +593,21 @@ impl LevelsPage {
             }
         });
     }
+}
+
+fn beta_tag(ui: &mut egui::Ui) {
+    let ink = match ui.visuals().dark_mode {
+        true => egui::Color32::from_rgb(250, 204, 21),
+        false => egui::Color32::from_rgb(180, 83, 9),
+    };
+    egui::Frame::none()
+        .fill(ink.gamma_multiply(0.12))
+        .stroke(egui::Stroke::new(1.0_f32, ink.gamma_multiply(0.45)))
+        .rounding(egui::Rounding::same(9.0))
+        .inner_margin(egui::Margin::symmetric(7.0, 1.0))
+        .show(ui, |ui| ui.label(egui::RichText::new("Beta").size(11.5).color(ink)))
+        .response
+        .on_hover_text("Some areas do not lay out yet, and some of what the game draws is left out and named under each level.");
 }
 
 /// The started client's file in a patch's folder.
