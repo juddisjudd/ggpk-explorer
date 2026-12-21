@@ -3,6 +3,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ptr;
 
+#[derive(Clone)]
 pub struct Bundle {
     pub uncompressed_size: u32,
     pub total_payload_size: u32,
@@ -155,6 +156,29 @@ impl Bundle {
         let from = start - first * chunk;
         output.truncate(from + len);
         output.drain(..from);
+        Ok(output)
+    }
+
+    /// Decompresses a single `chunk_index` block from the bundle slice.
+    pub fn decompress_chunk_from_slice(&self, data: &[u8], chunk_index: usize) -> io::Result<Vec<u8>> {
+        const SAFE_SPACE: usize = 64;
+        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
+        let (size, chunk) = (self.uncompressed_size as usize, self.chunk_size as usize);
+        if chunk == 0 {
+            return Err(bad("Bundle has no chunk size"));
+        }
+        let &block = self.block_sizes.get(chunk_index).ok_or_else(|| bad("Chunk index out of range"))?;
+        let block = block as usize;
+        let input = self.data_offset as usize + self.block_sizes[..chunk_index].iter().map(|s| *s as usize).sum::<usize>();
+        let compressed = data.get(input..input + block).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "Compressed block out of bounds"))?;
+        let dst_len = std::cmp::min(size.saturating_sub(chunk_index * chunk), chunk);
+        let src_len = i32::try_from(block).map_err(|_| bad("Compressed block too large"))?;
+        let mut output = vec![0u8; dst_len + SAFE_SPACE];
+        let ret = unsafe { Ooz_Decompress(compressed.as_ptr(), src_len, output.as_mut_ptr(), dst_len, 0, 0, 0, ptr::null_mut(), 0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0, 0) };
+        if ret != dst_len as i32 {
+            return Err(bad(&format!("Ooz_Decompress failed: returned {ret}, expected {dst_len}")));
+        }
+        output.truncate(dst_len);
         Ok(output)
     }
 

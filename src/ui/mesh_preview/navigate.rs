@@ -230,7 +230,7 @@ impl Pose {
 
 /// Turns, moves and zooms the camera from the viewport's mouse, the keys and the gizmo, and glides toward any view asked for; returns the gizmo to draw over the picture.
 /// `game_turn` is the area's turn of the game's camera, where the game view is offered.
-pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &Frame, state: &mut MeshPreviewState, game_turn: Option<f32>, pick: impl FnOnce([f32; 3], [f32; 3]) -> Option<[f32; 3]>) -> Gizmo {
+pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &Frame, state: &mut MeshPreviewState, game_turn: Option<f32>, allow_primary_drag: bool, pick: impl FnOnce([f32; 3], [f32; 3]) -> Option<[f32; 3]>) -> Gizmo {
     let cam = frame.camera(&state.pose, rect);
     let mut gizmo = Gizmo::lay_out(rect, &cam, frame.z_up);
     // Placed after the viewport, the gizmo takes the pointer wherever it lies over it.
@@ -253,7 +253,7 @@ pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &
     let (shift, ctrl, dt) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command, i.stable_dt.min(0.1)));
     let before = state.pose;
     let pose = &mut state.pose;
-    if viewport.dragged_by(egui::PointerButton::Primary) {
+    if allow_primary_drag && viewport.dragged_by(egui::PointerButton::Primary) {
         let d = viewport.drag_delta();
         if shift && state.lit {
             state.light = [state.light[0] + d.x * 0.01, (state.light[1] + d.y * 0.01).clamp(0.1, 1.5)];

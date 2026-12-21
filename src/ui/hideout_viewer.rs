@@ -26,10 +26,233 @@ const STEPS: f32 = crate::parsers::arm::SUBTILES_PER_TILE;
 /// A file's bytes, or none where the index lacks it.
 pub type Bytes = Option<Vec<u8>>;
 
+/// Live progress reported while a level's meshes and objects are assembled off the UI thread.
+pub struct BuildProgress {
+    started: std::time::Instant,
+    stage: std::sync::Mutex<&'static str>,
+    done: std::sync::atomic::AtomicUsize,
+    total: std::sync::atomic::AtomicUsize,
+    step_index: std::sync::atomic::AtomicUsize,
+    step_count: usize,
+}
+
+impl BuildProgress {
+    pub fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            stage: std::sync::Mutex::new("Preparing level"),
+            done: std::sync::atomic::AtomicUsize::new(0),
+            total: std::sync::atomic::AtomicUsize::new(0),
+            step_index: std::sync::atomic::AtomicUsize::new(0),
+            step_count: 6,
+        }
+    }
+
+    pub fn set_stage(&self, step: usize, stage: &'static str, total: usize) {
+        if let Ok(mut s) = self.stage.lock() {
+            *s = stage;
+        }
+        self.step_index.store(step, std::sync::atomic::Ordering::Relaxed);
+        self.done.store(0, std::sync::atomic::Ordering::Relaxed);
+        self.total.store(total, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn inc(&self) {
+        self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> (&'static str, usize, usize, f32, f32) {
+        let stage = *self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let done = self.done.load(std::sync::atomic::Ordering::Relaxed);
+        let total = self.total.load(std::sync::atomic::Ordering::Relaxed);
+        let step = self.step_index.load(std::sync::atomic::Ordering::Relaxed).min(self.step_count);
+        let sub = if total > 0 { (done.min(total) as f32) / (total as f32) } else { 0.0 };
+        let frac = ((step as f32 + sub) / self.step_count as f32).clamp(0.0, 1.0);
+        (stage, done, total, frac, self.started.elapsed().as_secs_f32())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioSource {
+    File(String),
+    BankStream { bank: String, stream_index: usize, stream_name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LevelAudio {
+    pub label: String,
+    pub kind: &'static str,
+    pub source: AudioSource,
+}
+
+#[derive(Debug, Clone)]
+pub struct MusicEntry {
+    pub name: String,
+    pub sound_file: String,
+    pub bank_file: String,
+}
+
+pub fn load_music_map(source: &dyn crate::dat::relational::FileSource, schema: &crate::dat::schema::Schema, is_poe2: bool) -> HashMap<String, MusicEntry> {
+    let tables = crate::dat::relational::RelationalReader::new(source, schema, is_poe2);
+    let Some(music) = tables.table("Music").filter(|t| !t.fit.is_broken()) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for row in music.rows() {
+        let id = row.id();
+        if id.is_empty() {
+            continue;
+        }
+        map.insert(
+            id.to_ascii_lowercase(),
+            MusicEntry {
+                name: row.string("Name"),
+                sound_file: row.string("SoundFile"),
+                bank_file: row.string("BankFile"),
+            },
+        );
+    }
+    map
+}
+
+fn find_bank_path(index: &crate::bundles::index::Index, bank_name: &str) -> Option<String> {
+    let clean = bank_name.replace('\\', "/");
+    let file = clean.rsplit('/').next().unwrap_or(&clean);
+    for candidate in [format!("FMOD/Desktop/{file}"), format!("Audio/{clean}"), clean.clone()] {
+        if let Some(info) = crate::bundles::extract::find_file_info_by_path(index, &candidate) {
+            return Some(info.path.clone());
+        }
+    }
+    let suffix = format!("/{}", file.to_ascii_lowercase());
+    index
+        .files
+        .values()
+        .find(|f| f.path.to_ascii_lowercase().ends_with(&suffix) || f.path.eq_ignore_ascii_case(file))
+        .map(|f| f.path.clone())
+}
+
+fn find_audio_file(index: &crate::bundles::index::Index, path: &str) -> Option<String> {
+    let norm = links::normalize(path);
+    for candidate in [norm.clone(), format!("{norm}.ogg"), format!("{norm}.wav")] {
+        if let Some(info) = crate::bundles::extract::find_file_info_by_path(index, &candidate) {
+            return Some(info.path.clone());
+        }
+    }
+    None
+}
+
+fn match_bank_streams(bank_path: &str, bank_bytes: &[u8], hints: &[&str], max_streams: usize) -> Vec<(usize, String)> {
+    let Ok(info) = crate::parsers::fmod_bank::parse_bank_info(bank_bytes) else {
+        return Vec::new();
+    };
+    if info.streams.is_empty() {
+        return Vec::new();
+    }
+    let needles: Vec<String> = hints
+        .iter()
+        .map(|h| h.rsplit(['/', '\\']).next().unwrap_or(h))
+        .map(|h| h.strip_suffix(".ogg").or_else(|| h.strip_suffix(".wav")).unwrap_or(h).to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    let mut matched: Vec<(usize, String)> = Vec::new();
+    for (i, s) in info.streams.iter().enumerate() {
+        let lower = s.name.to_ascii_lowercase();
+        if needles.iter().any(|n| lower.contains(n.as_str()) || n.contains(lower.as_str())) {
+            matched.push((i, s.name.clone()));
+            if matched.len() >= max_streams {
+                return matched;
+            }
+        }
+    }
+    if matched.is_empty() {
+        // Split longer hint tokens (e.g. "clearfell", "encampment") when exact stem differs.
+        let tokens: Vec<String> = needles
+            .iter()
+            .flat_map(|n| n.split(['_', '-', ' ']))
+            .filter(|t| t.len() >= 4 && !matches!(*t, "town" | "area" | "part1" | "part2" | "ambient" | "music"))
+            .map(str::to_string)
+            .collect();
+        for (i, s) in info.streams.iter().enumerate() {
+            let lower = s.name.to_ascii_lowercase();
+            if tokens.iter().any(|t| lower.contains(t.as_str())) {
+                matched.push((i, s.name.clone()));
+                if matched.len() >= max_streams {
+                    return matched;
+                }
+            }
+        }
+    }
+    if matched.is_empty() && bank_path.to_ascii_lowercase().contains("music") {
+        for (i, s) in info.streams.iter().take(max_streams.min(3)).enumerate() {
+            matched.push((i, s.name.clone()));
+        }
+    }
+    matched
+}
+
+/// Resolves playable music and ambient sound tracks named by an area's `.env` file.
+pub fn resolve_level_audio(
+    env: &crate::parsers::env::Environment,
+    music_map: Option<&HashMap<String, MusicEntry>>,
+    index: &crate::bundles::index::Index,
+    read: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Vec<LevelAudio> {
+    let mut out = Vec::new();
+    if let Some(music_id) = env.audio.music.as_deref() {
+        if let Some(entry) = music_map.and_then(|m| m.get(&music_id.to_ascii_lowercase())) {
+            let label = if !entry.name.is_empty() { entry.name.clone() } else { music_id.to_string() };
+            if !entry.sound_file.is_empty() {
+                if let Some(found) = find_audio_file(index, &entry.sound_file) {
+                    out.push(LevelAudio { label: label.clone(), kind: "Music", source: AudioSource::File(found) });
+                } else if !entry.bank_file.is_empty() {
+                    if let Some(bank_path) = find_bank_path(index, &entry.bank_file) {
+                        if let Some(bytes) = read(&bank_path) {
+                            let streams = match_bank_streams(&bank_path, &bytes, &[&entry.sound_file, music_id], 4);
+                            for (idx, sname) in streams {
+                                let track_label = if streams_need_name(entry.name.as_str(), &sname) { format!("{label} — {sname}") } else { label.clone() };
+                                out.push(LevelAudio {
+                                    label: track_label,
+                                    kind: "Music",
+                                    source: AudioSource::BankStream { bank: bank_path.clone(), stream_index: idx, stream_name: sname },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(amb) = env.audio.ambient_sound.as_deref() {
+        let base = amb.rsplit(['/', '\\']).next().unwrap_or(amb);
+        if let Some(found) = find_audio_file(index, amb) {
+            out.push(LevelAudio { label: base.to_string(), kind: "Ambient", source: AudioSource::File(found) });
+        } else if let Some(bank_name) = env.audio.ambient_bank.as_deref() {
+            if let Some(bank_path) = find_bank_path(index, bank_name) {
+                if let Some(bytes) = read(&bank_path) {
+                    let streams = match_bank_streams(&bank_path, &bytes, &[amb, base], 5);
+                    for (idx, sname) in streams {
+                        out.push(LevelAudio {
+                            label: sname.clone(),
+                            kind: "Ambient",
+                            source: AudioSource::BankStream { bank: bank_path.clone(), stream_index: idx, stream_name: sname },
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn streams_need_name(entry_name: &str, stream_name: &str) -> bool {
+    !entry_name.is_empty() && !entry_name.eq_ignore_ascii_case(stream_name)
+}
+
 /// One file at a time, or many with each bundle read once.
 pub struct Files<'a> {
     pub one: &'a (dyn Fn(&str) -> Bytes + Sync),
     pub many: &'a (dyn Fn(&[String]) -> Vec<Bytes> + Sync),
+    pub progress: Option<&'a BuildProgress>,
 }
 
 /// Each placed tile's `.tgm` cells and where they sit in it, by tile.
@@ -65,12 +288,47 @@ pub struct Hideout {
     pub lighting: Option<Arc<Lighting>>,
     /// The point lights the objects stand with, which light the area when it has a `.env`.
     pub lights: usize,
+    /// How many placed `.hideout` decorations were added on top of the room.
+    pub decorations: usize,
     /// The quest flags the objects were drawn for, as a player holding them would see them.
     pub held: Vec<String>,
     /// The quest flags that show or hide its objects, in the order its objects name them.
     pub story_flags: Vec<String>,
     /// Each tile material's path as the game's files write it, by its key; the client names a material's shaders by the path as written.
     pub written: HashMap<String, String>,
+    /// Playable music and ambient tracks referenced by the area's `.env` file.
+    pub audio: Vec<LevelAudio>,
+    /// Per-tile highest ground Z fallback for 3D editor markers.
+    ground_z_tiles: HashMap<[i64; 2], f32>,
+    ground_z_default: f32,
+    /// Exact ground triangle heightmap so moved doodads hug terrain slopes in real time.
+    heights: Heights,
+    /// Local-space `(min, max)` mesh bounds for each built `.hideout` doodad slot (for 3D ray-OBB picking and wireframe highlights).
+    pub doodad_bounds: Vec<Option<([f32; 3], [f32; 3])>>,
+    /// `OuterBufferSize` in tiles from `master.tsi`; `.hideout` coordinates are shifted by `outer_buffer * 23` subtiles.
+    pub outer_buffer: i32,
+}
+
+impl Hideout {
+    /// Exact ground Z at world `(x, y)` (falls back to tile height / scene default off ground triangles).
+    pub fn ground_z(&self, xy: [f32; 2]) -> f32 {
+        if let Some(z) = self.heights.under(xy).first().copied() {
+            return z;
+        }
+        let cell = [(xy[0] / TILE).floor() as i64, (xy[1] / TILE).floor() as i64];
+        self.ground_z_tiles.get(&cell).copied().unwrap_or(self.ground_z_default)
+    }
+
+    pub fn center_world(&self) -> [f32; 3] {
+        match &self.scene {
+            Some(s) => [
+                (s.min[0] + s.max[0]) * 0.5,
+                (s.min[1] + s.max[1]) * 0.5,
+                self.ground_z([(s.min[0] + s.max[0]) * 0.5, (s.min[1] + s.max[1]) * 0.5]),
+            ],
+            None => [0.0, 0.0, self.ground_z_default],
+        }
+    }
 }
 
 /// A tile the tile set offers, with its weight for a random pick.
@@ -92,6 +350,7 @@ struct Plan {
     grounds: HashMap<String, FillGround>,
     fill: Option<FillLists>,
     looks: Looks,
+    outer_buffer: i32,
 }
 
 /// The materials a room's tiles are drawn with beyond what each tile names.
@@ -217,25 +476,53 @@ impl Lie {
 
 impl Hideout {
     /// The hideout whose `.hideout` decoration file is at `path`, built by its folder's `master.tsi`.
+    #[cfg(test)]
     pub fn load(path: &str, files: &Files) -> Self {
-        let name = (files.one)(path)
+        Self::load_with_catalog(path, None, files)
+    }
+
+    /// The hideout whose `.hideout` decoration file is at `path`, with its placed decorations resolved through `catalog`.
+    pub fn load_with_catalog(path: &str, catalog: Option<&crate::parsers::hideout::DoodadCatalog>, files: &Files) -> Self {
+        let parsed = (files.one)(path)
             .map(|b| crate::parsers::utils::decode_text_lossy(&b))
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok())
-            .and_then(|json| json["hideout_name"].as_str().map(str::to_string))
+            .and_then(|text| crate::parsers::hideout::parse(&text).ok());
+        let name = parsed
+            .as_ref()
+            .filter(|h| !h.hideout_name.is_empty())
+            .map(|h| h.hideout_name.clone())
             .unwrap_or_else(|| file_name(path));
         let folder = &path[..path.rfind('/').map_or(0, |i| i + 1)];
         let mut hideout = Hideout { name, ..Self::empty() };
         match Self::plan(&format!("{folder}master.tsi"), files, Room::First) {
-            Ok(plan) => hideout.lay_out(&plan, files),
+            Ok(plan) => hideout.lay_out_with_decorations(&plan, parsed.as_ref(), catalog, files),
             Err(why) => hideout.left_out.push(why),
         }
         hideout
     }
 
     /// The area whose room graph is at `graph`, named `name`, when the graph holds one room; `seeded` for an area outside a hideout, whose tiles the game draws at random.
+    #[cfg(test)]
     pub fn area(name: &str, graph: &str, env: &str, seeded: bool, held: &[String], files: &Files) -> Self {
+        Self::area_with_hideout(name, graph, env, seeded, held, None, None, files)
+    }
+
+    /// Same as [`Hideout::area`], optionally placing `.hideout` decorations resolved through `catalog`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn area_with_hideout(
+        name: &str,
+        graph: &str,
+        env: &str,
+        seeded: bool,
+        held: &[String],
+        decorations: Option<&crate::parsers::hideout::HideoutFile>,
+        catalog: Option<&crate::parsers::hideout::DoodadCatalog>,
+        files: &Files,
+    ) -> Self {
         let mut hideout = Hideout { name: name.to_string(), held: held.to_vec(), ..Self::empty() };
         if !env.is_empty() {
+            if let Some(p) = files.progress {
+                p.set_stage(0, "Loading lighting & sky", 1);
+            }
             hideout.env = Some(env.to_string());
             match Self::lighting(env, files, None) {
                 Ok((lighting, note)) => {
@@ -245,6 +532,9 @@ impl Hideout {
                 Err(why) => hideout.left_out.push(why),
             }
         }
+        if let Some(p) = files.progress {
+            p.set_stage(1, "Reading room tiles", 0);
+        }
         let text = (files.one)(graph).map(|b| crate::parsers::utils::decode_text_lossy(&b)).unwrap_or_default();
         let built = crate::parsers::level::parse_dgr(&text).map_err(|e| format!("The room graph cannot be read: {e}.")).and_then(|g| match g.nodes.as_slice() {
             [node] => Self::plan(&g.master, files, Room::Tagged(&node.name)),
@@ -252,7 +542,7 @@ impl Hideout {
         });
         match built {
             Ok(plan) => {
-                hideout.lay_out(&plan, files);
+                hideout.lay_out_with_decorations(&plan, decorations, catalog, files);
                 if seeded {
                     hideout.left_out.push(SEEDED.to_string());
                 }
@@ -264,8 +554,26 @@ impl Hideout {
 
     /// The area as the client's own generator laid it out, lit by its `.env`, its tiles drawn with the materials its room graph's `master.tsi` names.
     pub fn generated(name: &str, layout: &crate::level_gen::client::Layout, graph: &str, env: &str, held: &[String], files: &Files) -> Self {
+        Self::generated_with_hideout(name, layout, graph, env, held, None, None, files)
+    }
+
+    /// Same as [`Hideout::generated`], optionally placing `.hideout` decorations resolved through `catalog`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generated_with_hideout(
+        name: &str,
+        layout: &crate::level_gen::client::Layout,
+        graph: &str,
+        env: &str,
+        held: &[String],
+        decorations: Option<&crate::parsers::hideout::HideoutFile>,
+        catalog: Option<&crate::parsers::hideout::DoodadCatalog>,
+        files: &Files,
+    ) -> Self {
         let mut hideout = Hideout { name: name.to_string(), held: held.to_vec(), ..Self::empty() };
         if !env.is_empty() {
+            if let Some(p) = files.progress {
+                p.set_stage(0, "Loading lighting & sky", 1);
+            }
             hideout.env = Some(env.to_string());
             match Self::lighting(env, files, Some(&layout.heights)) {
                 Ok((lighting, note)) => {
@@ -274,6 +582,9 @@ impl Hideout {
                 }
                 Err(why) => hideout.left_out.push(why),
             }
+        }
+        if let Some(p) = files.progress {
+            p.set_stage(1, "Reading tile headers", 0);
         }
         let text = |p: &str| (files.one)(p).map(|b| crate::parsers::utils::decode_text_lossy(&b));
         let master = text(graph).and_then(|t| crate::parsers::level::parse_dgr(&t).ok()).map(|g| g.master);
@@ -311,7 +622,21 @@ impl Hideout {
             .filter_map(|t| Some(Placement { tile: *by_path.get(&t.path.to_ascii_lowercase())?, at: t.at.map(i64::from), lie: Lie::of_orientation(t.orientation), height: t.height }))
             .collect();
         let grounds = read_grounds(candidates.iter().flat_map(|c| c.header.fit.grounds.clone()).collect(), files);
-        hideout.build(&candidates, &placements, &Prop::of_layout(layout), files, &looks, &grounds);
+        let mut props = Prop::of_layout(layout);
+        if let Some(decorations) = decorations {
+            if let Some(catalog) = catalog.filter(|c| !c.is_empty()) {
+                // Client-generated layouts already include any OuterBufferSize border in their tile grid.
+                let (extra, unresolved) = Prop::of_hideout(decorations, catalog, 0);
+                hideout.decorations = extra.len();
+                props.extend(extra);
+                if unresolved > 0 {
+                    hideout.left_out.push(format!("{} could not be matched in HideoutDoodads.", counted(unresolved, "hideout decoration")));
+                }
+            } else if !decorations.doodads.is_empty() {
+                hideout.left_out.push("Hideout decorations are left out because the table schema is not loaded.".to_string());
+            }
+        }
+        hideout.build(&candidates, &placements, &props, files, &looks, &grounds);
         hideout
     }
 
@@ -332,14 +657,38 @@ impl Hideout {
     }
 
     fn lay_out(&mut self, plan: &Plan, files: &Files) {
+        self.lay_out_with_decorations(plan, None, None, files);
+    }
+
+    fn lay_out_with_decorations(
+        &mut self,
+        plan: &Plan,
+        decorations: Option<&crate::parsers::hideout::HideoutFile>,
+        catalog: Option<&crate::parsers::hideout::DoodadCatalog>,
+        files: &Files,
+    ) {
         self.room = Some(plan.room.clone());
+        self.outer_buffer = plan.outer_buffer;
         let placements = self.place(plan);
-        self.build(&plan.candidates, &placements, &Prop::of_room(&plan.arm), files, &plan.looks, &plan.grounds);
+        let mut props = Prop::of_room(&plan.arm);
+        if let Some(decorations) = decorations {
+            if let Some(catalog) = catalog.filter(|c| !c.is_empty()) {
+                let (extra, unresolved) = Prop::of_hideout(decorations, catalog, plan.outer_buffer);
+                self.decorations = extra.len();
+                props.extend(extra);
+                if unresolved > 0 {
+                    self.left_out.push(format!("{} could not be matched in HideoutDoodads.", counted(unresolved, "hideout decoration")));
+                }
+            } else if !decorations.doodads.is_empty() {
+                self.left_out.push("Hideout decorations are left out because the table schema is not loaded.".to_string());
+            }
+        }
+        self.build(&plan.candidates, &placements, &props, files, &plan.looks, &plan.grounds);
     }
 
     /// Nothing placed yet, for a note to go in.
     pub fn empty() -> Self {
-        Hideout { name: String::new(), room: None, scene: None, tiles: Vec::new(), objects: Vec::new(), effects: None, movers: None, graphics: Vec::new(), left_out: Vec::new(), env: None, lighting: None, lights: 0, held: Vec::new(), story_flags: Vec::new(), written: HashMap::new() }
+        Hideout { name: String::new(), room: None, scene: None, tiles: Vec::new(), objects: Vec::new(), effects: None, movers: None, graphics: Vec::new(), left_out: Vec::new(), env: None, lighting: None, lights: 0, decorations: 0, held: Vec::new(), story_flags: Vec::new(), written: HashMap::new(), audio: Vec::new(), ground_z_tiles: HashMap::new(), ground_z_default: 0.0, heights: Heights::default(), doodad_bounds: Vec::new(), outer_buffer: 0 }
     }
 
     /// The sun and sky the `.env` at `path` sets, with its cubemaps read, and a note when one of them cannot be.
@@ -452,7 +801,13 @@ impl Hideout {
         let mut named: Vec<String> = candidates.iter().flat_map(|c: &Candidate| c.header.fit.grounds.clone()).collect();
         named.extend(arm.grid.iter().flatten().filter_map(|slot| if let Slot::K(k) = slot { Some(k) } else { None }).flat_map(|k| k.corners.iter().filter_map(|c| c.ground.clone())));
         let grounds = read_grounds(named, files);
-        Ok(Plan { room, arm, candidates, tile_set: tile_set_len, grounds, fill, looks })
+        let outer_buffer = tsi
+            .entries
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("OuterBufferSize"))
+            .and_then(|e| e.value.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        Ok(Plan { room, arm, candidates, tile_set: tile_set_len, grounds, fill, looks, outer_buffer })
     }
 
     /// The tile for each of the room's slots and how it lies. A slot the client matches by key takes the first tile its index lists, since a hideout draws no random numbers; the cells of a plain slot go to the fill step, which in a hideout takes the first tile of the cell's ground list that fits.
@@ -532,7 +887,13 @@ impl Hideout {
 
     /// Reads every placed tile's cells and every object, once each, stands the objects on the tiles' ground and joins it all into one mesh.
     fn build(&mut self, candidates: &[Candidate], placements: &[Placement], props: &[Prop], files: &Files, looks: &Looks, grounds: &HashMap<String, FillGround>) {
+        if let Some(p) = files.progress {
+            p.set_stage(2, "Reading tile meshes", 0);
+        }
         let (cells, meshes) = self.read_cells(candidates, placements, files, looks, grounds);
+        if let Some(p) = files.progress {
+            p.set_stage(3, "Building terrain & height map", 0);
+        }
         let parts: Vec<Part> = lay(candidates, placements, &cells, &meshes).into_iter().map(|(_, mesh, m, o)| Part::flat(mesh, m, o)).collect();
         let ground = parts.iter().any(|p| p.mesh.triangle_count() > 0).then(|| {
             let mut ground = crate::ui::mesh_preview::assemble(&parts);
@@ -543,18 +904,36 @@ impl Hideout {
             self.left_out.push("The tiles placed here hold no ground of their own.".to_string());
         }
         let heights = Heights::new(ground.as_ref());
+        let mut z_sum = 0.0f32;
+        let mut z_count = 0usize;
+        for (&cell, tris) in &heights.cells {
+            if let Some(z) = tris.iter().map(|t| (t[0][2] + t[1][2] + t[2][2]) / 3.0).reduce(f32::min) {
+                self.ground_z_tiles.insert(cell, z);
+                z_sum += z;
+                z_count += 1;
+            }
+        }
+        if z_count > 0 {
+            self.ground_z_default = z_sum / z_count as f32;
+        }
         let mut empty = Vec::new();
         let props = self.judge(props, files);
         let props = self.expand(&props, files, &mut empty);
         let mut objects = self.read_objects(&props, files, &mut empty);
         self.note_empty(empty);
+        if let Some(p) = files.progress {
+            p.set_stage(5, "Assembling scene geometry", 0);
+        }
         let glows = effect_shapes(&mut objects, files);
         self.note_unshown_effects(&objects, &glows);
         let mut parts: Vec<Part> = ground.iter().map(|g| Part::flat(g, crate::ui::mesh_preview::UNTURNED, [0.0; 3])).collect();
         let mut uses: HashMap<&str, usize> = HashMap::new();
         let mut spots: HashMap<String, Vec<Spot>> = HashMap::new();
         let mut starts: HashMap<String, Vec<f64>> = HashMap::new();
-        let mut moving: Vec<(String, Spot, f64)> = Vec::new();
+        let mut moving: Vec<(String, Spot, f64, Option<usize>, [[f32; 3]; 3], [f32; 3])> = Vec::new();
+        let mut rigid_doodads: Vec<(String, Spot, usize, [[f32; 3]; 3], [f32; 3])> = Vec::new();
+        let max_doodad = props.iter().filter_map(|p| p.doodad_index).max().map_or(0, |m| m + 1);
+        let mut doodad_bounds: Vec<Option<([f32; 3], [f32; 3])>> = vec![None; max_doodad];
         let mut lights = Vec::new();
         for prop in &props {
             let key = prop.key();
@@ -562,15 +941,26 @@ impl Hideout {
             *uses.entry(&prop.object).or_default() += 1;
             let base = prop.height.unwrap_or_else(|| heights.at(prop.ground));
             let spot = Spot { linear: prop.linear, at: [prop.at[0], prop.at[1], base + prop.lift] };
+            if let (Some(idx), Some(mesh)) = (prop.doodad_index, &object.mesh) {
+                let (bmin, bmax) = transform_bounds(mesh.min, mesh.max, &prop.sub_linear, prop.sub_offset);
+                doodad_bounds[idx] = Some(match doodad_bounds[idx] {
+                    Some((cur_min, cur_max)) => (
+                        [cur_min[0].min(bmin[0]), cur_min[1].min(bmin[1]), cur_min[2].min(bmin[2])],
+                        [cur_max[0].max(bmax[0]), cur_max[1].max(bmax[1]), cur_max[2].max(bmax[2])],
+                    ),
+                    None => (bmin, bmax),
+                });
+            }
             let copies = spots.entry(key.clone()).or_default();
             let length = object.plays.as_ref().and_then(|(_, skeleton, clip)| skeleton.clips.get((*clip)?)).or_else(|| object.rig.as_ref().and_then(|r| r.skeleton.clips.get(r.clip))).map_or(0.0, |c| c.seconds() as f64);
             // The game draws each copy's start at random; the copies here take points of their own along the clip.
             let start = if object.random_start { ((copies.len() + 1) as f64 * 0.618_033_988_75).fract() * length } else { 0.0 };
             copies.push(spot);
             starts.entry(key.clone()).or_default().push(start);
-            match (&object.mesh, &object.rig) {
-                (Some(_), Some(_)) => moving.push((key, spot, start)),
-                (Some(mesh), None) => parts.push(Part { mesh, linear: spot.linear, at: spot.at }),
+            match (&object.mesh, &object.rig, prop.doodad_index) {
+                (Some(_), Some(_), didx) => moving.push((key, spot, start, didx, prop.sub_linear, prop.sub_offset)),
+                (Some(_), None, Some(didx)) => rigid_doodads.push((key, spot, didx, prop.sub_linear, prop.sub_offset)),
+                (Some(mesh), None, None) => parts.push(Part { mesh, linear: spot.linear, at: spot.at }),
                 _ => {}
             }
             if !prop.dark {
@@ -580,19 +970,34 @@ impl Hideout {
         let from: usize = parts.iter().map(|p| p.mesh.positions.len()).sum();
         let mut rig = crate::ui::mesh_preview::Rig { from, bind: Vec::new(), skin: Vec::new() };
         let mut kinds: Vec<(String, Mover)> = Vec::new();
+        let mut rigid_slots: Vec<RigidSlot> = Vec::with_capacity(rigid_doodads.len());
         let mut matrices = 0;
-        for (key, spot, start) in &moving {
+        for (key, spot, start, didx, sub_linear, sub_offset) in &moving {
             let object = &objects[key];
             let (Some(mesh), Some(object_rig)) = (&object.mesh, &object.rig) else { continue };
             parts.push(Part { mesh, linear: spot.linear, at: spot.at });
             rig.bind.extend_from_slice(&object_rig.bind);
             rig.skin.extend(object_rig.skin.iter().map(|skin| packed_skin(matrices, mirrors(&spot.linear), skin)));
-            let copy = (*spot, *start, matrices);
+            let copy = MoverCopy { spot: *spot, start: *start, first: matrices, doodad_index: *didx, sub_linear: *sub_linear, sub_offset: *sub_offset };
             matrices += object_rig.skeleton.bind.len();
             match kinds.iter_mut().find(|(k, _)| k == key) {
                 Some((_, kind)) => kind.copies.push(copy),
                 None => kinds.push((key.clone(), Mover { skeleton: object_rig.skeleton.clone(), clip: object_rig.clip, looping: object_rig.looping, copies: vec![copy] })),
             }
+        }
+        // Static hideout decorations each get 1 GPU palette matrix so move/rotate/flip/delete update at 60 FPS without rebuilding.
+        for (key, spot, didx, sub_linear, sub_offset) in &rigid_doodads {
+            let object = &objects[key];
+            let Some(mesh) = &object.mesh else { continue };
+            parts.push(Part { mesh, linear: spot.linear, at: spot.at });
+            rig.bind.reserve(mesh.positions.len() * 12);
+            for ((p, n), t) in mesh.positions.iter().zip(&mesh.normals).zip(&mesh.tangents) {
+                rig.bind.extend_from_slice(&[p[0], p[1], p[2], 0.0, n[0], n[1], n[2], 0.0, t[0], t[1], t[2], t[3]]);
+            }
+            let packed = packed_skin(matrices, mirrors(&spot.linear), &([0, 0, 0, 0], [255, 0, 0, 0]));
+            rig.skin.resize(rig.skin.len() + mesh.positions.len(), packed);
+            rigid_slots.push(RigidSlot { spot: *spot, matrix: matrices, doodad_index: *didx, sub_linear: *sub_linear, sub_offset: *sub_offset });
+            matrices += 1;
         }
         let random: Vec<String> = {
             let mut names: Vec<String> = objects.iter().filter(|(_, o)| o.random_start && (o.rig.is_some() || o.plays.is_some())).map(|(k, _)| file_name(object_of(k))).collect();
@@ -607,13 +1012,15 @@ impl Hideout {
         if let Some(lighting) = self.lighting.as_mut().and_then(Arc::get_mut) {
             lighting.lights = lights;
         }
+        self.heights = heights;
+        self.doodad_bounds = doodad_bounds;
         self.objects = uses.into_iter().map(|(p, n)| (p.to_string(), n)).collect();
         self.objects.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut joined = (parts.len() > 1 || !moving.is_empty()).then(|| crate::ui::mesh_preview::assemble(&parts));
+        let mut joined = (parts.len() > 1 || !moving.is_empty() || !rigid_slots.is_empty()).then(|| crate::ui::mesh_preview::assemble(&parts));
         drop(parts);
-        if let Some(scene) = joined.as_mut().filter(|_| !kinds.is_empty()) {
+        if let Some(scene) = joined.as_mut().filter(|_| !kinds.is_empty() || !rigid_slots.is_empty()) {
             scene.rig = Some(Arc::new(rig));
-            self.movers = Some(Movers { kinds: kinds.into_iter().map(|(_, k)| k).collect(), matrices });
+            self.movers = Some(Movers { kinds: kinds.into_iter().map(|(_, k)| k).collect(), rigid: rigid_slots, matrices });
         }
         self.scene = joined.or(ground);
         self.note_untextured(files);
@@ -673,7 +1080,19 @@ impl Hideout {
         for prop in props {
             wanted.entry(prop.key()).or_insert((prop.object.as_str(), prop.script.as_deref()));
         }
-        let read: Vec<(String, &str, Option<Object>)> = wanted.into_par_iter().map(|(key, (path, script))| (key, path, read_object(path, script, files))).collect();
+        if let Some(p) = files.progress {
+            p.set_stage(4, "Loading level objects", wanted.len());
+        }
+        let read: Vec<(String, &str, Option<Object>)> = wanted
+            .into_par_iter()
+            .map(|(key, (path, script))| {
+                let obj = read_object(path, script, files);
+                if let Some(p) = files.progress {
+                    p.inc();
+                }
+                (key, path, obj)
+            })
+            .collect();
         let mut objects = HashMap::new();
         let mut unfound = std::collections::BTreeSet::new();
         for (key, path, mesh) in read {
@@ -794,7 +1213,7 @@ impl Hideout {
     }
 
     fn note_untextured(&mut self, files: &Files) {
-        use crate::ui::material_viewer::{is_depth_override, is_minimap_only, is_shadow_only, is_untextured, is_water};
+        use crate::ui::material_viewer::{graph_colour_texture, graph_paths, is_depth_override, is_minimap_only, is_shadow_only, is_transparent_mask, is_untextured, is_water, is_water_path};
         let Some(scene) = self.scene.as_ref() else { return };
         let mut paths: Vec<String> = scene.materials.iter().flatten().cloned().collect();
         paths.sort();
@@ -804,11 +1223,12 @@ impl Hideout {
             serde_json::from_str(&text[text.find('{')?..]).ok()
         };
         let graph_blend = |graph: &str| (files.one)(graph).and_then(json).and_then(|g| g["overriden_blend_mode"].as_str().map(str::to_string));
+        let graph_has_colour = |doc: &serde_json::Value| graph_paths(doc).iter().any(|g| (files.one)(g).and_then(json).and_then(|gd| graph_colour_texture(&gd)).is_some());
         let mut named: Vec<String> = paths
             .iter()
             .zip((files.many)(&paths))
             .filter_map(|(path, bytes)| Some((path, json(bytes?)?)))
-            .filter(|(_, doc)| is_untextured(doc) && !is_shadow_only(doc) && !is_minimap_only(doc) && !is_water(doc, graph_blend) && !is_depth_override(doc, graph_blend))
+            .filter(|(path, doc)| is_untextured(doc) && !graph_has_colour(doc) && !is_water_path(path) && !is_shadow_only(doc) && !is_minimap_only(doc) && !is_transparent_mask(doc) && !is_water(doc, graph_blend) && !is_depth_override(doc, graph_blend))
             .map(|(path, _)| file_name(path))
             .collect();
         if named.is_empty() {
@@ -893,6 +1313,9 @@ impl Hideout {
         let mut paths: Vec<String> = graphics.values().chain(piece_graphics.values()).flat_map(|g| g.cells.iter().map(|c| c.path.clone())).collect();
         paths.sort();
         paths.dedup();
+        if let Some(p) = files.progress {
+            p.set_stage(2, "Reading tile meshes", paths.len());
+        }
         let mut bytes = (files.many)(&paths);
         // A tile one cell across often keeps that cell under the bare root name, and from version 15 every tile keeps all its cells there, laid out from its south-west corner.
         let bare: Vec<(usize, String)> = bytes.iter().enumerate().filter(|(_, b)| b.is_none()).filter_map(|(i, _)| Some((i, format!("{}.tgm", paths[i].strip_suffix("_c1r1.tgm")?)))).collect();
@@ -1090,6 +1513,8 @@ fn graphics_of(tgt: &str, files: &Files) -> Result<Graphics, String> {
 }
 
 /// Something standing in the room: the object drawn, where its origin sits in world units, its turn and size, rows first, and how far above its base it stands. The base is the height the room gives the set it belongs to, else the ground at `ground`, the set's spot.
+const IDENTITY_3X3: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
 #[derive(Clone)]
 struct Prop {
     object: String,
@@ -1104,6 +1529,11 @@ struct Prop {
     dark: bool,
     /// What its scripts change in its effects and lights, which makes it an object of its own.
     script: Option<Arc<Script>>,
+    /// Index into `HideoutFile::doodads` for editable `.hideout` decorations.
+    doodad_index: Option<usize>,
+    /// Child transform relative to the parent `.hideout` doodad (identity unless expanded from an `AOSet`).
+    sub_linear: [[f32; 3]; 3],
+    sub_offset: [f32; 3],
 }
 
 /// The effect packs an object's scripts add and stop, the state they set its lights to, and the clip they leave it in.
@@ -1130,7 +1560,7 @@ impl Prop {
                     _ => about_z(d.radians1),
                 };
                 // An object off the plain ground (on a bank, across a river, in the air) keeps its height in the room.
-                Prop { object: links::normalize(&d.ao_file), kind: Some(d.stub.clone()).filter(|k| !k.is_empty()), at, ground: at, height: d.floats.first().copied(), lift: 0.0, linear: turn.map(|row| row.map(|v| v * d.scale)), dark: false, script: None }
+                Prop { object: links::normalize(&d.ao_file), kind: Some(d.stub.clone()).filter(|k| !k.is_empty()), at, ground: at, height: d.floats.first().copied(), lift: 0.0, linear: turn.map(|row| row.map(|v| v * d.scale)), dark: false, script: None, doodad_index: None, sub_linear: IDENTITY_3X3, sub_offset: [0.0; 3] }
             })
             .collect()
     }
@@ -1141,9 +1571,51 @@ impl Prop {
         placed
             .map(|o| {
                 let turn = o.lean.map_or_else(|| about_z(o.angle), rotation);
-                Prop { object: links::normalize(&o.object), kind: Some(o.kind.clone()), at: o.at, ground: o.at, height: o.height, lift: 0.0, linear: turn.map(|row| row.map(|v| v * o.scale)), dark: false, script: None }
+                Prop { object: links::normalize(&o.object), kind: Some(o.kind.clone()), at: o.at, ground: o.at, height: o.height, lift: 0.0, linear: turn.map(|row| row.map(|v| v * o.scale)), dark: false, script: None, doodad_index: None, sub_linear: IDENTITY_3X3, sub_offset: [0.0; 3] }
             })
             .collect()
+    }
+
+    /// Placed decorations from a `.hideout` file, resolved against `HideoutDoodads`.
+    fn of_hideout(
+        hideout: &crate::parsers::hideout::HideoutFile,
+        catalog: &crate::parsers::hideout::DoodadCatalog,
+        outer_buffer: i32,
+    ) -> (Vec<Prop>, usize) {
+        let mut props = Vec::with_capacity(hideout.doodads.len());
+        let mut unresolved = 0usize;
+        let offset = outer_buffer * STEPS as i32;
+        for (idx, d) in hideout.doodads.iter().enumerate() {
+            let Some(asset) = catalog.resolve(d) else {
+                unresolved += 1;
+                continue;
+            };
+            let Some(object) = asset.object_for_variation(d.variation()) else {
+                unresolved += 1;
+                continue;
+            };
+            let object = links::normalize(object);
+            if is_marker(&object, "") {
+                continue;
+            }
+            let at = [(d.x - offset) as f32 * TILE / STEPS, (d.y - offset) as f32 * TILE / STEPS];
+            let turn = about_z_flipped(d.angle_radians(), d.flipped());
+            props.push(Prop {
+                object,
+                kind: None,
+                at,
+                ground: at,
+                height: None,
+                lift: 0.0,
+                linear: turn,
+                dark: false,
+                script: None,
+                doodad_index: Some(idx),
+                sub_linear: IDENTITY_3X3,
+                sub_offset: [0.0; 3],
+            });
+        }
+        (props, unresolved)
     }
 
     /// The same prop drawn as `object`, moved by `offset` in its own frame, then turned about its up axis by `angle` and sized by `scale`.
@@ -1158,7 +1630,22 @@ impl Prop {
     fn holding(&self, object: &str, offset: [f32; 3], angle: f32, scale: f32) -> Prop {
         let [x, y, z] = apply(&self.linear, offset);
         let inner = about_z(angle).map(|row| row.map(|v| v * scale));
-        Prop { object: object.to_string(), kind: self.kind.clone(), at: [self.at[0] + x, self.at[1] + y], ground: self.ground, height: self.height, lift: self.lift + z, linear: product(&self.linear, &inner), dark: self.dark, script: None }
+        let sub_off_delta = apply(&self.sub_linear, offset);
+        let sub_offset = [self.sub_offset[0] + sub_off_delta[0], self.sub_offset[1] + sub_off_delta[1], self.sub_offset[2] + sub_off_delta[2]];
+        Prop {
+            object: object.to_string(),
+            kind: self.kind.clone(),
+            at: [self.at[0] + x, self.at[1] + y],
+            ground: self.ground,
+            height: self.height,
+            lift: self.lift + z,
+            linear: product(&self.linear, &inner),
+            dark: self.dark,
+            script: None,
+            doodad_index: self.doodad_index,
+            sub_linear: product(&self.sub_linear, &inner),
+            sub_offset,
+        }
     }
 }
 
@@ -1175,6 +1662,34 @@ fn rotation([x, y, z, w]: [f32; 4]) -> [[f32; 3]; 3] {
 fn about_z(angle: f32) -> [[f32; 3]; 3] {
     let (sin, cos) = angle.sin_cos();
     [[cos, -sin, 0.0], [sin, cos, 0.0], [0.0, 0.0, 1.0]]
+}
+
+fn about_z_flipped(angle: f32, flipped: bool) -> [[f32; 3]; 3] {
+    let mut m = about_z(angle);
+    if flipped {
+        for row in &mut m {
+            row[0] = -row[0];
+        }
+    }
+    m
+}
+
+fn transform_bounds(min: [f32; 3], max: [f32; 3], linear: &[[f32; 3]; 3], offset: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for &x in &[min[0], max[0]] {
+        for &y in &[min[1], max[1]] {
+            for &z in &[min[2], max[2]] {
+                let p = apply(linear, [x, y, z]);
+                for k in 0..3 {
+                    let v = p[k] + offset[k];
+                    lo[k] = lo[k].min(v);
+                    hi[k] = hi[k].max(v);
+                }
+            }
+        }
+    }
+    (lo, hi)
 }
 
 fn apply(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
@@ -1243,7 +1758,8 @@ impl Look {
 
 /// Editor markers and blockers, which the game does not draw, and the spots where a player's portal opens, which stay empty until one does.
 fn is_marker(object: &str, kind: &str) -> bool {
-    object.to_ascii_lowercase().contains("/doodads/tools/") || kind.ends_with("Invisible") || kind.ends_with("/TownPortal")
+    let lower = object.to_ascii_lowercase();
+    lower.contains("/doodads/tools/") || lower.contains("transitionblock") || kind.ends_with("Invisible") || kind.ends_with("/TownPortal")
 }
 
 /// An object as it stands in the level: its mesh without bones, the effects it plays on its skeleton in its clip, and its lights in its own space.
@@ -1267,7 +1783,7 @@ fn read_object(path: &str, script: Option<&Script>, files: &Files) -> Option<Obj
     let mut loader = |p: &str| (files.one)(p);
     let none = Script::default();
     let script = script.unwrap_or(&none);
-    let lights = lights_of(&crate::ui::animated_object_viewer::chain(path, &mut loader), script.light_state.as_deref());
+    let lights = lights_with_attached(path, script.light_state.as_deref(), &mut loader);
     let Some(object) = crate::ui::animated_object_viewer::AnimatedObject::load_playing(path, None, &script.packs, &mut loader) else {
         return (!lights.is_empty()).then_some(Object { mesh: None, plays: None, rig: None, random_start: false, hold: false, looping: true, unfound_clip: false, lights });
     };
@@ -1334,10 +1850,28 @@ fn randomises_start(path: &str, loader: &mut crate::ui::object_viewer::Loader<'_
     chain.iter().rev().find_map(|(_, doc)| doc.components.iter().filter(|c| c.name == "AnimationController").find_map(|c| c.props.iter().find(|p| p.key == "randomise_start_position").map(|p| p.value.trim() == "true"))).unwrap_or(false)
 }
 
-/// The objects of a level whose meshes move, each copy's bone matrices worked out for a moment.
+/// Realtime per-doodad transform override fed to the GPU matrix palette (`None` = deleted).
+#[derive(Clone, Copy, Debug)]
+pub struct DoodadTransform {
+    pub at: [f32; 3],
+    pub angle: f32,
+    pub flipped: bool,
+}
+
+/// The objects of a level whose meshes move or transform live on the GPU, each copy's matrices worked out for a moment.
 pub struct Movers {
     kinds: Vec<Mover>,
+    rigid: Vec<RigidSlot>,
     matrices: usize,
+}
+
+struct MoverCopy {
+    spot: Spot,
+    start: f64,
+    first: usize,
+    doodad_index: Option<usize>,
+    sub_linear: [[f32; 3]; 3],
+    sub_offset: [f32; 3],
 }
 
 /// One object that moves, with each copy: where it stands, how far into its clip it started, and its first palette matrix.
@@ -1345,19 +1879,57 @@ struct Mover {
     skeleton: Arc<Skeleton>,
     clip: usize,
     looping: bool,
-    copies: Vec<(Spot, f64, usize)>,
+    copies: Vec<MoverCopy>,
+}
+
+/// One static editable `.hideout` doodad mesh with a single GPU palette matrix for 60 FPS live edits.
+struct RigidSlot {
+    spot: Spot,
+    matrix: usize,
+    doodad_index: usize,
+    sub_linear: [[f32; 3]; 3],
+    sub_offset: [f32; 3],
+}
+
+fn resolve_doodad_spot(
+    default_spot: Spot,
+    doodad_index: Option<usize>,
+    sub_linear: &[[f32; 3]; 3],
+    sub_offset: [f32; 3],
+    overrides: Option<&[Option<DoodadTransform>]>,
+) -> Option<Spot> {
+    let (Some(idx), Some(ovr)) = (doodad_index, overrides) else {
+        return Some(default_spot);
+    };
+    match ovr.get(idx) {
+        Some(Some(tr)) => {
+            let parent = about_z_flipped(tr.angle, tr.flipped);
+            let linear = product(&parent, sub_linear);
+            let off = apply(&parent, sub_offset);
+            Some(Spot { linear, at: [tr.at[0] + off[0], tr.at[1] + off[1], tr.at[2] + off[2]] })
+        }
+        Some(None) => None,
+        None => Some(default_spot),
+    }
 }
 
 impl Movers {
-    /// Every copy's bone matrices `t` seconds after the level was laid out, twelve floats each: the three rows that carry a bind-pose point to where it stands.
-    pub fn palette(&self, t: f64) -> Vec<f32> {
+    pub fn has_animation(&self) -> bool {
+        !self.kinds.is_empty()
+    }
+
+    /// Every copy's bone and rigid matrices `t` seconds after the level was laid out, with optional realtime hideout edits.
+    pub fn palette(&self, t: f64, overrides: Option<&[Option<DoodadTransform>]>) -> Vec<f32> {
         let mut out = vec![0.0; self.matrices * 12];
         for kind in &self.kinds {
             let Some(clip) = kind.skeleton.clips.get(kind.clip) else { continue };
             let seconds = clip.seconds() as f64;
             let mut posed: Vec<(u64, Vec<crate::parsers::model::pose::Mat4>)> = Vec::new();
-            for (spot, start, first) in &kind.copies {
-                let s = t + start;
+            for copy in &kind.copies {
+                let Some(spot) = resolve_doodad_spot(copy.spot, copy.doodad_index, &copy.sub_linear, copy.sub_offset, overrides) else {
+                    continue;
+                };
+                let s = t + copy.start;
                 let s = if kind.looping { s.rem_euclid(seconds) } else { s.clamp(0.0, seconds) };
                 let frame = s as f32 * clip.fps;
                 let at = match posed.iter().position(|(f, _)| *f == frame.to_bits() as u64) {
@@ -1369,7 +1941,7 @@ impl Movers {
                 };
                 for (b, m) in posed[at].1.iter().enumerate() {
                     let point: [[f32; 4]; 3] = std::array::from_fn(|j| [m[0][j], m[1][j], m[2][j], m[3][j]]);
-                    let slot = &mut out[(first + b) * 12..(first + b + 1) * 12];
+                    let slot = &mut out[(copy.first + b) * 12..(copy.first + b + 1) * 12];
                     for k in 0..3 {
                         let row: [f32; 4] = std::array::from_fn(|c| (0..3).map(|j| spot.linear[k][j] * point[j][c]).sum::<f32>() + if c == 3 { spot.at[k] } else { 0.0 });
                         slot[k * 4..k * 4 + 4].copy_from_slice(&row);
@@ -1377,8 +1949,60 @@ impl Movers {
                 }
             }
         }
+        for r in &self.rigid {
+            let Some(spot) = resolve_doodad_spot(r.spot, Some(r.doodad_index), &r.sub_linear, r.sub_offset, overrides) else {
+                continue;
+            };
+            let slot = &mut out[r.matrix * 12..(r.matrix + 1) * 12];
+            for k in 0..3 {
+                slot[k * 4] = spot.linear[k][0];
+                slot[k * 4 + 1] = spot.linear[k][1];
+                slot[k * 4 + 2] = spot.linear[k][2];
+                slot[k * 4 + 3] = spot.at[k];
+            }
+        }
         out
     }
+}
+
+/// Point lights on `path` and any `AttachedAnimatedObject` children (e.g. brazier flames carrying their own `Lights` block).
+fn lights_with_attached(path: &str, state: Option<&str>, loader: &mut crate::ui::object_viewer::Loader<'_>) -> Vec<PointLight> {
+    fn visit(path: &str, state: Option<&str>, loader: &mut crate::ui::object_viewer::Loader<'_>, depth: u8, out: &mut Vec<PointLight>) {
+        if depth > 3 {
+            return;
+        }
+        let chain = crate::ui::animated_object_viewer::chain(path, loader);
+        out.extend(lights_of(&chain, state));
+        let mut attached: Vec<String> = Vec::new();
+        for (_, doc) in &chain {
+            let inherited = attached.len();
+            let mut clear = false;
+            for prop in doc.components.iter().filter(|c| c.name == "AttachedAnimatedObject").flat_map(|c| &c.props) {
+                let value = prop.value.trim().trim_matches('"');
+                match prop.key.as_str() {
+                    "attached_object" => {
+                        if let Some((_, child)) = value.split_once(char::is_whitespace) {
+                            let child = links::normalize(child.trim());
+                            if !child.is_empty() {
+                                attached.push(child);
+                            }
+                        }
+                    }
+                    "clear_inherited_attached_objects" => clear = value == "true" || value == "1",
+                    _ => {}
+                }
+            }
+            if clear {
+                attached.drain(..inherited);
+            }
+        }
+        for child in attached {
+            visit(&child, state, loader, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    visit(path, state, loader, 0, &mut out);
+    out
 }
 
 /// The point lights in the nearest `Lights` block of an object's chain, each in the state `state` names where it has one, else as its unnamed state sets it, which is the state it starts in, else its first.
@@ -1618,6 +2242,7 @@ fn effect_shapes(objects: &mut HashMap<String, Object>, files: &Files) -> Vec<(S
 }
 
 /// The ground's triangles by the tile they reach, to stand objects on.
+#[derive(Default)]
 struct Heights {
     cells: HashMap<[i64; 2], Vec<[[f32; 3]; 3]>>,
 }
@@ -1722,21 +2347,77 @@ fn file_name(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
+pub struct AudioViewState<'a> {
+    pub playing: Option<&'a AudioSource>,
+    pub decoding: Option<&'a AudioSource>,
+    pub looping: bool,
+    pub show_title: bool,
+}
+
+#[derive(Default)]
+pub struct HideoutAction {
+    pub opened: Option<String>,
+    pub play_audio: Option<AudioSource>,
+    pub stop_audio: bool,
+    pub toggle_loop: bool,
+}
+
 pub struct HideoutViewer;
 
 impl HideoutViewer {
-    /// The ground in the 3D preview beside what was placed and left out; returns a clicked file.
-    pub fn show(ui: &mut egui::Ui, id: u64, hideout: &Hideout, preview: &mut MeshPreviewState, materials: &crate::ui::mesh_preview::Materials, wanted: &mut Vec<String>) -> Option<String> {
-        let mut opened = None;
-        egui::SidePanel::left(egui::Id::new(("hideout_details", id))).resizable(true).default_width(300.0).show_inside(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt(("hideout_details_scroll", id)).show(ui, |ui| Self::details(ui, id, hideout, &mut opened));
+    /// The ground in the 3D preview beside what was placed and left out; returns actions requested by clicks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        ui: &mut egui::Ui,
+        id: u64,
+        hideout: &Hideout,
+        preview: &mut MeshPreviewState,
+        materials: &crate::ui::mesh_preview::Materials,
+        wanted: &mut Vec<String>,
+        audio: &AudioViewState<'_>,
+        updating: Option<&BuildProgress>,
+        mut editor: Option<(&mut crate::ui::hideout_editor::HideoutEditor, Option<&crate::parsers::hideout::DoodadCatalog>)>,
+    ) -> HideoutAction {
+        let mut action = HideoutAction::default();
+        let center_world = hideout.center_world();
+        let outer_buffer = hideout.outer_buffer;
+        egui::SidePanel::left(egui::Id::new(("hideout_details", id))).resizable(true).default_width(290.0).width_range(220.0..=440.0).show_inside(ui, |ui| {
+            if let Some((ed, catalog)) = editor.as_mut() {
+                ed.show_panel(ui, *catalog, center_world, outer_buffer);
+            } else {
+                egui::ScrollArea::vertical().id_salt(("hideout_details_scroll", id)).show(ui, |ui| {
+                    Self::details(ui, id, hideout, preview.game_shaders, audio, &mut action);
+                });
+            }
         });
+        if let Some(progress) = updating {
+            let dark = ui.visuals().dark_mode;
+            let (stage, done, total, frac, elapsed) = progress.snapshot();
+            let heading = if total > 0 { format!("Updating scene — {stage} ({done} / {total})") } else { format!("Updating scene — {stage}") };
+            egui::Frame::none()
+                .fill(if dark { Color32::from_rgb(20, 28, 42) } else { Color32::from_rgb(236, 244, 255) })
+                .stroke(egui::Stroke::new(1.0_f32, if dark { Color32::from_rgb(56, 120, 180) } else { Color32::from_rgb(147, 197, 253) }))
+                .rounding(egui::Rounding::same(5.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(heading).small().strong());
+                        ui.add_space(8.0);
+                        ui.add(egui::ProgressBar::new(frac).desired_width(140.0).show_percentage());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{:.1} s", elapsed)).small().weak());
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
         // Clips and effects run from when the level is first shown, so a clip that plays once is seen playing.
         let now = ui.input(|i| i.time);
         let shown_at = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::new(("level_shown_at", id)), || now));
         let t = now - shown_at;
         let frame = hideout.effects.as_ref().map(|effects| effects.frame(t));
-        let palette = hideout.movers.as_ref().map(|movers| movers.palette(t));
+        let overrides = editor.as_ref().and_then(|(ed, _)| ed.gpu_overrides(outer_buffer, &|xy| hideout.ground_z(xy)));
+        let palette = hideout.movers.as_ref().map(|movers| movers.palette(t, overrides.as_deref()));
         let motion = (frame.is_some() || palette.is_some()).then(|| crate::ui::mesh_preview::Motion {
             posed: None,
             joints: &[],
@@ -1746,76 +2427,248 @@ impl HideoutViewer {
             bounds: None,
             palette: palette.as_deref(),
         });
-        if motion.is_some() {
+        let animating = frame.is_some() || hideout.movers.as_ref().is_some_and(Movers::has_animation);
+        if animating {
             ui.ctx().request_repaint();
         }
         match &hideout.scene {
-            Some(scene) => MeshPreview::show_posed(ui, id, scene, motion.as_ref(), hideout.lighting.as_ref(), preview, materials, wanted),
+            Some(scene) => {
+                if let Some((ed, catalog)) = editor {
+                    let markers = ed.markers(outer_buffer, &hideout.doodad_bounds, &|xy| hideout.ground_z(xy));
+                    let overlay = crate::ui::mesh_preview::EditorOverlay {
+                        markers: &markers,
+                        show_unselected_markers: ed.show_markers,
+                        placing: ed.placing_hud_info(),
+                        selected: ed.selected_hud_info(catalog),
+                        moving_selected: ed.moving_selected,
+                        default_z: hideout.ground_z_default,
+                    };
+                    let ev = MeshPreview::show_posed_with_overlay(ui, id, scene, motion.as_ref(), hideout.lighting.as_ref(), preview, materials, wanted, Some(&overlay));
+                    ed.apply_overlay_event(&ev, catalog, outer_buffer);
+                } else {
+                    MeshPreview::show_posed(ui, id, scene, motion.as_ref(), hideout.lighting.as_ref(), preview, materials, wanted);
+                }
+            }
             None => {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Nothing to draw.").weak());
             }
         }
-        opened
+        action
     }
 
-    fn details(ui: &mut egui::Ui, id: u64, hideout: &Hideout, opened: &mut Option<String>) {
-        ui.strong(&hideout.name);
-        if let Some(room) = &hideout.room {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Room").weak());
-                links::labelled_link(ui, &file_name(room), room, opened);
-            });
-        }
-        if let Some(env) = &hideout.env {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Light").weak());
-                links::labelled_link(ui, &file_name(env), env, opened);
-            });
-        }
-        for path in &hideout.graphics {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Graphics").weak());
-                links::labelled_link(ui, &file_name(path), path, opened);
-            });
-        }
-        ui.add_space(6.0);
-        if hideout.room.is_some() {
-            let placed: usize = hideout.tiles.iter().map(|(_, n)| n).sum();
-            egui::CollapsingHeader::new(format!("{} in {}", counted(hideout.tiles.len(), "tile"), counted(placed, "slot"))).id_salt(("hideout_tiles", id)).default_open(hideout.tiles.len() <= 8).show(ui, |ui| {
-                for (path, uses) in &hideout.tiles {
+    fn details(ui: &mut egui::Ui, id: u64, hideout: &Hideout, game_shaders_on: bool, audio: &AudioViewState<'_>, action: &mut HideoutAction) {
+        let dark = ui.visuals().dark_mode;
+        let card_fill = if dark { Color32::from_rgb(24, 24, 30) } else { Color32::from_rgb(244, 245, 249) };
+        let card_stroke = egui::Stroke::new(1.0_f32, if dark { Color32::from_rgb(44, 44, 54) } else { Color32::from_rgb(218, 221, 230) });
+        let chip_fill = if dark { Color32::from_rgb(33, 34, 43) } else { Color32::from_rgb(232, 235, 243) };
+        let muted = if dark { Color32::from_rgb(142, 144, 156) } else { Color32::from_rgb(104, 108, 120) };
+        let card = |ui: &mut egui::Ui, body: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::Frame::none()
+                .fill(card_fill)
+                .stroke(card_stroke)
+                .rounding(egui::Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    body(ui);
+                });
+        };
+        let stat_chip = |ui: &mut egui::Ui, label: &str, value: String, tip: Option<&str>| {
+            let resp = egui::Frame::none()
+                .fill(chip_fill)
+                .rounding(egui::Rounding::same(4.0))
+                .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.add_sized([32.0, 16.0], egui::Label::new(RichText::new(format!("{uses}×")).weak().small()));
-                        links::labelled_link(ui, &file_name(path), path, opened);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new(value).small().strong());
+                        ui.label(RichText::new(label).small().color(muted));
+                    });
+                })
+                .response;
+            if let Some(tip) = tip {
+                resp.on_hover_text(tip);
+            }
+        };
+
+        ui.add_space(4.0);
+        if audio.show_title && !hideout.name.is_empty() {
+            ui.strong(&hideout.name);
+            ui.add_space(4.0);
+        }
+
+        // Compact overview stat chips.
+        let shading = hideout.lighting.as_ref().and_then(|l| l.game.get());
+        let shader_count = shading.map_or(0, |s| if s.pipelines.is_empty() { 0 } else { s.drawn() });
+        let placed_objects: usize = hideout.objects.iter().map(|(_, n)| *n).sum();
+        let placed_tiles: usize = hideout.tiles.iter().map(|(_, n)| *n).sum();
+        let has_stats = placed_objects > 0 || placed_tiles > 0 || hideout.lights > 0 || hideout.decorations > 0 || shader_count > 0;
+        if has_stats {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                if placed_objects > 0 {
+                    stat_chip(ui, "objects", format!("{}", hideout.objects.len()), Some(&format!("{} unique objects in {} placements", hideout.objects.len(), placed_objects)));
+                }
+                if hideout.lights > 0 {
+                    stat_chip(ui, "lights", format!("{}", hideout.lights), Some("Point lights from level objects"));
+                }
+                if hideout.decorations > 0 {
+                    stat_chip(ui, "doodads", format!("{}", hideout.decorations), Some("Placed .hideout decorations"));
+                }
+                if shader_count > 0 {
+                    let tip = if game_shaders_on {
+                        "Tile shapes shaded by the game's compiled Vulkan shaders"
+                    } else {
+                        "Game shaders are ready — toggle Game shaders on in the toolbar to use them"
+                    };
+                    stat_chip(ui, "shaders", format!("{shader_count}"), Some(tip));
+                }
+                if hideout.room.is_some() && placed_tiles > 0 {
+                    stat_chip(ui, "tiles", format!("{}", hideout.tiles.len()), Some(&format!("{} unique tiles in {} slots", hideout.tiles.len(), placed_tiles)));
+                }
+            });
+            ui.add_space(6.0);
+        }
+
+        // Scene source files card.
+        if hideout.room.is_some() || hideout.env.is_some() || !hideout.graphics.is_empty() {
+            card(ui, &mut |ui| {
+                ui.label(RichText::new("SCENE FILES").size(10.5).color(muted).strong());
+                ui.add_space(3.0);
+                if let Some(room) = &hideout.room {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([52.0, 16.0], egui::Label::new(RichText::new("Room").small().color(muted)));
+                        links::labelled_link(ui, &file_name(room), room, &mut action.opened);
+                    });
+                }
+                if let Some(env) = &hideout.env {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([52.0, 16.0], egui::Label::new(RichText::new("Lighting").small().color(muted)));
+                        links::labelled_link(ui, &file_name(env), env, &mut action.opened);
+                    });
+                }
+                for path in &hideout.graphics {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([52.0, 16.0], egui::Label::new(RichText::new("Graphics").small().color(muted)));
+                        links::labelled_link(ui, &file_name(path), path, &mut action.opened);
                     });
                 }
             });
+            ui.add_space(6.0);
+        }
+
+        // Area music and ambient audio card.
+        if !hideout.audio.is_empty() {
+            card(ui, &mut |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("AUDIO").size(10.5).color(muted).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut looping = audio.looping;
+                        if ui.toggle_value(&mut looping, RichText::new("Loop").small()).changed() {
+                            action.toggle_loop = true;
+                        }
+                        if audio.playing.is_some() && ui.small_button("Stop").clicked() {
+                            action.stop_audio = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                for track in &hideout.audio {
+                    let is_playing = audio.playing == Some(&track.source);
+                    let is_decoding = audio.decoding == Some(&track.source);
+                    ui.horizontal(|ui| {
+                        let badge_ink = if track.kind == "Music" {
+                            if dark { Color32::from_rgb(138, 180, 248) } else { Color32::from_rgb(29, 78, 216) }
+                        } else if dark {
+                            Color32::from_rgb(110, 231, 183)
+                        } else {
+                            Color32::from_rgb(4, 120, 87)
+                        };
+                        if is_decoding {
+                            ui.spinner();
+                        } else if is_playing {
+                            if ui.small_button("Stop").clicked() {
+                                action.stop_audio = true;
+                            }
+                        } else if ui.small_button("Play").clicked() {
+                            action.play_audio = Some(track.source.clone());
+                        }
+                        egui::Frame::none()
+                            .fill(badge_ink.gamma_multiply(0.14))
+                            .rounding(egui::Rounding::same(3.0))
+                            .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                            .show(ui, |ui| ui.label(RichText::new(track.kind).size(10.0).color(badge_ink)));
+                        ui.add(egui::Label::new(RichText::new(&track.label).small()).truncate())
+                            .on_hover_text(&track.label);
+                    });
+                }
+            });
+            ui.add_space(6.0);
+        }
+
+        // Collapsible asset lists.
+        if hideout.room.is_some() && !hideout.tiles.is_empty() {
+            card(ui, &mut |ui| {
+                egui::CollapsingHeader::new(RichText::new(format!("Tiles ({} in {})", hideout.tiles.len(), counted(placed_tiles, "slot"))).small().strong())
+                    .id_salt(("hideout_tiles", id))
+                    .default_open(hideout.tiles.len() <= 8)
+                    .show(ui, |ui| {
+                        for (path, uses) in &hideout.tiles {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([30.0, 16.0], egui::Label::new(RichText::new(format!("{uses}x")).monospace().small().color(muted)));
+                                links::labelled_link(ui, &file_name(path), path, &mut action.opened);
+                            });
+                        }
+                    });
+            });
+            ui.add_space(6.0);
         }
         if !hideout.objects.is_empty() {
-            let placed: usize = hideout.objects.iter().map(|(_, n)| n).sum();
-            egui::CollapsingHeader::new(format!("{} in {}", counted(hideout.objects.len(), "object"), counted(placed, "place"))).id_salt(("hideout_objects", id)).default_open(false).show(ui, |ui| {
-                for (path, uses) in &hideout.objects {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([32.0, 16.0], egui::Label::new(RichText::new(format!("{uses}×")).weak().small()));
-                        links::labelled_link(ui, &file_name(path), path, opened);
+            card(ui, &mut |ui| {
+                egui::CollapsingHeader::new(RichText::new(format!("Objects ({} in {})", hideout.objects.len(), counted(placed_objects, "place"))).small().strong())
+                    .id_salt(("hideout_objects", id))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for (path, uses) in &hideout.objects {
+                            ui.horizontal(|ui| {
+                                ui.add_sized([30.0, 16.0], egui::Label::new(RichText::new(format!("{uses}x")).monospace().small().color(muted)));
+                                links::labelled_link(ui, &file_name(path), path, &mut action.opened);
+                            });
+                        }
                     });
-                }
             });
-        }
-        if hideout.lights > 0 {
-            ui.label(counted(hideout.lights, "point light"));
-        }
-        let shading = hideout.lighting.as_ref().and_then(|l| l.game.get());
-        if let Some(shading) = shading.filter(|s| !s.pipelines.is_empty()) {
-            ui.label(format!("{} drawn by the game's shaders", counted(shading.drawn(), "tile shape")));
-        }
-        let game_notes = shading.map(|s| s.notes()).unwrap_or_default();
-        if !hideout.left_out.is_empty() || !game_notes.is_empty() {
             ui.add_space(6.0);
-            ui.strong("Left out");
-            for line in hideout.left_out.iter().chain(&game_notes) {
-                ui.label(RichText::new(line).small().color(Color32::from_rgb(245, 158, 11)));
-            }
+        }
+
+        // Collapsible notes / left-out items instead of a wall of orange text.
+        let game_notes = shading.map(|s| s.notes()).unwrap_or_default();
+        let note_count = hideout.left_out.len() + game_notes.len();
+        if note_count > 0 {
+            let warn_ink = if dark { Color32::from_rgb(245, 178, 72) } else { Color32::from_rgb(180, 83, 9) };
+            let warn_fill = if dark { Color32::from_rgb(38, 30, 22) } else { Color32::from_rgb(254, 249, 238) };
+            let warn_stroke = egui::Stroke::new(1.0_f32, warn_ink.gamma_multiply(0.35));
+            egui::Frame::none()
+                .fill(warn_fill)
+                .stroke(warn_stroke)
+                .rounding(egui::Rounding::same(6.0))
+                .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::CollapsingHeader::new(RichText::new(format!("Notes & left out ({note_count})")).small().strong().color(warn_ink))
+                        .id_salt(("hideout_notes", id))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for (i, line) in hideout.left_out.iter().chain(&game_notes).enumerate() {
+                                if i > 0 {
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    ui.add_space(2.0);
+                                }
+                                ui.label(RichText::new(line).small().color(if dark { Color32::from_rgb(225, 198, 152) } else { Color32::from_rgb(133, 77, 14) }));
+                            }
+                        });
+                });
         }
     }
 }
@@ -1877,8 +2730,17 @@ mod tests {
         let spot = Spot { linear: [[0.0, -1.2, 0.0], [1.2, 0.0, 0.0], [0.0, 0.0, -1.2]], at: [500.0, -300.0, 20.0] };
         assert!(mirrors(&spot.linear));
         let (first, start, t) = (3, 0.25, 0.7);
-        let movers = Movers { kinds: vec![Mover { skeleton: skeleton.clone(), clip, looping: true, copies: vec![(spot, start, first)] }], matrices: first + skeleton.bind.len() };
-        let palette = movers.palette(t);
+        let movers = Movers {
+            kinds: vec![Mover {
+                skeleton: skeleton.clone(),
+                clip,
+                looping: true,
+                copies: vec![MoverCopy { spot, start, first, doodad_index: None, sub_linear: IDENTITY_3X3, sub_offset: [0.0; 3] }],
+            }],
+            rigid: Vec::new(),
+            matrices: first + skeleton.bind.len(),
+        };
+        let palette = movers.palette(t, None);
         let c = &skeleton.clips[clip];
         let frame = (t + start).rem_euclid(c.seconds() as f64) as f32 * c.fps;
         let posed = mesh.posed(&skeleton.skinning(&skeleton.pose(Some(clip), frame)));
@@ -1978,7 +2840,7 @@ mod tests {
         let (reader, index) = crate::parsers::real_source();
         let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, Some(&reader), None));
         let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, Some(&reader), None);
-        let files = Files { one: &one, many: &many };
+        let files = Files { one: &one, many: &many, progress: None };
         let layout = std::env::var("LEVEL_GEN_LAYOUT").expect("LEVEL_GEN_LAYOUT names Clearfell Encampment laid out by the client");
         let layout: crate::level_gen::client::Layout = serde_json::from_str(&std::fs::read_to_string(layout).unwrap()).unwrap();
         let (lighting, note) = Hideout::lighting("Metadata/EnvironmentSettings/Gallows/1_town.env", &files, Some(&layout.heights)).unwrap();
@@ -1998,7 +2860,7 @@ mod tests {
         let (reader, index) = crate::parsers::real_source();
         let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, Some(&reader), None));
         let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, Some(&reader), None);
-        let files = Files { one: &one, many: &many };
+        let files = Files { one: &one, many: &many, progress: None };
         let json = |path: &str| -> serde_json::Value {
             let text = crate::parsers::utils::decode_text_lossy(&one(path).unwrap_or_else(|| panic!("{path} is in the index")));
             serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap()
@@ -2031,7 +2893,7 @@ mod tests {
         let (reader, index) = crate::parsers::real_source();
         let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, Some(&reader), None));
         let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, Some(&reader), None);
-        let files = Files { one: &one, many: &many };
+        let files = Files { one: &one, many: &many, progress: None };
         let layout = std::env::var("LEVEL_GEN_LAYOUT").expect("LEVEL_GEN_LAYOUT names Clearfell Encampment laid out by the client");
         let layout: crate::level_gen::client::Layout = serde_json::from_str(&std::fs::read_to_string(layout).unwrap()).unwrap();
         let graph = "Metadata/Terrain/Gallows/Act1/1_Town_ExileEncampment/Graphs/town_W_1.tgr";
@@ -2097,7 +2959,7 @@ mod tests {
         let (reader, index) = crate::parsers::real_source();
         let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, Some(&reader), None));
         let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, Some(&reader), None);
-        let files = Files { one: &one, many: &many };
+        let files = Files { one: &one, many: &many, progress: None };
         let layout = std::env::var("LEVEL_GEN_LAYOUT").expect("LEVEL_GEN_LAYOUT names Clearfell Encampment laid out by the client");
         let layout: crate::level_gen::client::Layout = serde_json::from_str(&std::fs::read_to_string(layout).unwrap()).unwrap();
         let graph = "Metadata/Terrain/Gallows/Act1/1_Town_ExileEncampment/Graphs/town_W_1.tgr";
@@ -2219,7 +3081,7 @@ mod tests {
         let (reader, index) = crate::parsers::real_source();
         let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, Some(&reader), None));
         let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, Some(&reader), None);
-        let files = Files { one: &one, many: &many };
+        let files = Files { one: &one, many: &many, progress: None };
         let mut paths: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| p.ends_with(".hideout")).collect();
         paths.sort();
         let (mut drawn, mut triangles, mut dressed) = (0, 0, 0);

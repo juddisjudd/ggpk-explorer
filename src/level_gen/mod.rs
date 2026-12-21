@@ -5,6 +5,7 @@ pub mod fill;
 pub mod graph;
 pub mod pieces;
 pub mod rng;
+pub mod signatures;
 pub mod story;
 pub mod tile_graph;
 pub mod tiles;

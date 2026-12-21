@@ -20,6 +20,7 @@ pub struct ChromeActions {
     pub open_home: bool,
     pub open_search: bool,
     pub open_levels: bool,
+    pub open_hideouts: bool,
     pub open_patch: bool,
     pub open_diff: bool,
     pub export_data: bool,
@@ -41,6 +42,7 @@ impl ChromeActions {
             open_home: false,
             open_search: false,
             open_levels: false,
+            open_hideouts: false,
             open_patch: false,
             open_diff: false,
             export_data: false,
@@ -518,8 +520,12 @@ impl AppChrome {
                             actions.open_search = true;
                         }
 
-                        if Self::nav_button(ui, "Levels").on_hover_text("Every town, act area and hideout, drawn in 3D where it can be").clicked() {
+                        if Self::nav_button(ui, "Levels").on_hover_text("Towns, act areas, and maps, drawn in 3D where they can be").clicked() {
                             actions.open_levels = true;
+                        }
+
+                        if Self::nav_button(ui, "Hideouts").on_hover_text("Browse, import, edit, and export hideouts in 3D").clicked() {
+                            actions.open_hideouts = true;
                         }
 
                         if Self::nav_button(ui, "Patch").clicked() {

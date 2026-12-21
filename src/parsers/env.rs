@@ -35,6 +35,17 @@ pub struct Environment {
     pub fog_object: Option<String>,
     /// The wind as the shaders' `WindVector`: its way across the ground, 0, and its strength.
     pub wind: [f32; 4],
+    /// Music and ambient sound references from the `.env`'s `audio` block.
+    pub audio: EnvAudio,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EnvAudio {
+    pub music: Option<String>,
+    pub ambient_sound: Option<String>,
+    pub ambient_bank: Option<String>,
+    pub env_bank: Option<String>,
+    pub env_event: Option<String>,
 }
 
 /// The screen fog's settings as the client passes them to its shader: `ssf_color` with `ssf_color_alpha`, the layers, each layer's thickness, how fast its texture churns, and how far and how much it thins around the player.
@@ -113,6 +124,7 @@ impl Default for Environment {
             fog: Fog::of(&Value::Null),
             fog_object: None,
             wind: wind(&Value::Null),
+            audio: EnvAudio::default(),
         }
     }
 }
@@ -178,6 +190,14 @@ pub fn parse(text: &str) -> Result<Environment, String> {
     env.fog = Fog::of(&json["screenspace_fog"]);
     env.fog_object = json["area"]["player_environment_ao"].as_str().filter(|p| !p.is_empty()).map(str::to_string);
     env.wind = wind(&json["area"]);
+    let audio = &json["audio"];
+    env.audio = EnvAudio {
+        music: path(&audio["music"]),
+        ambient_sound: path(&audio["ambient_sound"]),
+        ambient_bank: path(&audio["ambient_bank"]),
+        env_bank: path(&audio["env_bank_name"]),
+        env_event: path(&audio["env_event_name"]),
+    };
     Ok(env)
 }
 
@@ -263,5 +283,23 @@ mod tests {
         let x = [1.0, 0.0, 0.0];
         let turned: [f32; 3] = std::array::from_fn(|c| (0..3).map(|r| x[r] * m[r][c]).sum());
         assert!((turned[2] - 1.0).abs() < 1e-6, "{:?}", turned);
+    }
+
+    #[test]
+    fn parses_audio_block_from_env() {
+        let doc = r#"version 3
+{
+  "audio": {
+    "env_bank_name": "General_Environment.bank",
+    "env_event_name": "/Environment/4.0/Part1/Act1/G1_Town_Clearfell_Encampment.env",
+    "music": "A1_Encampment1",
+    "ambient_sound": "Audio/Sound Effects/Ambient/4.0/Part1/Act1/G1_Town_Clearfell_Encampment",
+    "ambient_bank": "Amb7.bank"
+  }
+}"#;
+        let env = parse(doc).unwrap();
+        assert_eq!(env.audio.music.as_deref(), Some("A1_Encampment1"));
+        assert_eq!(env.audio.ambient_bank.as_deref(), Some("Amb7.bank"));
+        assert_eq!(env.audio.ambient_sound.as_deref(), Some("Audio/Sound Effects/Ambient/4.0/Part1/Act1/G1_Town_Clearfell_Encampment"));
     }
 }

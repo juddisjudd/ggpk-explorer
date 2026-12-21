@@ -15,14 +15,6 @@ const PAGE: u64 = 0x1000;
 // Room left below a running function's frame for a call its host makes in the middle of it.
 const NESTED_GAP: u64 = 0x200;
 const RSP: usize = 4;
-const CMOV: [Mnemonic; 16] = [
-    Mnemonic::Cmovo, Mnemonic::Cmovno, Mnemonic::Cmovb, Mnemonic::Cmovae, Mnemonic::Cmove, Mnemonic::Cmovne, Mnemonic::Cmovbe, Mnemonic::Cmova,
-    Mnemonic::Cmovs, Mnemonic::Cmovns, Mnemonic::Cmovp, Mnemonic::Cmovnp, Mnemonic::Cmovl, Mnemonic::Cmovge, Mnemonic::Cmovle, Mnemonic::Cmovg,
-];
-const SET: [Mnemonic; 16] = [
-    Mnemonic::Seto, Mnemonic::Setno, Mnemonic::Setb, Mnemonic::Setae, Mnemonic::Sete, Mnemonic::Setne, Mnemonic::Setbe, Mnemonic::Seta,
-    Mnemonic::Sets, Mnemonic::Setns, Mnemonic::Setp, Mnemonic::Setnp, Mnemonic::Setl, Mnemonic::Setge, Mnemonic::Setle, Mnemonic::Setg,
-];
 
 /// A whole-number argument, in the Windows x64 convention: the first four in `rcx`, `rdx`, `r8` and `r9`, the rest on the stack.
 #[derive(Debug, Clone, Copy)]
@@ -88,6 +80,25 @@ struct Saved {
     rip: u64,
 }
 
+const TLB_SIZE: usize = 256;
+const TLB_MASK: u64 = (TLB_SIZE - 1) as u64;
+const ICACHE_SIZE: usize = 4096;
+const ICACHE_MASK: usize = ICACHE_SIZE - 1;
+const EMPTY_SLOT: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct ICacheEntry {
+    rip: u64,
+    ins: Instruction,
+    hooked: bool,
+}
+
+impl Default for ICacheEntry {
+    fn default() -> Self {
+        Self { rip: u64::MAX, ins: Instruction::default(), hooked: false }
+    }
+}
+
 /// The processor and memory the client's code runs on: the program at its own base, a stack, and what the host sets aside.
 pub struct Cpu<'i, 'a> {
     image: &'i Image<'a>,
@@ -100,11 +111,13 @@ pub struct Cpu<'i, 'a> {
     of: bool,
     pf: bool,
     rip: u64,
-    /// Pages written so far; a page of the program is copied here when first written.
-    pages: HashMap<u64, Box<[u8; PAGE as usize]>, Fast>,
-    /// Ranges that read as zero until written.
+    page_data: Vec<Box<[u8; PAGE as usize]>>,
+    page_map: HashMap<u64, u32, Fast>,
+    page_addrs: Vec<u64>,
+    tlb: [(u64, u32); TLB_SIZE],
     zero: Vec<(u64, u64)>,
     decoded: HashMap<u64, Instruction, Fast>,
+    icache: Option<Box<[ICacheEntry; ICACHE_SIZE]>>,
     hooks: HashSet<u64, Fast>,
     /// Where `gs` points: the thread's information block, for code that reaches its thread-local storage.
     pub gs: u64,
@@ -206,9 +219,13 @@ impl<'i, 'a> Cpu<'i, 'a> {
             of: false,
             pf: false,
             rip: 0,
-            pages: HashMap::default(),
+            page_data: Vec::new(),
+            page_map: HashMap::default(),
+            page_addrs: Vec::new(),
+            tlb: [(u64::MAX, EMPTY_SLOT); TLB_SIZE],
             zero: vec![(STACK_TOP - STACK_BYTES, STACK_TOP)],
             decoded: HashMap::default(),
+            icache: None,
             hooks: HashSet::default(),
             gs: 0,
             max_steps: MAX_STEPS,
@@ -216,6 +233,11 @@ impl<'i, 'a> Cpu<'i, 'a> {
             frames: Vec::new(),
             last: 0,
         }
+    }
+
+    #[inline(always)]
+    fn icache_slot(rip: u64) -> usize {
+        ((rip ^ (rip >> 12)) as usize) & ICACHE_MASK
     }
 
     /// Sets aside `len` bytes at `start` that read as zero until written.
@@ -226,6 +248,12 @@ impl<'i, 'a> Cpu<'i, 'a> {
     /// Makes the program stop at `at` and ask the host to answer.
     pub fn hook(&mut self, at: u64) {
         self.hooks.insert(at);
+        if let Some(cache) = &mut self.icache {
+            let slot = Self::icache_slot(at);
+            if cache[slot].rip == at {
+                cache[slot].hooked = true;
+            }
+        }
     }
 
     pub fn reg(&self, reg: Register) -> u64 {
@@ -262,9 +290,19 @@ impl<'i, 'a> Cpu<'i, 'a> {
         self.gpr[RSP] = rsp;
         self.rip = at;
         for _ in 0..self.max_steps {
-            if self.hooks.contains(&self.rip) {
-                let here = self.rip;
-                if host.answer(self, here)? {
+            let rip = self.rip;
+            if let Some(cache) = &self.icache {
+                let entry = cache[Self::icache_slot(rip)];
+                if entry.rip == rip && !entry.hooked {
+                    self.steps += 1;
+                    if self.step_ins(entry.ins)? {
+                        return Ok(Returned { rax: self.gpr[0], xmm0: self.xmm[0] });
+                    }
+                    continue;
+                }
+            }
+            if self.hooks.contains(&rip) {
+                if host.answer(self, rip)? {
                     self.rip = self.pop()?;
                     self.drop_frames();
                     if self.rip == RETURN {
@@ -274,7 +312,8 @@ impl<'i, 'a> Cpu<'i, 'a> {
                 }
             }
             self.steps += 1;
-            if self.step()? {
+            let ins = self.decode()?;
+            if self.step_ins(ins)? {
                 return Ok(Returned { rax: self.gpr[0], xmm0: self.xmm[0] });
             }
         }
@@ -294,14 +333,62 @@ impl<'i, 'a> Cpu<'i, 'a> {
 
     /// Every page written so far, by address.
     pub fn written(&self) -> impl Iterator<Item = (u64, &[u8])> {
-        self.pages.iter().map(|(at, page)| (*at, &page[..]))
+        self.page_addrs.iter().zip(self.page_data.iter()).map(|(at, page)| (*at, &page[..]))
+    }
+
+    pub fn reserve_pages(&mut self, count: usize) {
+        self.page_data.reserve(count);
+        self.page_addrs.reserve(count);
+        self.page_map.reserve(count);
     }
 
     /// Puts back a page saved from [`Cpu::written`].
     pub fn restore(&mut self, at: u64, bytes: &[u8]) {
+        if let Some(&slot) = self.page_map.get(&at) {
+            self.page_data[slot as usize].copy_from_slice(&bytes[..PAGE as usize]);
+            return;
+        }
         let mut page = Box::new([0u8; PAGE as usize]);
         page.copy_from_slice(&bytes[..PAGE as usize]);
-        self.pages.insert(at, page);
+        let slot = self.page_data.len() as u32;
+        self.page_data.push(page);
+        self.page_addrs.push(at);
+        self.page_map.insert(at, slot);
+        self.tlb[(at & TLB_MASK) as usize] = (at, slot);
+    }
+
+    #[inline(always)]
+    fn page_slot_ro(&self, page: u64) -> Option<usize> {
+        let entry = self.tlb[(page & TLB_MASK) as usize];
+        if entry.0 == page {
+            return Some(entry.1 as usize);
+        }
+        self.page_map.get(&page).map(|&s| s as usize)
+    }
+
+    #[inline(always)]
+    fn ensure_page_slot(&mut self, page: u64, at: u64) -> Result<usize, String> {
+        let tlb_idx = (page & TLB_MASK) as usize;
+        let entry = self.tlb[tlb_idx];
+        if entry.0 == page {
+            return Ok(entry.1 as usize);
+        }
+        if let Some(&slot) = self.page_map.get(&page) {
+            self.tlb[tlb_idx] = (page, slot);
+            return Ok(slot as usize);
+        }
+        let mut fresh = Box::new([0u8; PAGE as usize]);
+        if self.in_image(page * PAGE) {
+            self.from_image(page * PAGE, &mut fresh[..])?;
+        } else if !self.set_aside(at) {
+            return Err(format!("writes {:#x}, which nothing set aside", at));
+        }
+        let slot = self.page_data.len() as u32;
+        self.page_data.push(fresh);
+        self.page_addrs.push(page);
+        self.page_map.insert(page, slot);
+        self.tlb[tlb_idx] = (page, slot);
+        Ok(slot as usize)
     }
 
     /// Where the interpreter stands, and the instruction it ran before that.
@@ -355,11 +442,11 @@ impl<'i, 'a> Cpu<'i, 'a> {
         let mut done = 0;
         while done < buf.len() {
             let at = addr.wrapping_add(done as u64);
-            let offset = (at % PAGE) as usize;
+            let offset = (at & (PAGE - 1)) as usize;
             let n = (buf.len() - done).min(PAGE as usize - offset);
             let chunk = &mut buf[done..done + n];
-            if let Some(page) = self.pages.get(&(at / PAGE)) {
-                chunk.copy_from_slice(&page[offset..offset + n]);
+            if let Some(slot) = self.page_slot_ro(at >> 12) {
+                chunk.copy_from_slice(&self.page_data[slot][offset..offset + n]);
             } else if self.in_image(at) {
                 self.from_image(at, chunk)?;
             } else if self.set_aside(at) {
@@ -377,33 +464,76 @@ impl<'i, 'a> Cpu<'i, 'a> {
         let mut done = 0;
         while done < data.len() {
             let at = addr.wrapping_add(done as u64);
-            let offset = (at % PAGE) as usize;
+            let offset = (at & (PAGE - 1)) as usize;
             let n = (data.len() - done).min(PAGE as usize - offset);
-            let page = at / PAGE;
-            if !self.pages.contains_key(&page) {
-                let mut fresh = Box::new([0u8; PAGE as usize]);
-                if self.in_image(page * PAGE) {
-                    self.from_image(page * PAGE, &mut fresh[..])?;
-                } else if !self.set_aside(at) {
-                    return Err(format!("writes {:#x}, which nothing set aside", at));
+            let slot = self.ensure_page_slot(at >> 12, at)?;
+            self.page_data[slot][offset..offset + n].copy_from_slice(&data[done..done + n]);
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn store_repeat(&mut self, addr: u64, pattern: &[u8], count: usize) -> Result<(), String> {
+        let width = pattern.len();
+        let total = count * width;
+        if total == 0 {
+            return Ok(());
+        }
+        let all_zero = pattern.iter().all(|&b| b == 0);
+        let mut done = 0;
+        while done < total {
+            let at = addr.wrapping_add(done as u64);
+            let offset = (at & (PAGE - 1)) as usize;
+            let n = (total - done).min(PAGE as usize - offset);
+            let slot = self.ensure_page_slot(at >> 12, at)?;
+            let dst = &mut self.page_data[slot][offset..offset + n];
+            if all_zero {
+                dst.fill(0);
+            } else if width == 1 {
+                dst.fill(pattern[0]);
+            } else {
+                for (i, b) in dst.iter_mut().enumerate() {
+                    *b = pattern[(done + i) % width];
                 }
-                self.pages.insert(page, fresh);
-            }
-            if let Some(slot) = self.pages.get_mut(&page) {
-                slot[offset..offset + n].copy_from_slice(&data[done..done + n]);
             }
             done += n;
         }
         Ok(())
     }
 
+    #[inline(always)]
     fn read(&self, addr: u64, len: usize) -> Result<u128, String> {
+        let offset = (addr & (PAGE - 1)) as usize;
+        if offset + len <= PAGE as usize {
+            if let Some(slot) = self.page_slot_ro(addr >> 12) {
+                let slice = &self.page_data[slot][offset..offset + len];
+                return Ok(match len {
+                    8 => u64::from_le_bytes(slice.try_into().unwrap()) as u128,
+                    4 => u32::from_le_bytes(slice.try_into().unwrap()) as u128,
+                    2 => u16::from_le_bytes(slice.try_into().unwrap()) as u128,
+                    1 => slice[0] as u128,
+                    16 => u128::from_le_bytes(slice.try_into().unwrap()),
+                    _ => {
+                        let mut bytes = [0u8; 16];
+                        bytes[..len].copy_from_slice(slice);
+                        u128::from_le_bytes(bytes)
+                    }
+                });
+            }
+        }
         let mut bytes = [0u8; 16];
         self.load(addr, &mut bytes[..len])?;
         Ok(u128::from_le_bytes(bytes))
     }
 
+    #[inline(always)]
     fn write(&mut self, addr: u64, len: usize, value: u128) -> Result<(), String> {
+        let offset = (addr & (PAGE - 1)) as usize;
+        if offset + len <= PAGE as usize {
+            let slot = self.ensure_page_slot(addr >> 12, addr)?;
+            self.page_data[slot][offset..offset + len].copy_from_slice(&value.to_le_bytes()[..len]);
+            return Ok(());
+        }
         self.store(addr, &value.to_le_bytes()[..len])
     }
 
@@ -1012,26 +1142,34 @@ impl<'i, 'a> Cpu<'i, 'a> {
     }
 
     fn decode(&mut self) -> Result<Instruction, String> {
-        if let Some(ins) = self.decoded.get(&self.rip) {
-            return Ok(*ins);
+        let rip = self.rip;
+        let ins = if let Some(&ins) = self.decoded.get(&rip) {
+            ins
+        } else {
+            if !self.in_image(rip) {
+                return Err(format!("jumps to {:#x}, outside the program", rip));
+            }
+            let mut code = [0u8; 15];
+            let len = (self.end - rip).min(15) as usize;
+            self.load(rip, &mut code[..len])?;
+            let ins = Decoder::with_ip(64, &code[..len], rip, DecoderOptions::NONE).decode();
+            if ins.is_invalid() {
+                return Err(format!("no instruction at {:#x}", rip));
+            }
+            self.decoded.insert(rip, ins);
+            ins
+        };
+        if self.icache.is_none() && self.decoded.len() >= 128 {
+            self.icache = Some(Box::new([ICacheEntry::default(); ICACHE_SIZE]));
         }
-        if !self.in_image(self.rip) {
-            return Err(format!("jumps to {:#x}, outside the program", self.rip));
+        if let Some(cache) = &mut self.icache {
+            let hooked = self.hooks.contains(&rip);
+            cache[Self::icache_slot(rip)] = ICacheEntry { rip, ins, hooked };
         }
-        let mut code = [0u8; 15];
-        let len = (self.end - self.rip).min(15) as usize;
-        self.load(self.rip, &mut code[..len])?;
-        let ins = Decoder::with_ip(64, &code[..len], self.rip, DecoderOptions::NONE).decode();
-        if ins.is_invalid() {
-            return Err(format!("no instruction at {:#x}", self.rip));
-        }
-        self.decoded.insert(self.rip, ins);
         Ok(ins)
     }
 
-    /// Runs one instruction; true once the function returns to its caller.
-    fn step(&mut self) -> Result<bool, String> {
-        let ins = self.decode()?;
+    fn step_ins(&mut self, ins: Instruction) -> Result<bool, String> {
         self.last = ins.ip();
         self.rip = ins.next_ip();
         let size = Self::width(&ins, 0);
@@ -1114,12 +1252,12 @@ impl<'i, 'a> Cpu<'i, 'a> {
                 let width = ins.memory_size().size();
                 let count = if ins.has_rep_prefix() { self.gpr[1] } else { 1 };
                 let value = self.gpr[0].to_le_bytes();
-                if count as u128 * width as u128 > 1 << 32 {
+                let total = count as u128 * width as u128;
+                if total > 1 << 32 {
                     return Err(format!("a string store of {count:#x} items at {:#x}", self.rip));
                 }
-                let bytes: Vec<u8> = (0..count as usize * width).map(|i| value[i % width]).collect();
-                self.store(self.gpr[7], &bytes)?;
-                self.gpr[7] = self.gpr[7].wrapping_add(bytes.len() as u64);
+                self.store_repeat(self.gpr[7], &value[..width], count as usize)?;
+                self.gpr[7] = self.gpr[7].wrapping_add(total as u64);
                 if ins.has_rep_prefix() {
                     self.gpr[1] = 0;
                 }
@@ -1230,7 +1368,7 @@ impl<'i, 'a> Cpu<'i, 'a> {
                 self.drop_frames();
                 return Ok(self.rip == RETURN);
             }
-            m if CMOV.contains(&m) => {
+            Mnemonic::Cmovo | Mnemonic::Cmovno | Mnemonic::Cmovb | Mnemonic::Cmovae | Mnemonic::Cmove | Mnemonic::Cmovne | Mnemonic::Cmovbe | Mnemonic::Cmova | Mnemonic::Cmovs | Mnemonic::Cmovns | Mnemonic::Cmovp | Mnemonic::Cmovnp | Mnemonic::Cmovl | Mnemonic::Cmovge | Mnemonic::Cmovle | Mnemonic::Cmovg => {
                 if self.holds(ins.condition_code()) {
                     let v = self.int(&ins, 1, size)?;
                     self.set_int(&ins, 0, size, v)?;
@@ -1239,7 +1377,7 @@ impl<'i, 'a> Cpu<'i, 'a> {
                     self.set_int(&ins, 0, 4, v)?;
                 }
             }
-            m if SET.contains(&m) => {
+            Mnemonic::Seto | Mnemonic::Setno | Mnemonic::Setb | Mnemonic::Setae | Mnemonic::Sete | Mnemonic::Setne | Mnemonic::Setbe | Mnemonic::Seta | Mnemonic::Sets | Mnemonic::Setns | Mnemonic::Setp | Mnemonic::Setnp | Mnemonic::Setl | Mnemonic::Setge | Mnemonic::Setle | Mnemonic::Setg => {
                 let v = u64::from(self.holds(ins.condition_code()));
                 self.set_int(&ins, 0, 1, v)?;
             }
@@ -1635,5 +1773,48 @@ mod tests {
         a.ret().unwrap();
         let code = a.assemble(BASE).unwrap();
         assert!(run(&image(&code), BASE as u32, &[]).unwrap_err().starts_with("cannot run"));
+    }
+
+    #[test]
+    fn hook_invalidates_cached_instructions_and_rep_stos_crosses_pages() {
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut helper = a.create_label();
+        for _ in 0..140 {
+            a.nop().unwrap();
+        }
+        a.call(helper).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut helper).unwrap();
+        a.mov(eax, 11).unwrap();
+        a.ret().unwrap();
+        let code = a.assemble(BASE).unwrap();
+        let img = image(&code);
+        let mut cpu = Cpu::new(&img);
+        struct Override(u64);
+        impl Host for Override {
+            fn answer(&mut self, cpu: &mut Cpu, at: u64) -> Result<bool, String> {
+                if at == self.0 {
+                    cpu.set_reg(Register::RAX, 99);
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+        }
+        let mut host = Override(0);
+        assert_eq!(cpu.call(&mut host, BASE, &[]).unwrap().rax, 11);
+        assert!(cpu.icache.is_some());
+        let helper_ip = BASE + 140 + 5 + 1;
+        cpu.hook(helper_ip);
+        host.0 = helper_ip;
+        assert_eq!(cpu.call(&mut host, BASE, &[]).unwrap().rax, 99);
+
+        let buf = 0x2000_0FF0;
+        cpu.map(0x2000_0000, 0x3000);
+        cpu.store_repeat(buf, &0x1122_3344u32.to_le_bytes(), 8).unwrap();
+        let mut out = [0u8; 32];
+        cpu.load(buf, &mut out).unwrap();
+        for chunk in out.chunks_exact(4) {
+            assert_eq!(chunk, 0x1122_3344u32.to_le_bytes());
+        }
     }
 }

@@ -179,7 +179,7 @@ const PASS_FILLED: [&str; 43] = [
 ];
 
 /// The textures this view binds by the game's names, beside the ones a pipeline's constants name.
-const TEXTURES_GIVEN: [&str; 10] = ["noise_sampler", "environment_ggx_sampler", "specular_cube", "diffuse_cube", "tex_shadow_map_atlas", "screenspace_shadowmap", "light_lookup", "light_indices", "depth_sampler", "ambient_light_tex"];
+const TEXTURES_GIVEN: [&str; 11] = ["noise_sampler", "environment_ggx_sampler", "specular_cube", "diffuse_cube", "tex_shadow_map_atlas", "screenspace_shadowmap", "light_lookup", "light_indices", "depth_sampler", "ambient_light_tex", "wetness_tex"];
 
 const BUFFERS_GIVEN: [&str; 4] = ["scene_infos", "dynamic_light_infos", "point_light_infos", "light_indices"];
 
@@ -295,6 +295,7 @@ enum Given {
     ShadowAtlas,
     Depth,
     White,
+    Black,
     Lookup,
 }
 
@@ -321,6 +322,7 @@ pub(super) struct GpuGame {
     textures: HashMap<String, glow::Texture>,
     ggx: Option<glow::Texture>,
     white: glow::Texture,
+    black: glow::Texture,
     white_cube: glow::Texture,
     lookup: Option<(glow::Texture, (i32, i32))>,
     samplers: HashMap<String, glow::Sampler>,
@@ -351,6 +353,10 @@ impl GpuGame {
         gl.bind_texture(glow::TEXTURE_2D, Some(white));
         gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, Some(&[255, 255, 255, 255]));
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+        let black = gl.create_texture()?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(black));
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, 1, 1, 0, glow::RGBA, glow::UNSIGNED_BYTE, Some(&[0, 0, 0, 0]));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
         let white_cube = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_CUBE_MAP, Some(white_cube));
         for face in 0..6 {
@@ -366,6 +372,7 @@ impl GpuGame {
             textures,
             ggx,
             white,
+            black,
             white_cube,
             lookup: None,
             samplers: HashMap::new(),
@@ -387,7 +394,7 @@ impl GpuGame {
                 gl.delete_buffer(buffer);
             }
         }
-        self.textures.into_values().chain(self.ggx).chain([self.white, self.white_cube]).chain(self.lookup.map(|(t, _)| t)).for_each(|t| gl.delete_texture(t));
+        self.textures.into_values().chain(self.ggx).chain([self.white, self.black, self.white_cube]).chain(self.lookup.map(|(t, _)| t)).for_each(|t| gl.delete_texture(t));
         self.samplers.into_values().for_each(|s| gl.delete_sampler(s));
         [self.pass, self.object, self.scene, self.sun, self.points, self.indices].into_iter().for_each(|b| gl.delete_buffer(b));
     }
@@ -483,6 +490,7 @@ impl GpuGame {
                 "light_lookup" => Given::Lookup,
                 "depth_sampler" => Given::Depth,
                 "screenspace_shadowmap" | "ambient_light_tex" => Given::White,
+                "wetness_tex" => Given::Black,
                 name => match by_name.get(name).map(|p| &p.held) {
                     Some(Held::Texture { path: Some(path), srgb }) => Given::Material(if *srgb { format!("{}|srgb", path.to_ascii_lowercase()) } else { path.to_ascii_lowercase() }),
                     _ => Given::Unset,
@@ -685,6 +693,7 @@ impl GpuGame {
                         Given::ShadowAtlas => (glow::TEXTURE_2D, Some(shared.shadow)),
                         Given::Depth => (glow::TEXTURE_2D, Some(shared.depth)),
                         Given::Lookup => (glow::TEXTURE_2D, self.lookup.map(|(t, _)| t)),
+                        Given::Black => (glow::TEXTURE_2D, Some(self.black)),
                         Given::White | Given::Unset => (glow::TEXTURE_2D, Some(self.white)),
                     };
                     gl.bind_texture(target, texture);

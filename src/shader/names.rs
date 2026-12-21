@@ -9,7 +9,7 @@ use crate::dat::client_image::Image;
 use crate::level_gen::client::{Machine, Source};
 
 /// Where the client's shader code sits in one build.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Addresses {
     /// A graph's handle from its path.
     pub graph: u32,
@@ -49,6 +49,9 @@ pub const CLIENT_1_0_0_5: Addresses = Addresses {
     api: 0x4a5_bf50,
     numbered: 0x14d_3735,
 };
+
+/// How the shader namer's addresses are found in a build they were not mapped for.
+pub const MAPPING: crate::level_gen::signatures::Mapping<Addresses> = crate::level_gen::signatures::Mapping { name: "shader", shipped: include_str!("client_signatures.json"), like: CLIENT_1_0_0_5 };
 
 pub fn addresses_for(exe: &[u8]) -> Option<Addresses> {
     (crate::level_gen::client::build_of(exe)? == crate::level_gen::client::STAMP_1_0_0_5).then_some(CLIENT_1_0_0_5)
@@ -253,8 +256,9 @@ pub fn name_all(exe: &[u8], files: Source, started: &Path, ready_at: &Path, kept
     if missing.is_empty() {
         return Ok(names);
     }
-    let level_gen = crate::level_gen::client::addresses_for(exe).ok_or("The shader namer runs on the PoE 2 1.0.0.5 client only, and this client is another build.")?;
-    let at = addresses_for(exe).ok_or("The shader namer runs on the PoE 2 1.0.0.5 client only, and this client is another build.")?;
+    let patch = started.parent().unwrap_or(Path::new("."));
+    let level_gen = crate::level_gen::client::addresses_in(exe, patch)?;
+    let at = addresses_for(exe).map(Ok).unwrap_or_else(|| MAPPING.addresses(exe, patch))?;
     let image = Image::parse(exe)?;
     let mut machine = match Machine::load(&image, level_gen, files, ready_at) {
         Ok(machine) => machine,
@@ -290,6 +294,9 @@ pub fn name_all(exe: &[u8], files: Source, started: &Path, ready_at: &Path, kept
     let partial = kept.with_extension("part");
     if std::fs::write(&partial, serde_json::to_vec(&names).map_err(|e| e.to_string())?).is_ok() {
         let _ = std::fs::rename(&partial, kept);
+    }
+    if addresses_for(exe).is_none() {
+        MAPPING.learn(exe, &at, patch);
     }
     Ok(names)
 }

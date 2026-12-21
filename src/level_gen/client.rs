@@ -17,7 +17,7 @@ const FILE_SYSTEM_IMPL: u64 = 0x1_0000;
 const MAX_STEPS: usize = 20_000_000_000;
 
 /// Where one patch's client keeps the functions the generator is answered at, as RVAs.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Addresses {
     pub runtime_init: u32,
     /// The C initializers and the C++ constructors of the game's globals, as the start and end of each table.
@@ -36,7 +36,7 @@ pub struct Addresses {
     /// Whether the generator spawns an object type on this side: a type's `+0x2d8` is 1 for the client's own objects and 2 for the server's, which the client leaves out.
     pub spawns_here: u32,
     /// Singletons the game builds on first use before it spawns anything, which object creation then reads from their globals.
-    pub singletons: &'static [u32],
+    pub singletons: [u32; 1],
     pub new: u32,
     /// `operator new`, which retries and throws where `new` gives null.
     pub new_throwing: u32,
@@ -71,7 +71,7 @@ pub const CLIENT_1_0_0_4_3: Addresses = Addresses {
     cpp_init: (0x332_9160, 0x333_a278),
     compact_tables: 0x4c0_a82d,
     object_system: 0x14_0c80,
-    singletons: &[0x137_dc60],
+    singletons: [0x137_dc60],
     spawn: 0x244_3f70,
     terrain_object: 0x17d_74b0,
     terrain_doodad: 0x17d_eda0,
@@ -104,7 +104,7 @@ pub const CLIENT_1_0_0_5: Addresses = Addresses {
     cpp_init: (0x332_f158, 0x334_0270),
     compact_tables: 0x4c1_1935,
     object_system: 0x14_0c80,
-    singletons: &[0x138_0860],
+    singletons: [0x138_0860],
     spawn: 0x244_9b00,
     terrain_object: 0x17d_a130,
     terrain_doodad: 0x17e_1a20,
@@ -129,6 +129,21 @@ pub const CLIENT_1_0_0_5: Addresses = Addresses {
     empty_wide: 0x344_04c0,
     tile_cells: 0x218_2850,
 };
+
+/// How the generator's addresses are found in a build they were not mapped for, from the newest build they were.
+pub const MAPPING: crate::level_gen::signatures::Mapping<Addresses> = crate::level_gen::signatures::Mapping { name: "level_gen", shipped: include_str!("client_signatures.json"), like: CLIENT_1_0_0_5 };
+
+/// The addresses in `exe`: a build they were mapped for, else found in it by matching its code, kept in the folder `patch`.
+pub fn addresses_in(exe: &[u8], patch: &std::path::Path) -> Result<Addresses, String> {
+    addresses_for(exe).map(Ok).unwrap_or_else(|| MAPPING.addresses(exe, patch))
+}
+
+/// Keeps how `at` was found in `exe` once it has worked, when `exe` is a build the addresses were not mapped for.
+pub fn learn(exe: &[u8], at: &Addresses, patch: &std::path::Path) {
+    if addresses_for(exe).is_none() {
+        MAPPING.learn(exe, at, patch);
+    }
+}
 
 /// The addresses for the client `exe`, when it is a build they were found for.
 pub fn addresses_for(exe: &[u8]) -> Option<Addresses> {
@@ -925,6 +940,182 @@ pub struct Machine<'i, 'a, 'f> {
     at: Addresses,
 }
 
+/// The started client kept in RAM so later areas clone pages in memory instead of decompressing `client.zst`.
+pub struct StartedSnapshot {
+    next: u64,
+    last_error: u64,
+    file_system: u64,
+    slots: Vec<u64>,
+    sizes: HashMap<u64, u64>,
+    paths: HashMap<u64, String>,
+    pages: Vec<(u64, Box<[u8; PAGE_BYTES]>)>,
+}
+
+impl StartedSnapshot {
+    pub fn from_machine(machine: &Machine) -> Self {
+        let c = &machine.client;
+        let pages = machine
+            .cpu
+            .written()
+            .map(|(at, bytes)| {
+                let mut page = Box::new([0u8; PAGE_BYTES]);
+                page.copy_from_slice(&bytes[..PAGE_BYTES]);
+                (at, page)
+            })
+            .collect();
+        Self {
+            next: c.next,
+            last_error: c.last_error,
+            file_system: c.file_system,
+            slots: c.slots.clone(),
+            sizes: c.sizes.clone(),
+            paths: c.paths.clone(),
+            pages,
+        }
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        let mut out = zstd::Encoder::new(std::io::BufWriter::new(file), 1).map_err(|e| e.to_string())?;
+        let mut put = |v: u64| out.write_all(&v.to_le_bytes()).map_err(|e| e.to_string());
+        put(self.next)?;
+        put(self.last_error)?;
+        put(self.file_system)?;
+        put(self.slots.len() as u64)?;
+        for v in &self.slots {
+            put(*v)?;
+        }
+        put(self.sizes.len() as u64)?;
+        for (k, v) in &self.sizes {
+            put(*k)?;
+            put(*v)?;
+        }
+        let mut text = Vec::new();
+        for (k, v) in &self.paths {
+            text.extend(k.to_le_bytes());
+            text.extend((v.len() as u64).to_le_bytes());
+            text.extend(v.as_bytes());
+        }
+        put(self.paths.len() as u64)?;
+        out.write_all(&text).map_err(|e| e.to_string())?;
+        out.write_all(&(self.pages.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
+        for (at, bytes) in &self.pages {
+            out.write_all(&at.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&bytes[..]).map_err(|e| e.to_string())?;
+        }
+        out.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        use std::io::Read;
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut input = zstd::Decoder::new(file).map_err(|e| e.to_string())?;
+        let word = |input: &mut dyn Read| -> Result<u64, String> {
+            let mut b = [0u8; 8];
+            input.read_exact(&mut b).map_err(|e| e.to_string())?;
+            Ok(u64::from_le_bytes(b))
+        };
+        let next = word(&mut input)?;
+        let last_error = word(&mut input)?;
+        let file_system = word(&mut input)?;
+        let slot_count = word(&mut input)? as usize;
+        let mut slots = Vec::with_capacity(slot_count);
+        for _ in 0..slot_count {
+            slots.push(word(&mut input)?);
+        }
+        let size_count = word(&mut input)? as usize;
+        let mut sizes = HashMap::with_capacity(size_count);
+        for _ in 0..size_count {
+            let (k, v) = (word(&mut input)?, word(&mut input)?);
+            sizes.insert(k, v);
+        }
+        let path_count = word(&mut input)? as usize;
+        let mut paths = HashMap::with_capacity(path_count);
+        let mut text_buf = Vec::new();
+        for _ in 0..path_count {
+            let k = word(&mut input)?;
+            let n = word(&mut input)? as usize;
+            text_buf.resize(n, 0);
+            input.read_exact(&mut text_buf).map_err(|e| e.to_string())?;
+            paths.insert(k, String::from_utf8(text_buf.clone()).map_err(|e| e.to_string())?);
+        }
+        let page_count = word(&mut input)? as usize;
+        let mut pages = Vec::with_capacity(page_count);
+        for _ in 0..page_count {
+            let at = word(&mut input)?;
+            let mut page = Box::new([0u8; PAGE_BYTES]);
+            input.read_exact(&mut page[..]).map_err(|e| e.to_string())?;
+            pages.push((at, page));
+        }
+        Ok(Self { next, last_error, file_system, slots, sizes, paths, pages })
+    }
+}
+
+/// The client image, resolved addresses, and started snapshot kept warm in RAM across layouts.
+pub struct WarmClient {
+    exe: Vec<u8>,
+    at: Addresses,
+    world_areas_table: Vec<u8>,
+    world_areas_count: u64,
+    snapshot: StartedSnapshot,
+}
+
+impl WarmClient {
+    pub fn open(exe_path: &std::path::Path, keep: &std::path::Path, files: Source<'_>, progress: &dyn Fn(&'static str)) -> Result<Self, String> {
+        progress("Reading the game client");
+        let exe = std::fs::read(exe_path).map_err(|e| format!("{}: {e}", exe_path.display()))?;
+        let patch = keep.parent().unwrap_or(std::path::Path::new("."));
+        let at = addresses_in(&exe, patch)?;
+        let table = (files.read)("Data/Balance/WorldAreas.datc64").ok_or("WorldAreas is not in the index.")?;
+        let count = u32::from_le_bytes(table.get(..4).ok_or("WorldAreas is empty.")?.try_into().unwrap()) as u64;
+        let snapshot = if keep.exists() {
+            progress("Loading the started client");
+            match StartedSnapshot::load(keep) {
+                Ok(snap) => snap,
+                Err(_) => Self::build_snapshot(&exe, at, files, keep, progress)?,
+            }
+        } else {
+            Self::build_snapshot(&exe, at, files, keep, progress)?
+        };
+        learn(&exe, &at, patch);
+        Ok(Self { exe, at, world_areas_table: table, world_areas_count: count, snapshot })
+    }
+
+    fn build_snapshot(exe: &[u8], at: Addresses, files: Source<'_>, keep: &std::path::Path, progress: &dyn Fn(&'static str)) -> Result<StartedSnapshot, String> {
+        let image = Image::parse(exe)?;
+        progress("Starting the game client");
+        let mut machine = Machine::new(&image, at, files)?;
+        progress("Loading the game's areas");
+        machine.world_areas()?;
+        progress("Starting the game's objects");
+        machine.start_object_system()?;
+        let snap = StartedSnapshot::from_machine(&machine);
+        if let Some(dir) = keep.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let partial = keep.with_extension("part");
+        if snap.save(&partial).is_ok() {
+            let _ = std::fs::rename(&partial, keep);
+        }
+        Ok(snap)
+    }
+
+    pub fn generate_area(&self, files: Source<'_>, area: &str, level: u8, seed: u32, progress: &dyn Fn(&'static str)) -> Result<Layout, String> {
+        let image = Image::parse(&self.exe)?;
+        let index = area_index(&self.world_areas_table, area).ok_or_else(|| format!("{area} is not a WorldAreas row."))? as u64;
+        let mut machine = Machine::from_snapshot(&image, self.at, files, &self.snapshot)?;
+        let (handle, begin, end) = machine.world_areas()?;
+        let row = begin + index * ((end - begin) / self.world_areas_count.max(1));
+        if machine.u64_at(row).and_then(|p| machine.wide(p, area.len())).as_deref() != Ok(area) {
+            return Err(format!("the client's WorldAreas row {index} is not {area}"));
+        }
+        progress("Laying out the area");
+        let world = machine.generate(handle, row, level, seed)?;
+        machine.layout(world, area, level, seed)
+    }
+}
+
 impl<'i, 'a, 'f> Machine<'i, 'a, 'f> {
     /// Sets the client up and runs its startup: the C runtime, then the game's global constructors.
     pub fn new(image: &'i Image<'a>, at: Addresses, files: Source<'f>) -> Result<Self, String> {
@@ -949,73 +1140,30 @@ impl<'i, 'a, 'f> Machine<'i, 'a, 'f> {
 
     /// Writes the machine's memory and the host's state, so a later run can [`Machine::load`] it instead of starting the client again.
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
-        use std::io::Write;
-        let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-        let mut out = zstd::Encoder::new(std::io::BufWriter::new(file), 1).map_err(|e| e.to_string())?;
-        let mut put = |v: u64| out.write_all(&v.to_le_bytes()).map_err(|e| e.to_string());
-        let c = &self.client;
-        put(c.next)?;
-        put(c.last_error)?;
-        put(c.file_system)?;
-        put(c.slots.len() as u64)?;
-        for v in &c.slots {
-            put(*v)?;
+        StartedSnapshot::from_machine(self).save(path)
+    }
+
+    /// A machine restored from an in-memory [`StartedSnapshot`].
+    pub fn from_snapshot(image: &'i Image<'a>, at: Addresses, files: Source<'f>, snap: &StartedSnapshot) -> Result<Self, String> {
+        let mut machine = Self::bare(image, at, files)?;
+        let c = &mut machine.client;
+        c.next = snap.next;
+        c.last_error = snap.last_error;
+        c.file_system = snap.file_system;
+        c.slots = snap.slots.clone();
+        c.sizes = snap.sizes.clone();
+        c.paths = snap.paths.clone();
+        machine.cpu.reserve_pages(snap.pages.len());
+        for (at, bytes) in &snap.pages {
+            machine.cpu.restore(*at, &bytes[..]);
         }
-        put(c.sizes.len() as u64)?;
-        for (k, v) in &c.sizes {
-            put(*k)?;
-            put(*v)?;
-        }
-        let mut text = Vec::new();
-        for (k, v) in &c.paths {
-            text.extend(k.to_le_bytes());
-            text.extend((v.len() as u64).to_le_bytes());
-            text.extend(v.as_bytes());
-        }
-        put(c.paths.len() as u64)?;
-        out.write_all(&text).map_err(|e| e.to_string())?;
-        let pages: Vec<(u64, &[u8])> = self.cpu.written().collect();
-        out.write_all(&(pages.len() as u64).to_le_bytes()).map_err(|e| e.to_string())?;
-        for (at, bytes) in pages {
-            out.write_all(&at.to_le_bytes()).map_err(|e| e.to_string())?;
-            out.write_all(bytes).map_err(|e| e.to_string())?;
-        }
-        out.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())
+        Ok(machine)
     }
 
     /// A machine as [`Machine::save`] left it.
     pub fn load(image: &'i Image<'a>, at: Addresses, files: Source<'f>, path: &std::path::Path) -> Result<Self, String> {
-        use std::io::Read;
-        let mut machine = Self::bare(image, at, files)?;
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        let mut input = zstd::Decoder::new(file).map_err(|e| e.to_string())?;
-        let mut get = |n: usize| -> Result<Vec<u8>, String> {
-            let mut b = vec![0u8; n];
-            input.read_exact(&mut b).map_err(|e| e.to_string())?;
-            Ok(b)
-        };
-        let word = |get: &mut dyn FnMut(usize) -> Result<Vec<u8>, String>| -> Result<u64, String> { Ok(u64::from_le_bytes(get(8)?.try_into().unwrap())) };
-        let c = &mut machine.client;
-        c.next = word(&mut get)?;
-        c.last_error = word(&mut get)?;
-        c.file_system = word(&mut get)?;
-        c.slots = (0..word(&mut get)?).map(|_| word(&mut get)).collect::<Result<_, _>>()?;
-        c.sizes.clear();
-        for _ in 0..word(&mut get)? {
-            let (k, v) = (word(&mut get)?, word(&mut get)?);
-            c.sizes.insert(k, v);
-        }
-        for _ in 0..word(&mut get)? {
-            let k = word(&mut get)?;
-            let n = word(&mut get)? as usize;
-            c.paths.insert(k, String::from_utf8(get(n)?).map_err(|e| e.to_string())?);
-        }
-        for _ in 0..word(&mut get)? {
-            let at = word(&mut get)?;
-            let bytes = get(PAGE_BYTES)?;
-            machine.cpu.restore(at, &bytes);
-        }
-        Ok(machine)
+        let snap = StartedSnapshot::load(path)?;
+        Self::from_snapshot(image, at, files, &snap)
     }
 
     fn bare(image: &'i Image<'a>, at: Addresses, files: Source<'f>) -> Result<Self, String> {
@@ -1131,7 +1279,7 @@ impl<'i, 'a, 'f> Machine<'i, 'a, 'f> {
 
     /// Builds a world on an area's row and runs the client's generation for it, as the game does when the server names the area, its level and its seed.
     pub fn generate(&mut self, table: u64, row: u64, level: u8, seed: u32) -> Result<u64, String> {
-        for &getter in self.at.singletons {
+        for getter in self.at.singletons {
             self.call(getter, &[])?;
         }
         self.ready_file_system()?;
@@ -1330,11 +1478,15 @@ impl Machine<'_, '_, '_> {
         let size = [tiles[0] * per_tile, tiles[1] * per_tile];
         let cell = self.alloc(8)?;
         let mut halves = Vec::with_capacity((size[0] * size[1]) as usize);
+        let mut buf = [0u8; 8];
         for y in 0..size[1] {
+            let cy = HeightMap::cell_of(y, per_tile) as i32;
+            buf[4..8].copy_from_slice(&cy.to_le_bytes());
             for x in 0..size[0] {
-                let at = [HeightMap::cell_of(x, per_tile) as i32, HeightMap::cell_of(y, per_tile) as i32];
-                self.cpu.store(cell, &[at[0].to_le_bytes(), at[1].to_le_bytes()].concat())?;
-                let back = self.cpu.call(&mut self.client, height, &[view, cell]).map_err(|e| format!("the terrain's height of cell {at:?}: {e}"))?;
+                let cx = HeightMap::cell_of(x, per_tile) as i32;
+                buf[0..4].copy_from_slice(&cx.to_le_bytes());
+                self.cpu.store(cell, &buf)?;
+                let back = self.cpu.call(&mut self.client, height, &[view, cell]).map_err(|e| format!("the terrain's height of cell [{cx}, {cy}]: {e}"))?;
                 halves.push(to_half(f32::from_bits(back.xmm0 as u32)));
             }
         }
@@ -1367,7 +1519,8 @@ pub fn started<'i, 'a, 'f>(image: &'i Image<'a>, at: Addresses, files: Source<'f
 
 /// Runs the client's generator for the WorldAreas row `area` at `level` with `seed`, starting from the client kept at `keep`.
 pub fn generate_area(exe: &[u8], files: Source, keep: &std::path::Path, area: &str, level: u8, seed: u32, progress: &dyn Fn(&'static str)) -> Result<Layout, String> {
-    let at = addresses_for(exe).ok_or("The level generator is mapped for the PoE 2 1.0.0.4.3 and 1.0.0.5 clients only, and this client is another build.")?;
+    let patch = keep.parent().unwrap_or(std::path::Path::new("."));
+    let at = addresses_in(exe, patch)?;
     let image = Image::parse(exe)?;
     let table = (files.read)("Data/Balance/WorldAreas.datc64").ok_or("WorldAreas is not in the index.")?;
     let count = u32::from_le_bytes(table.get(..4).ok_or("WorldAreas is empty.")?.try_into().unwrap()) as u64;
@@ -1380,7 +1533,9 @@ pub fn generate_area(exe: &[u8], files: Source, keep: &std::path::Path, area: &s
     }
     progress("Laying out the area");
     let world = machine.generate(handle, row, level, seed)?;
-    machine.layout(world, area, level, seed)
+    let layout = machine.layout(world, area, level, seed)?;
+    learn(exe, &at, patch);
+    Ok(layout)
 }
 
 /// Where an area's row sits in a WorldAreas file: its index, by the area's id.
@@ -1445,6 +1600,36 @@ mod tests {
     }
 
     #[test]
+    fn started_snapshot_round_trips_through_zstd() {
+        let mut page = Box::new([0u8; PAGE_BYTES]);
+        page[0] = 0xAB;
+        page[PAGE_BYTES - 1] = 0xCD;
+        let snap = StartedSnapshot {
+            next: 0x1000_2000,
+            last_error: 5,
+            file_system: 0x1000_0100,
+            slots: vec![0, 42, 99],
+            sizes: HashMap::from([(0x1000_0200, 64)]),
+            paths: HashMap::from([(7, "Metadata/Terrain/test.tdt".to_string())]),
+            pages: vec![(0x14000, page)],
+        };
+        let path = std::env::temp_dir().join(format!("ggpk-snap-test-{}.zst", std::process::id()));
+        snap.save(&path).unwrap();
+        let loaded = StartedSnapshot::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.next, snap.next);
+        assert_eq!(loaded.last_error, snap.last_error);
+        assert_eq!(loaded.file_system, snap.file_system);
+        assert_eq!(loaded.slots, snap.slots);
+        assert_eq!(loaded.sizes, snap.sizes);
+        assert_eq!(loaded.paths, snap.paths);
+        assert_eq!(loaded.pages.len(), 1);
+        assert_eq!(loaded.pages[0].0, 0x14000);
+        assert_eq!(loaded.pages[0].1[0], 0xAB);
+        assert_eq!(loaded.pages[0].1[PAGE_BYTES - 1], 0xCD);
+    }
+
+    #[test]
     #[ignore]
     fn the_client_generates_clearfell() {
         let exe = std::fs::read(std::env::var("LEVEL_GEN_CLIENT").expect("LEVEL_GEN_CLIENT names a client the generator is mapped for")).unwrap();
@@ -1503,6 +1688,59 @@ mod tests {
         }
         println!("heights {low} to {high}; {level} of {} texels at their tile's own height", heights.halves.len());
         assert!(high > low, "the ground is not flat everywhere");
+    }
+
+    /// `LEVEL_GEN_CLIENTS="old.exe;new.exe" cargo test --release signatures_carry_between_mapped_builds -- --ignored --nocapture`: the ways to find the generator's addresses in either of two builds mapped by hand find every address of the other.
+    #[test]
+    #[ignore]
+    fn signatures_carry_between_mapped_builds() {
+        use crate::level_gen::signatures::{find, named, signatures};
+        let exes: Vec<Vec<u8>> = std::env::var("LEVEL_GEN_CLIENTS").expect("LEVEL_GEN_CLIENTS names two mapped clients, split by ;").split(';').map(|p| std::fs::read(p).unwrap()).collect();
+        for (from, to) in [(&exes[0], &exes[1]), (&exes[1], &exes[0])] {
+            let ways = signatures(from, &named(&addresses_for(from).unwrap())).unwrap();
+            let found = find(to, &ways).unwrap();
+            let wrong: Vec<String> = named(&addresses_for(to).unwrap()).into_iter().filter(|(name, rva)| found.addresses.get(name) != Some(rva)).map(|(name, rva)| format!("{name}: {:x?} for {rva:#x}", found.addresses.get(&name))).collect();
+            println!("{:x?} to {:x?}: {} found, by loose shape {:?}, wrong {wrong:?}", build_of(from).unwrap(), build_of(to).unwrap(), found.addresses.len(), found.changed);
+            assert!(wrong.is_empty());
+        }
+    }
+
+    /// `LEVEL_GEN_CLIENT=… cargo test --release the_shipped_signatures_find_a_client -- --ignored --nocapture`: where the shipped signatures find the generator's and the shader namer's addresses in that client, and which matched only once their numbers were left out.
+    #[test]
+    #[ignore]
+    fn the_shipped_signatures_find_a_client() {
+        use crate::level_gen::signatures::find;
+        let exe = std::fs::read(std::env::var("LEVEL_GEN_CLIENT").expect("LEVEL_GEN_CLIENT names a client")).unwrap();
+        for mapping in [(MAPPING.name, MAPPING.shipped), (crate::shader::names::MAPPING.name, crate::shader::names::MAPPING.shipped)] {
+            let found = find(&exe, &serde_json::from_str(mapping.1).unwrap()).unwrap();
+            println!("{}: {} found in {:x?}, by loose shape {:?}", mapping.0, found.addresses.len(), found.build, found.changed);
+            println!("  {:x?}", found.addresses);
+            let mapped = match mapping.0 {
+                "shader" => crate::shader::names::addresses_for(&exe).map(|at| crate::level_gen::signatures::named(&at)),
+                _ => addresses_for(&exe).map(|at| crate::level_gen::signatures::named(&at)),
+            };
+            if let Some(mapped) = mapped {
+                assert_eq!(found.addresses, mapped, "the found addresses differ from those mapped by hand");
+                println!("  the same as mapped by hand");
+            }
+        }
+    }
+
+    /// `LEVEL_GEN_CLIENT=… cargo test --release write_the_shipped_signatures -- --ignored --nocapture`: writes the ways to find the generator's and the shader namer's addresses in that client, a mapped build or one they are found in, as the ones the app ships with.
+    #[test]
+    #[ignore]
+    fn write_the_shipped_signatures() {
+        use crate::level_gen::signatures::{named, signatures};
+        let exe = std::fs::read(std::env::var("LEVEL_GEN_CLIENT").expect("LEVEL_GEN_CLIENT names a client")).unwrap();
+        let scratch = std::env::temp_dir().join("ggpk-explorer-signatures").join("patch");
+        let at = addresses_in(&exe, &scratch).unwrap();
+        let shader = crate::shader::names::addresses_for(&exe).map(Ok).unwrap_or_else(|| crate::shader::names::MAPPING.addresses(&exe, &scratch)).unwrap();
+        for (path, wanted) in [("src/level_gen/client_signatures.json", named(&at)), ("src/shader/client_signatures.json", named(&shader))] {
+            let ways = signatures(&exe, &wanted).unwrap();
+            let by_own = ways.ways.values().filter(|w| matches!(w.first(), Some(crate::level_gen::signatures::Way::At { .. }))).count();
+            println!("{path}: {} addresses, {by_own} by their own function's code", ways.ways.len());
+            std::fs::write(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path), serde_json::to_string_pretty(&ways).unwrap() + "\n").unwrap();
+        }
     }
 
     /// `LEVEL_GEN_CLIENT=… LEVEL_GEN_SNAPSHOT=… cargo test --release the_clients_cell_tables_match_ours -- --ignored --nocapture`, with `LEVEL_GEN_AREA` and `LEVEL_GEN_LEVEL` for another area than The Grelwood: every tile the client places, read by the client and by `tdt::read_tile`, and its cells laid out by the client and by `pieces::table` in all eight orientations.

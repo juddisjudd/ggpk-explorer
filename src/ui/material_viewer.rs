@@ -34,8 +34,10 @@ pub fn texture_paths(doc: &Value) -> Vec<String> {
 /// How a surface map packs its channels, which the name of the graph parameter that samples it tells.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SurfaceMap {
-    /// `NormalGlossAO_TEX`: the normal in red and green, occlusion in blue, gloss in alpha.
+    /// `NormalGlossAO_TEX` / `NormalOcclusionGloss`: RG normal, B occlusion, A gloss (1 = smooth).
     NormalGlossAo,
+    /// RG normal, B occlusion, A roughness (1 = rough), as in PBRDielectric/MetalRoughBN roughness mode.
+    NormalRoughAo,
     /// `base_normalspec_texture`: the normal in alpha and green, specular in red.
     NormalSpec,
 }
@@ -49,20 +51,93 @@ fn sampled(doc: &Value) -> impl Iterator<Item = (&str, String, bool)> + '_ {
     })
 }
 
-/// The texture a material is coloured by: the one its colour parameter samples, else the first sampled as sRGB, else its first texture.
-pub fn colour_texture(doc: &Value) -> Option<String> {
-    let named = sampled(doc).find(|(name, _, _)| ["base_color_texture", "AlbedoTransparency_TEX"].contains(name));
-    let colour = named.or_else(|| sampled(doc).find(|(_, _, srgb)| *srgb)).map(|(_, path, _)| path);
-    colour.or_else(|| texture_paths(doc).into_iter().next())
+fn is_colour_param(name: &str) -> bool {
+    matches!(name, "base_color_texture" | "AlbedoTransparency_TEX" | "AlbedoTransparency" | "Base_Albedo" | "Albedo_TEX" | "Colour_TEX" | "Diffuse_TEX")
 }
 
-/// The map a material's surface detail is packed in, for the two packings the preview reads.
+fn is_non_colour_texture_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("_normal") || lower.contains("_mask") || lower.contains("_lut") || lower.contains("_roughness") || lower.contains("_ao_")
+}
+
+/// The texture a material is coloured by: the one its colour parameter samples, else the first sampled as sRGB, else its first non-normal texture.
+pub fn colour_texture(doc: &Value) -> Option<String> {
+    let named = sampled(doc).find(|(name, _, _)| is_colour_param(name));
+    let colour = named
+        .or_else(|| sampled(doc).find(|(_, path, srgb)| *srgb && !is_non_colour_texture_path(path)))
+        .map(|(_, path, _)| path);
+    colour.or_else(|| texture_paths(doc).into_iter().find(|p| !is_non_colour_texture_path(p)))
+}
+
+/// Default albedo texture defined inside a parent `.fxgraph` (used when a `.mat` overrides only its normal map).
+pub fn graph_colour_texture(graph: &Value) -> Option<String> {
+    let nodes = graph.get("nodes").and_then(Value::as_array)?;
+    let tex_nodes = || {
+        nodes.iter().filter_map(|n| {
+            let kind = n.get("type").and_then(Value::as_str)?;
+            if !matches!(kind, "InputTexture" | "SampleTexture") {
+                return None;
+            }
+            let name = n.get("custom_parameter").and_then(Value::as_str).unwrap_or("");
+            let param = n.get("parameters")?.as_array()?.iter().find(|v| v.get("path").is_some())?;
+            let path = links::normalize(param.get("path")?.as_str()?);
+            let srgb = param.get("srgb").and_then(Value::as_bool) == Some(true);
+            Some((name, path, srgb))
+        })
+    };
+    tex_nodes()
+        .find(|(name, _, _)| is_colour_param(name))
+        .or_else(|| tex_nodes().find(|(_, path, srgb)| *srgb && !is_non_colour_texture_path(path)))
+        .map(|(_, path, _)| path)
+}
+
+fn instance_bool(params: &[Value], name: &str) -> Option<bool> {
+    let entry = params.iter().find(|p| p.get("name").and_then(Value::as_str) == Some(name))?;
+    let first = entry.get("parameters")?.as_array()?.first()?;
+    // PoE `.mat` files encode a false/zero parameter as an empty object `{}`.
+    Some(first.get("value").and_then(Value::as_bool).unwrap_or(false))
+}
+
+/// The map a material's surface detail is packed in, distinguishing gloss vs roughness alpha channels.
 pub fn surface_texture(doc: &Value) -> Option<(String, SurfaceMap)> {
-    sampled(doc).find_map(|(name, path, _)| match name {
-        "NormalGlossAO_TEX" => Some((path, SurfaceMap::NormalGlossAo)),
-        "base_normalspec_texture" => Some((path, SurfaceMap::NormalSpec)),
-        _ => None,
-    })
+    let instances = doc.get("graphinstances").and_then(Value::as_array)?;
+    for inst in instances {
+        let Some(params) = inst.get("custom_parameters").and_then(Value::as_array) else { continue };
+        let parent = inst
+            .get("parent")
+            .and_then(Value::as_str)
+            .map(|p| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase())
+            .unwrap_or_default();
+        for p in params {
+            let Some(name) = p.get("name").and_then(Value::as_str) else { continue };
+            let Some(path) = p
+                .get("parameters")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find_map(|v| v.get("path").and_then(Value::as_str)))
+                .map(links::normalize)
+            else {
+                continue;
+            };
+            match name {
+                "NormalGlossAO_TEX" | "NormalOcclusionGloss" | "NormalAOGloss_TEX" | "NormalRoughnessAO_TEX" | "NormalAOCurvature_TEX" => {
+                    let is_roughness = if name == "NormalRoughnessAO_TEX" {
+                        true
+                    } else if let Some(rough_toggle) = instance_bool(params, "Gloss | Roughness Toggle") {
+                        rough_toggle
+                    } else if let Some(uses_gloss) = instance_bool(params, "UsesGloss").or_else(|| instance_bool(params, "use gloss")) {
+                        !uses_gloss
+                    } else {
+                        parent.contains("metalrough") || parent.contains("anisotropicspecgloss")
+                    };
+                    let packing = if is_roughness { SurfaceMap::NormalRoughAo } else { SurfaceMap::NormalGlossAo };
+                    return Some((path, packing));
+                }
+                "base_normalspec_texture" => return Some((path, SurfaceMap::NormalSpec)),
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 /// What a material adds to its colour after lighting: a texture, the texture whose red masks it, and its colour times its intensity.
@@ -147,13 +222,27 @@ pub fn alpha_cut(doc: &Value, graph_cut: impl Fn(&str) -> Option<f32>) -> Option
 /// The alpha every cut-out blend mode of the client cuts below unless a graph sets its own (its blend modes' table at 0x4bd8f50, sent by 0x156dd60).
 pub const ALPHA_CUT: f32 = 128.0 / 255.0;
 
+/// Whether an untextured stub material path names a water surface (e.g. `lowerprisonwaterc.mat`).
+pub fn is_water_path(path: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let stem = file.strip_suffix(".mat").unwrap_or(&file);
+    stem.ends_with("water") || stem.ends_with("waterc")
+}
+
 /// Whether the material is a water surface: one the engine draws as water by its `shadertype`, or one a graph draws over the scene behind it; `graph_blend` gives a graph's `overriden_blend_mode`.
 pub fn is_water(doc: &Value, graph_blend: impl Fn(&str) -> Option<String>) -> bool {
     let typed = doc.get("shadertype").and_then(|t| t.as_str()).is_some_and(|t| {
         let t = t.to_ascii_lowercase();
         t.contains("water") || t == "ocean"
     });
-    typed || graph_paths(doc).iter().any(|graph| graph_blend(graph).is_some_and(|blend| blend.eq_ignore_ascii_case("BackgroundGBufferSurfaces")))
+    typed
+        || graph_names(doc).any(|g| matches!(g.as_str(), "watersphere.fxgraph" | "subsurfacerefractivewater.fxgraph"))
+        || graph_paths(doc).iter().any(|graph| graph_blend(graph).is_some_and(|blend| blend.eq_ignore_ascii_case("BackgroundGBufferSurfaces")))
+}
+
+/// Whether the material is an intentionally invisible alpha-discard mask (e.g. `transparentobjectsc.fxgraph`).
+pub fn is_transparent_mask(doc: &Value) -> bool {
+    graph_names(doc).any(|g| g == "transparentobjectsc.fxgraph")
 }
 
 /// Whether the material names no texture to colour its shapes with or make them glow, so only its graphs say how it looks.
@@ -391,6 +480,46 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_roughness_and_gloss_surface_maps() {
+        let dielectric_rough = json!({ "graphinstances": [{
+            "parent": "Metadata/Materials/BaseGraphs/PBRDielectric.fxgraph",
+            "custom_parameters": [
+                { "name": "AlbedoTransparency", "parameters": [{ "path": "Art/Npc_colour.dds", "srgb": true }] },
+                { "name": "NormalOcclusionGloss", "parameters": [{ "path": "Art/Npc_normal.dds" }] },
+                { "name": "Gloss | Roughness Toggle", "parameters": [{ "value": true }] }
+            ]
+        }] });
+        assert_eq!(colour_texture(&dielectric_rough).as_deref(), Some("Art/Npc_colour.dds"));
+        assert_eq!(surface_texture(&dielectric_rough), Some(("Art/Npc_normal.dds".to_string(), SurfaceMap::NormalRoughAo)));
+
+        let metal_rough_default = json!({ "graphinstances": [{
+            "parent": "Metadata/Materials/MetalRoughBN.fxgraph",
+            "custom_parameters": [
+                { "name": "NormalGlossAO_TEX", "parameters": [{ "path": "Art/Bag_normal.dds" }] },
+                { "name": "UsesGloss", "parameters": [{}] }
+            ]
+        }] });
+        assert_eq!(surface_texture(&metal_rough_default), Some(("Art/Bag_normal.dds".to_string(), SurfaceMap::NormalRoughAo)));
+
+        let metal_gloss = json!({ "graphinstances": [{
+            "parent": "Metadata/Materials/MetalRoughBN.fxgraph",
+            "custom_parameters": [
+                { "name": "NormalGlossAO_TEX", "parameters": [{ "path": "Art/Blade_normal.dds" }] },
+                { "name": "UsesGloss", "parameters": [{ "value": true }] }
+            ]
+        }] });
+        assert_eq!(surface_texture(&metal_gloss), Some(("Art/Blade_normal.dds".to_string(), SurfaceMap::NormalGlossAo)));
+    }
+
+    #[test]
+    fn recognizes_well_water_and_transparent_mask_materials() {
+        let well = json!({ "graphinstances": [{ "parent": "Metadata/Effects/Environment/Wells/graph/WaterSphere.fxgraph" }] });
+        assert!(is_water(&well, |_| None));
+        let mask = json!({ "graphinstances": [{ "parent": "Metadata/Art/Textures/masks/transparentobjectsc.fxgraph" }, { "parent": "Metadata/Effects/Graphs/General/ForceAlphaTest.fxgraph" }] });
+        assert!(is_transparent_mask(&mask));
+    }
+
+    #[test]
     fn a_graph_that_overrides_depth_marks_its_material() {
         let cutout = json!({ "graphinstances": [{ "parent": "Metadata/Art/Textures/Misc/cutoutc.fxgraph" }, { "parent": "Metadata/Effects/Graphs/General/BasicColour.fxgraph" }] });
         let blend = |graph: &str| graph.ends_with("cutoutc.fxgraph").then(|| "DepthOverride".to_string());
@@ -426,5 +555,31 @@ mod tests {
         assert!(is_water(&still, |g: &str| g.ends_with("StillWater.fxgraph").then(|| "BackgroundGBufferSurfaces".to_string())));
         let wet_rock = json!({ "graphinstances": [{ "parent": "Metadata/Effects/Graphs/General/BasicWaterMinus.fxgraph" }] });
         assert!(!is_water(&wet_rock, |_: &str| Some("Opaque".to_string())));
+    }
+
+    #[test]
+    fn normal_only_material_does_not_use_normal_map_as_colour_and_reads_parent_graph_albedo() {
+        let mat = json!({
+            "textures": [{ "filename": "Art/Textures/Keth/Pillar01_normal_DXT5.dds" }],
+            "graphinstances": [{
+                "parent": "Metadata/Materials/KethArchitectureBN.fxgraph",
+                "custom_parameters": [{
+                    "name": "NormalAOCurvature_TEX",
+                    "parameters": [{ "path": "Art/Textures/Keth/Pillar01_normal_DXT5.dds", "srgb": false }]
+                }]
+            }]
+        });
+        assert_eq!(colour_texture(&mat), None);
+        assert_eq!(surface_texture(&mat), Some(("Art/Textures/Keth/Pillar01_normal_DXT5.dds".to_string(), SurfaceMap::NormalGlossAo)));
+        let graph = json!({
+            "nodes": [
+                { "type": "InputTexture", "custom_parameter": "NoiseTex", "parameters": [{ "path": "Art/Mask.dds", "srgb": false }] },
+                { "type": "SampleTexture", "custom_parameter": "Base_Albedo", "parameters": [{ "path": "Art/KethBaseStone_colour_DXT1.dds", "srgb": true }] },
+                { "type": "LookUpTexture", "parameters": [{ "path": "Art/Dust_LUT_DXT5.dds", "srgb": true }] }
+            ]
+        });
+        assert_eq!(graph_colour_texture(&graph), Some("Art/KethBaseStone_colour_DXT1.dds".to_string()));
+        assert!(is_water_path("art/models/terrain/islands/tiles/prison/textures/lowerprisonwaterc.mat"));
+        assert!(!is_water_path("art/textures/wetrockc.mat"));
     }
 }

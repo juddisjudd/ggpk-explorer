@@ -435,9 +435,8 @@ bool bend(inout vec3 pos, inout vec3 normal, inout vec4 tangent) {
     int v = gl_VertexID - u_rig_from;
     uvec4 s = texelFetch(u_rig_skin, rig_at(v), 0);
     int base = int(s.x & 0x7fffffffu);
-    bool mirrored = (s.x & 0x80000000u) != 0u;
     uvec4 bones = uvec4(s.y & 0xffffu, s.y >> 16, s.z & 0xffffu, s.z >> 16);
-    vec4 weights = vec4(float(s.w & 0xffu), float((s.w >> 8) & 0xffu), float((s.w >> 16) & 0xffu), float(s.w >> 24));
+    vec4 weights = vec4(float(s.w & 0xffu), float((s.w >> 8) & 0xffu), float((s.w >> 16) & 0xffu), float((s.w >> 24) & 0xffu));
     float total = weights.x + weights.y + weights.z + weights.w;
     if (total <= 0.0) weights = vec4(1.0, 0.0, 0.0, 0.0); else weights /= total;
     vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0);
@@ -454,8 +453,11 @@ bool bend(inout vec3 pos, inout vec3 normal, inout vec4 tangent) {
     vec4 p1 = vec4(p.xyz, 1.0);
     pos = vec3(dot(r0, p1), dot(r1, p1), dot(r2, p1));
     mat3 turn = mat3(r0.x, r1.x, r2.x, r0.y, r1.y, r2.y, r0.z, r1.z, r2.z);
-    normal = dot(n, n) > 0.0 ? normalize(turn * n) : vec3(0.0);
-    tangent = t.w != 0.0 ? vec4(normalize(turn * t.xyz), mirrored ? -t.w : t.w) : vec4(0.0);
+    bool flipped = determinant(turn) < 0.0;
+    vec3 tn = turn * n;
+    normal = dot(n, n) > 0.0 && dot(tn, tn) > 1e-12 ? normalize(tn) : vec3(0.0);
+    vec3 tt = turn * t.xyz;
+    tangent = t.w != 0.0 && dot(tt, tt) > 1e-12 ? vec4(normalize(tt), flipped ? -t.w : t.w) : vec4(0.0);
     return true;
 }
 "#;
@@ -660,24 +662,26 @@ void main() {
     }
     vec3 normal = n;
     float occlusion = 1.0;
-    float gloss = 0.3;
+    float gloss = 0.25;
     float shine = 0.06;
-    float game_gloss = 0.5;
+    float game_gloss = 0.25;
     float specular = 0.04;
     if (u_surface_kind != 0) {
         vec4 m = texture(u_surface, v_uv);
         vec2 xy;
-        if (u_surface_kind == 1) {
+        if (u_surface_kind == 1 || u_surface_kind == 3) {
             xy = m.rg * 2.0 - 1.0;
             occlusion = m.b;
-            gloss = m.a;
-            game_gloss = m.a;
-            shine = 0.04 + 0.5 * m.a;
+            float g = u_surface_kind == 3 ? (1.0 - m.a) : m.a;
+            gloss = g;
+            game_gloss = g;
+            shine = 0.04 + 0.5 * g;
         } else {
             xy = vec2(m.a, m.g) * 2.0 - 1.0;
-            gloss = 0.35;
-            shine = m.r * 0.9;
-            specular = m.r;
+            gloss = m.r * 0.65;
+            game_gloss = m.r * 0.65;
+            shine = 0.04 + 0.45 * m.r;
+            specular = 0.04 + 0.08 * m.r;
         }
         vec3 t = v_tangent.xyz;
         float handed = v_tangent.w;
@@ -774,7 +778,20 @@ float view_depth(float d) {
 // Two layers of the water's normal map drifting across each other, as slopes along the surface.
 vec2 ripples(vec2 at) {
     if (u_surface_kind == 0) {
-        return vec2(sin(at.x * 9.0 + u_time * 1.3) + sin(at.y * 7.0 - u_time * 0.9), cos(at.y * 8.0 + u_time * 1.1) + cos(at.x * 6.0 + at.y * 3.0 - u_time)) * 0.04;
+        // Non-axis-aligned multi-frequency waves avoid grid/polka-dot artifacts on large water planes.
+        vec2 p = at * 3.2;
+        vec2 g = vec2(0.0);
+        vec2 d0 = vec2(0.86, 0.51);
+        vec2 d1 = vec2(-0.42, 0.91);
+        vec2 d2 = vec2(0.28, -0.96);
+        vec2 d3 = vec2(-0.93, -0.37);
+        vec2 d4 = vec2(0.67, -0.74);
+        g += d0 * cos(dot(p, d0) * 1.9 + u_time * 0.75) * 0.30;
+        g += d1 * cos(dot(p, d1) * 3.1 - u_time * 0.62) * 0.24;
+        g += d2 * cos(dot(p, d2) * 5.3 + u_time * 0.95) * 0.16;
+        g += d3 * cos(dot(p, d3) * 8.7 - u_time * 1.15) * 0.10;
+        g += d4 * cos(dot(p, d4) * 13.4 + u_time * 1.40) * 0.06;
+        return g * 0.018;
     }
     vec4 a = texture(u_surface, at + u_time * vec2(0.021, 0.013));
     vec4 b = texture(u_surface, at * 1.6 + u_time * vec2(-0.017, 0.024));
@@ -813,7 +830,7 @@ void main() {
     float nv = max(dot(n, view), 0.0);
     float fresnel = u_reflectiveness + (1.0 - u_reflectiveness) * exp2((-5.55473 * nv - 6.98316) * nv);
     vec3 r = reflect(-view, n);
-    vec3 sky = (u_has_sky & 2) != 0 ? textureLod(u_specular_cube, u_cube_turn * r, 0.0).rgb * u_sky : mix(vec3(0.25, 0.27, 0.3), vec3(0.55, 0.6, 0.68), clamp(dot(r, u_up), 0.0, 1.0));
+    vec3 sky = (u_has_sky & 2) != 0 ? textureLod(u_specular_cube, u_cube_turn * r, u_surface_kind == 0 ? 1.5 : 0.0).rgb * u_sky : mix(vec3(0.25, 0.27, 0.3), vec3(0.55, 0.6, 0.68), clamp(dot(r, u_up), 0.0, 1.0));
     vec3 c = mix(refracted, sky, fresnel) + ggx(u_key, n, view, 0.92, vec3(u_reflectiveness)) * sun;
     o_colour = vec4(max(c, vec3(0.0)), 1.0);
 }
@@ -1868,6 +1885,7 @@ impl Renderer {
                 let kind = match material.surface.as_ref().map(|(_, packing)| *packing) {
                     Some(SurfaceMap::NormalGlossAo) => 1,
                     Some(SurfaceMap::NormalSpec) => 2,
+                    Some(SurfaceMap::NormalRoughAo) => 3,
                     None => 0,
                 };
                 let cut = material.colour.as_ref().and_then(|t| t.cut_out).unwrap_or(0.0);

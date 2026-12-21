@@ -464,12 +464,16 @@ impl ScreenTriangle<'_> {
             let [u, v] = mix(self.uv, share);
             let map = level.sample(u, v).map(|channel| channel / 255.0);
             let (x, y) = match packing {
-                SurfaceMap::NormalGlossAo => (map[0] * 2.0 - 1.0, map[1] * 2.0 - 1.0),
+                SurfaceMap::NormalGlossAo | SurfaceMap::NormalRoughAo => (map[0] * 2.0 - 1.0, map[1] * 2.0 - 1.0),
                 SurfaceMap::NormalSpec => (map[3] * 2.0 - 1.0, map[1] * 2.0 - 1.0),
             };
             (occlusion, gloss, shine) = match packing {
                 SurfaceMap::NormalGlossAo => (map[2], map[3], 0.04 + 0.5 * map[3]),
-                SurfaceMap::NormalSpec => (1.0, 0.35, map[0] * 0.9),
+                SurfaceMap::NormalRoughAo => {
+                    let g = 1.0 - map[3];
+                    (map[2], g, 0.04 + 0.5 * g)
+                }
+                SurfaceMap::NormalSpec => (1.0, map[0] * 0.65, 0.04 + 0.45 * map[0]),
             };
             let tangent = mix(self.tangent, share);
             let along = [0, 1, 2].map(|i| tangent[i] - facing[i] * (tangent[0] * facing[0] + tangent[1] * facing[1] + tangent[2] * facing[2]));
@@ -1322,7 +1326,7 @@ impl MeshPreviewState {
     /// A view from high above, as the game's camera looks at a level.
     pub fn looking_down() -> Self {
         let home = navigate::Pose { pitch: 0.95, ..navigate::Pose::default() };
-        Self { pose: home, home, ..Self::default() }
+        Self { pose: home, home, game_shaders: true, ..Self::default() }
     }
 }
 
@@ -1388,6 +1392,72 @@ impl Camera {
         let y = dot(d, self.up) / z * self.focal;
         Some((Pos2::new(self.center.x + x, self.center.y - y), z))
     }
+
+    fn ray(&self, p: Pos2) -> [f32; 3] {
+        let (dx, dy) = ((p.x - self.center.x) / self.focal, (self.center.y - p.y) / self.focal);
+        norm([0, 1, 2].map(|k| self.fwd[k] + self.right[k] * dx + self.up[k] * dy))
+    }
+
+    fn intersect_z(&self, p: Pos2, z: f32) -> Option<[f32; 3]> {
+        let r = self.ray(p);
+        if r[2].abs() < 1e-5 {
+            return None;
+        }
+        let t = (z - self.eye[2]) / r[2];
+        (t > 0.0).then(|| [self.eye[0] + r[0] * t, self.eye[1] + r[1] * t, z])
+    }
+}
+
+/// One placed hideout doodad projected as a selectable 3D viewport marker.
+#[derive(Clone, Debug)]
+pub struct DoodadMarker {
+    pub index: usize,
+    pub pos: [f32; 3],
+    pub angle: f32,
+    pub flipped: bool,
+    pub selected: bool,
+    pub label: String,
+    pub bounds: Option<([f32; 3], [f32; 3])>,
+}
+
+/// Metadata for the currently selected doodad shown in the 3D floating HUD bar.
+#[derive(Clone, Debug)]
+pub struct SelectedHudInfo {
+    pub name: String,
+    pub angle_deg: f32,
+    pub variation: usize,
+    pub variation_count: usize,
+    pub flipped: bool,
+    pub is_mtx: bool,
+}
+
+/// Interactive overlay drawn on top of the 3D viewport during hideout editing.
+pub struct EditorOverlay<'a> {
+    pub markers: &'a [DoodadMarker],
+    pub show_unselected_markers: bool,
+    pub placing: Option<SelectedHudInfo>,
+    pub selected: Option<SelectedHudInfo>,
+    pub moving_selected: bool,
+    pub default_z: f32,
+}
+
+/// Pointer and gizmo interactions reported back from the 3D editor overlay.
+#[derive(Default, Clone, Debug)]
+pub struct OverlayEvent {
+    pub clicked_marker: Option<usize>,
+    pub deselect: bool,
+    pub cancel_mode: bool,
+    pub toggle_move_mode: bool,
+    pub clicked_ground: Option<[f32; 3]>,
+    pub shift_clicked_ground: Option<[f32; 3]>,
+    pub moved_selected: Option<[f32; 3]>,
+    pub rotated_selected: Option<f32>,
+    pub live_preview: Option<(usize, [f32; 3], f32)>,
+    pub rotate_delta_deg: Option<f32>,
+    pub variation_delta: i32,
+    pub toggle_flip: bool,
+    pub duplicate: bool,
+    pub delete: bool,
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -1445,6 +1515,22 @@ impl MeshPreview {
     /// Every material it draws is pushed to `wanted`, which keeps the decoded ones from being dropped while they are on screen.
     #[allow(clippy::too_many_arguments)]
     pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, lighting: Option<&Arc<Lighting>>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+        Self::show_posed_with_overlay(ui, id, mesh, motion, lighting, state, materials, wanted, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_posed_with_overlay(
+        ui: &mut egui::Ui,
+        id: u64,
+        mesh: &MeshData,
+        motion: Option<&Motion>,
+        lighting: Option<&Arc<Lighting>>,
+        state: &mut MeshPreviewState,
+        materials: &Materials,
+        wanted: &mut Vec<String>,
+        overlay: Option<&EditorOverlay<'_>>,
+    ) -> OverlayEvent {
+        let mut event = OverlayEvent::default();
         let dark = ui.visuals().dark_mode;
         let is_skeleton = mesh.indices.is_empty();
         let (positions, normals, tangents) = match motion.and_then(|m| m.posed) {
@@ -1536,7 +1622,10 @@ impl MeshPreview {
             false => mesh.shapes.iter().enumerate().filter(|(i, _)| !undrawn(*i)).map(|(_, (_, start, count))| (*start.max(&tri_start), (start + count).min(tri_end))).filter(|(first, end)| first < end).collect(),
         };
         let game_turn = (state.z_up && !is_skeleton).then(|| lighting.map_or(0.0, |l| l.env.camera_turn));
-        let gizmo = navigate::steer(ui, &resp, rect, &frame, state, game_turn, |eye, ray| navigate::pick(positions, &mesh.indices, drawn.into_iter().flat_map(|(first, end)| first..end), eye, ray));
+        let pre_cam = frame.camera(&state.pose, rect);
+        let gizmo_state = overlay.map(|ov| editor_gizmo_interact(ui, id, rect, &pre_cam, ov, &mut event));
+        let allow_primary_drag = gizmo_state.as_ref().is_none_or(|g| !g.busy);
+        let gizmo = navigate::steer(ui, &resp, rect, &frame, state, game_turn, allow_primary_drag, |eye, ray| navigate::pick(positions, &mesh.indices, drawn.into_iter().flat_map(|(first, end)| first..end), eye, ray));
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, if dark { Color32::from_rgb(22, 22, 28) } else { Color32::from_rgb(240, 240, 246) });
@@ -1576,7 +1665,7 @@ impl MeshPreview {
             }
             draw_bones(&painter, 2.0);
             gizmo.draw(&painter, dark);
-            return;
+            return event;
         }
 
         let total = tri_end - tri_start;
@@ -1664,8 +1753,11 @@ impl MeshPreview {
                 if state.bones {
                     draw_bones(&painter, 1.5);
                 }
+                if let (Some(ov), Some(gs)) = (overlay, &gizmo_state) {
+                    draw_editor_overlay(ui, &painter, &resp, rect, &cam, positions, mesh, ov, gs, &mut event);
+                }
                 gizmo.draw(&painter, dark);
-                return;
+                return event;
             }
         }
         let projected: Vec<Option<(Pos2, f32)>> = positions.iter().map(|p| cam.project(*p)).collect();
@@ -1798,8 +1890,684 @@ impl MeshPreview {
         if stride > 1 {
             painter.text(rect.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, format!("showing every {}th triangle", stride), egui::FontId::proportional(11.0), Color32::from_rgb(245, 158, 11));
         }
+        if let (Some(ov), Some(gs)) = (overlay, &gizmo_state) {
+            draw_editor_overlay(ui, &painter, &resp, rect, &cam, positions, mesh, ov, gs, &mut event);
+        }
         gizmo.draw(&painter, dark);
+        event
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GizmoDragKind {
+    MoveFree,
+    MoveX,
+    MoveY,
+    Rotate,
+}
+
+#[derive(Clone, Copy)]
+struct GizmoDragPersist {
+    index: usize,
+    kind: GizmoDragKind,
+    start_pos: [f32; 3],
+    grab_offset: [f32; 2],
+    preview_pos: [f32; 3],
+    preview_angle: f32,
+}
+
+#[derive(Default)]
+struct GizmoInteractState {
+    busy: bool,
+    hovered_handle: Option<GizmoDragKind>,
+    active: Option<GizmoDragPersist>,
+}
+
+fn hud_bar_rect(rect: Rect) -> Rect {
+    let w = (rect.width() - 24.0).clamp(240.0, 680.0);
+    let h = 38.0;
+    Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 28.0), Vec2::new(w, h))
+}
+
+fn gizmo_world_scale(cam: &Camera, pos: [f32; 3]) -> f32 {
+    let d = [pos[0] - cam.eye[0], pos[1] - cam.eye[1], pos[2] - cam.eye[2]];
+    let dist = dot(d, d).sqrt();
+    (dist * 0.085).clamp(42.0, 240.0)
+}
+
+fn editor_gizmo_interact(
+    ui: &mut egui::Ui,
+    id: u64,
+    rect: Rect,
+    cam: &Camera,
+    ov: &EditorOverlay<'_>,
+    event: &mut OverlayEvent,
+) -> GizmoInteractState {
+    let mut out = GizmoInteractState::default();
+    let store_id = egui::Id::new(("hideout_gizmo_drag", id));
+    let mut active: Option<GizmoDragPersist> = ui.data(|d| d.get_temp(store_id));
+
+    let has_hud = ov.selected.is_some() || ov.placing.is_some();
+    let over_hud = has_hud
+        && ui.input(|i| i.pointer.hover_pos().or(i.pointer.press_origin())).is_some_and(|p| hud_bar_rect(rect).contains(p));
+    if ov.moving_selected || ov.placing.is_some() {
+        if active.is_some() {
+            ui.data_mut(|d| d.remove::<GizmoDragPersist>(store_id));
+        }
+        out.busy = over_hud;
+        return out;
+    }
+
+    let Some(sel) = ov.markers.iter().find(|m| m.selected) else {
+        if active.is_some() {
+            ui.data_mut(|d| d.remove::<GizmoDragPersist>(store_id));
+        }
+        out.busy = over_hud;
+        return out;
+    };
+    if active.is_some_and(|a| a.index != sel.index) {
+        active = None;
+    }
+
+    let pos = active.map_or(sel.pos, |a| a.preview_pos);
+    let angle = active.map_or(sel.angle, |a| a.preview_angle);
+    let scale = gizmo_world_scale(cam, pos);
+    let ring_r = scale * 0.72;
+    let axis_len = scale * 1.05;
+
+    let origin_s = cam.project(pos).map(|(p, _)| p);
+    let x_tip_s = cam.project([pos[0] + axis_len, pos[1], pos[2]]).map(|(p, _)| p);
+    let y_tip_s = cam.project([pos[0], pos[1] + axis_len, pos[2]]).map(|(p, _)| p);
+    let rot_knob_s = cam.project([pos[0] + angle.cos() * ring_r, pos[1] + angle.sin() * ring_r, pos[2]]).map(|(p, _)| p);
+
+    let interact_handle = |ui: &mut egui::Ui, pt: Option<Pos2>, tag: &str, radius: f32| -> Option<egui::Response> {
+        let pt = pt.filter(|p| rect.contains(*p))?;
+        let r = Rect::from_center_size(pt, Vec2::splat(radius * 2.0));
+        Some(ui.interact(r, egui::Id::new(("hideout_gizmo", id, tag)), egui::Sense::drag()))
+    };
+
+    let handles = [
+        (GizmoDragKind::Rotate, interact_handle(ui, rot_knob_s, "rot", 15.0)),
+        (GizmoDragKind::MoveX, interact_handle(ui, x_tip_s, "x", 15.0)),
+        (GizmoDragKind::MoveY, interact_handle(ui, y_tip_s, "y", 15.0)),
+        (GizmoDragKind::MoveFree, interact_handle(ui, origin_s, "move", 16.0)),
+    ];
+
+    let pointer = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
+    let shift = ui.input(|i| i.modifiers.shift);
+
+    for (kind, resp) in &handles {
+        let Some(resp) = resp else { continue };
+        if resp.hovered() {
+            out.hovered_handle = Some(*kind);
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            let hit = pointer.and_then(|p| cam.intersect_z(p, sel.pos[2])).unwrap_or(sel.pos);
+            active = Some(GizmoDragPersist {
+                index: sel.index,
+                kind: *kind,
+                start_pos: sel.pos,
+                grab_offset: [sel.pos[0] - hit[0], sel.pos[1] - hit[1]],
+                preview_pos: sel.pos,
+                preview_angle: sel.angle,
+            });
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) {
+            if let (Some(drag), Some(pt)) = (active.as_mut(), pointer) {
+                if drag.kind == *kind {
+                    if let Some(hit) = cam.intersect_z(pt, drag.start_pos[2]) {
+                        match drag.kind {
+                            GizmoDragKind::MoveFree => {
+                                drag.preview_pos = [hit[0] + drag.grab_offset[0], hit[1] + drag.grab_offset[1], drag.start_pos[2]];
+                            }
+                            GizmoDragKind::MoveX => {
+                                drag.preview_pos = [hit[0] + drag.grab_offset[0], drag.start_pos[1], drag.start_pos[2]];
+                            }
+                            GizmoDragKind::MoveY => {
+                                drag.preview_pos = [drag.start_pos[0], hit[1] + drag.grab_offset[1], drag.start_pos[2]];
+                            }
+                            GizmoDragKind::Rotate => {
+                                let mut a = (hit[1] - drag.start_pos[1]).atan2(hit[0] - drag.start_pos[0]);
+                                if shift {
+                                    let step = 15.0_f32.to_radians();
+                                    a = (a / step).round() * step;
+                                }
+                                drag.preview_angle = a.rem_euclid(std::f32::consts::TAU);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some(drag) = active.take() {
+                match drag.kind {
+                    GizmoDragKind::MoveFree | GizmoDragKind::MoveX | GizmoDragKind::MoveY => {
+                        event.moved_selected = Some(drag.preview_pos);
+                    }
+                    GizmoDragKind::Rotate => {
+                        event.rotated_selected = Some(drag.preview_angle);
+                    }
+                }
+            }
+        }
+    }
+
+    // If the mouse button was released outside handle hit boxes, commit and clear the drag.
+    if active.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+        if let Some(drag) = active.take() {
+            match drag.kind {
+                GizmoDragKind::MoveFree | GizmoDragKind::MoveX | GizmoDragKind::MoveY => {
+                    event.moved_selected = Some(drag.preview_pos);
+                }
+                GizmoDragKind::Rotate => {
+                    event.rotated_selected = Some(drag.preview_angle);
+                }
+            }
+        }
+    }
+
+    if let Some(drag) = active {
+        ui.data_mut(|d| d.insert_temp(store_id, drag));
+        event.live_preview = Some((drag.index, drag.preview_pos, drag.preview_angle));
+        ui.ctx().set_cursor_icon(match drag.kind {
+            GizmoDragKind::Rotate => egui::CursorIcon::Grabbing,
+            _ => egui::CursorIcon::Move,
+        });
+    } else {
+        ui.data_mut(|d| d.remove::<GizmoDragPersist>(store_id));
+        if let Some(kind) = out.hovered_handle {
+            ui.ctx().set_cursor_icon(match kind {
+                GizmoDragKind::Rotate => egui::CursorIcon::Grab,
+                _ => egui::CursorIcon::Move,
+            });
+        }
+    }
+
+    out.busy = active.is_some() || out.hovered_handle.is_some() || over_hud;
+    out.active = active;
+    out
+}
+
+/// Tests a camera ray `(eye, dir)` against a doodad's oriented local bounding box; returns `(t_hit, volume)`.
+fn ray_obb_hit(
+    eye: [f32; 3],
+    dir: [f32; 3],
+    pos: [f32; 3],
+    angle: f32,
+    flipped: bool,
+    (mut lo, mut hi): ([f32; 3], [f32; 3]),
+) -> Option<(f32, f32)> {
+    // Pad flat props slightly so floor decals, ferns, and rubble are easy to pick.
+    for k in 0..3 {
+        if hi[k] - lo[k] < 16.0 {
+            let mid = (lo[k] + hi[k]) * 0.5;
+            lo[k] = mid - 8.0;
+            hi[k] = mid + 8.0;
+        }
+    }
+    let (s, c) = angle.sin_cos();
+    let to_local = |v: [f32; 3]| -> [f32; 3] {
+        let mut x = v[0] * c + v[1] * s;
+        let y = -v[0] * s + v[1] * c;
+        if flipped {
+            x = -x;
+        }
+        [x, y, v[2]]
+    };
+    let o = to_local([eye[0] - pos[0], eye[1] - pos[1], eye[2] - pos[2]]);
+    let d = to_local(dir);
+    let (mut tmin, mut tmax) = (0.0_f32, f32::INFINITY);
+    for k in 0..3 {
+        if d[k].abs() < 1e-7 {
+            if o[k] < lo[k] || o[k] > hi[k] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d[k];
+            let mut t1 = (lo[k] - o[k]) * inv;
+            let mut t2 = (hi[k] - o[k]) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    let vol = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+    Some((tmin, vol))
+}
+
+/// Projects and paints a 3D wireframe bounding box (with translucent floor base) around a doodad.
+fn draw_obb_highlight(
+    painter: &egui::Painter,
+    cam: &Camera,
+    pos: [f32; 3],
+    angle: f32,
+    flipped: bool,
+    (lo, hi): ([f32; 3], [f32; 3]),
+    color: Color32,
+    fill_alpha: u8,
+) -> Option<Pos2> {
+    let (s, c) = angle.sin_cos();
+    let to_world = |x: f32, y: f32, z: f32| -> [f32; 3] {
+        let fx = if flipped { -x } else { x };
+        [pos[0] + fx * c - y * s, pos[1] + fx * s + y * c, pos[2] + z]
+    };
+    let corners: [Option<Pos2>; 8] = [
+        cam.project(to_world(lo[0], lo[1], lo[2])).map(|(p, _)| p),
+        cam.project(to_world(hi[0], lo[1], lo[2])).map(|(p, _)| p),
+        cam.project(to_world(hi[0], hi[1], lo[2])).map(|(p, _)| p),
+        cam.project(to_world(lo[0], hi[1], lo[2])).map(|(p, _)| p),
+        cam.project(to_world(lo[0], lo[1], hi[2])).map(|(p, _)| p),
+        cam.project(to_world(hi[0], lo[1], hi[2])).map(|(p, _)| p),
+        cam.project(to_world(hi[0], hi[1], hi[2])).map(|(p, _)| p),
+        cam.project(to_world(lo[0], hi[1], hi[2])).map(|(p, _)| p),
+    ];
+    // Translucent fill on the lower face (-Z is up, so hi[2] is the floor base).
+    if fill_alpha > 0 {
+        if let [Some(a), Some(b), Some(c), Some(d)] = [corners[4], corners[5], corners[6], corners[7]] {
+            painter.add(egui::Shape::convex_polygon(
+                vec![a, b, c, d],
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha),
+                Stroke::NONE,
+            ));
+        }
+    }
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    let stroke = Stroke::new(1.8_f32, color);
+    let side_stroke = Stroke::new(1.2_f32, color.gamma_multiply(0.75));
+    for (ei, &(a, b)) in EDGES.iter().enumerate() {
+        if let (Some(pa), Some(pb)) = (corners[a], corners[b]) {
+            painter.line_segment([pa, pb], if ei >= 8 { side_stroke } else { stroke });
+        }
+    }
+    // Anchor label pill above the highest projected corner.
+    let mut top: Option<Pos2> = None;
+    let mut sum_x = 0.0_f32;
+    let mut count = 0;
+    for pt in corners.into_iter().flatten() {
+        sum_x += pt.x;
+        count += 1;
+        top = Some(match top {
+            Some(cur) if cur.y < pt.y => cur,
+            _ => pt,
+        });
+    }
+    top.map(|t| Pos2::new(sum_x / count.max(1) as f32, t.y))
+}
+
+fn draw_ground_ring(painter: &egui::Painter, cam: &Camera, center: [f32; 3], ring_r: f32, angle: f32, color: Color32) {
+    const SEGS: usize = 32;
+    let ring_pts: Vec<Option<Pos2>> = (0..=SEGS)
+        .map(|i| {
+            let th = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+            cam.project([center[0] + th.cos() * ring_r, center[1] + th.sin() * ring_r, center[2]]).map(|(p, _)| p)
+        })
+        .collect();
+    for pair in ring_pts.windows(2) {
+        if let [Some(a), Some(b)] = pair {
+            painter.line_segment([*a, *b], Stroke::new(2.0_f32, color));
+        }
+    }
+    if let (Some((c, _)), Some((tip, _))) = (
+        cam.project(center),
+        cam.project([center[0] + angle.cos() * ring_r, center[1] + angle.sin() * ring_r, center[2]]),
+    ) {
+        painter.line_segment([c, tip], Stroke::new(2.2_f32, color));
+        painter.circle_filled(tip, 4.5, color);
+        painter.circle_filled(c, 4.0, color);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_editor_overlay(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    resp: &egui::Response,
+    rect: Rect,
+    cam: &Camera,
+    positions: &[[f32; 3]],
+    mesh: &MeshData,
+    ov: &EditorOverlay<'_>,
+    gs: &GizmoInteractState,
+    event: &mut OverlayEvent,
+) {
+    let hud_rect = hud_bar_rect(rect);
+    let has_hud = ov.selected.is_some() || ov.placing.is_some();
+    let hover = resp.hover_pos().filter(|p| rect.contains(*p) && !(has_hud && hud_rect.contains(*p)));
+    let mut hovered_obb: Option<(usize, f32, f32)> = None;
+    let mut hovered_dot: Option<(usize, Pos2, f32)> = None;
+    let mut selected_draw: Option<&DoodadMarker> = None;
+
+    let can_pick = !gs.busy && !ov.moving_selected && ov.placing.is_none();
+    let ray = can_pick.then(|| hover.map(|h| cam.ray(h))).flatten();
+    let dense = ov.markers.len() > 80;
+    let pick_radius = if ov.show_unselected_markers { 14.0 } else { 18.0 };
+    for m in ov.markers {
+        if let (Some(ray), Some(bounds)) = (ray, m.bounds) {
+            if let Some((t, vol)) = ray_obb_hit(cam.eye, ray, m.pos, m.angle, m.flipped, bounds) {
+                let better = match hovered_obb {
+                    None => true,
+                    Some((_, bt, bvol)) => {
+                        // Prefer a much smaller prop standing inside a large pavilion's bounding box.
+                        if (t - bt).abs() < 240.0 && vol < bvol * 0.25 {
+                            true
+                        } else if (t - bt).abs() < 240.0 && bvol < vol * 0.25 {
+                            false
+                        } else {
+                            t < bt
+                        }
+                    }
+                };
+                if better {
+                    hovered_obb = Some((m.index, t, vol));
+                }
+            }
+        }
+        let Some((screen, depth)) = cam.project(m.pos) else { continue };
+        if !rect.contains(screen) {
+            continue;
+        }
+        if can_pick {
+            if let Some(h) = hover {
+                if screen.distance(h) <= pick_radius && hovered_dot.is_none_or(|(_, _, d)| depth < d) {
+                    hovered_dot = Some((m.index, screen, depth));
+                }
+            }
+        }
+        if m.selected {
+            selected_draw = Some(m);
+        } else if ov.show_unselected_markers {
+            let (r, alpha) = if dense { (2.5, 95) } else { (4.0, 175) };
+            painter.circle_filled(screen, r, Color32::from_rgba_unmultiplied(56, 189, 248, alpha));
+            if !dense {
+                painter.circle_stroke(screen, r, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(15, 23, 42, 220)));
+            }
+        }
+    }
+
+    let hovered_idx = hovered_obb.map(|(i, _, _)| i).or_else(|| hovered_dot.map(|(i, _, _)| i));
+    if let Some(idx) = hovered_idx {
+        if let Some(m) = ov.markers.iter().find(|m| m.index == idx) {
+            if !m.selected {
+                let cyan = Color32::from_rgb(56, 189, 248);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                let label_pos = m
+                    .bounds
+                    .and_then(|b| draw_obb_highlight(painter, cam, m.pos, m.angle, m.flipped, b, cyan, 32))
+                    .or_else(|| {
+                        let (screen, _) = cam.project(m.pos)?;
+                        painter.circle_stroke(screen, 9.0, Stroke::new(1.8_f32, cyan));
+                        Some(screen)
+                    });
+                if let Some(top) = label_pos {
+                    draw_label_pill(painter, top + Vec2::new(0.0, -14.0), &m.label, Color32::from_rgb(226, 232, 240));
+                }
+            }
+        }
+    }
+
+    if let Some(m) = selected_draw.filter(|_| !ov.moving_selected && ov.placing.is_none()) {
+        let pos = gs.active.map_or(m.pos, |a| a.preview_pos);
+        let angle = gs.active.map_or(m.angle, |a| a.preview_angle);
+        let scale = gizmo_world_scale(cam, pos);
+        let ring_r = scale * 0.72;
+        let axis_len = scale * 1.05;
+        let gold = Color32::from_rgb(250, 204, 21);
+        let red = Color32::from_rgb(248, 113, 113);
+        let green = Color32::from_rgb(74, 222, 128);
+
+        if let Some(bounds) = m.bounds {
+            draw_obb_highlight(painter, cam, pos, angle, m.flipped, bounds, gold.gamma_multiply(0.85), 22);
+        }
+
+        // 3D ground rotation ring around the selected doodad.
+        const SEGS: usize = 32;
+        let ring_hot = gs.hovered_handle == Some(GizmoDragKind::Rotate) || gs.active.is_some_and(|a| a.kind == GizmoDragKind::Rotate);
+        let ring_stroke = Stroke::new(if ring_hot { 2.4_f32 } else { 1.5_f32 }, if ring_hot { gold } else { gold.gamma_multiply(0.65) });
+        let ring_pts: Vec<Option<Pos2>> = (0..=SEGS)
+            .map(|i| {
+                let th = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                cam.project([pos[0] + th.cos() * ring_r, pos[1] + th.sin() * ring_r, pos[2]]).map(|(p, _)| p)
+            })
+            .collect();
+        for pair in ring_pts.windows(2) {
+            if let [Some(a), Some(b)] = pair {
+                painter.line_segment([*a, *b], ring_stroke);
+            }
+        }
+
+        if let Some((screen, _)) = cam.project(pos) {
+            // +X (red) and +Y (green) move arrows.
+            for (kind, tip_world, color, axis_tag) in [
+                (GizmoDragKind::MoveX, [pos[0] + axis_len, pos[1], pos[2]], red, "X"),
+                (GizmoDragKind::MoveY, [pos[0], pos[1] + axis_len, pos[2]], green, "Y"),
+            ] {
+                if let Some((tip, _)) = cam.project(tip_world) {
+                    let hot = gs.hovered_handle == Some(kind) || gs.active.is_some_and(|a| a.kind == kind);
+                    painter.line_segment([screen, tip], Stroke::new(if hot { 3.2_f32 } else { 2.2_f32 }, color));
+                    painter.circle_filled(tip, if hot { 8.5 } else { 7.0 }, color);
+                    painter.text(tip, egui::Align2::CENTER_CENTER, axis_tag, egui::FontId::proportional(9.5), Color32::from_rgb(15, 17, 24));
+                }
+            }
+
+            // Facing arrow + draggable rotation knob on the ring.
+            if let Some((knob, _)) = cam.project([pos[0] + angle.cos() * ring_r, pos[1] + angle.sin() * ring_r, pos[2]]) {
+                painter.line_segment([screen, knob], Stroke::new(2.0_f32, gold));
+                painter.circle_filled(knob, if ring_hot { 9.0 } else { 7.5 }, gold);
+                painter.circle_stroke(knob, if ring_hot { 9.0 } else { 7.5 }, Stroke::new(1.5_f32, Color32::from_rgb(15, 17, 24)));
+                painter.text(knob, egui::Align2::CENTER_CENTER, "↻", egui::FontId::proportional(10.0), Color32::from_rgb(15, 17, 24));
+            }
+
+            // Center free-move handle.
+            let move_hot = gs.hovered_handle == Some(GizmoDragKind::MoveFree) || gs.active.is_some_and(|a| a.kind == GizmoDragKind::MoveFree);
+            painter.circle_filled(screen, if move_hot { 11.0 } else { 9.0 }, Color32::from_rgba_unmultiplied(15, 23, 42, 220));
+            painter.circle_stroke(screen, if move_hot { 11.0 } else { 9.0 }, Stroke::new(2.0_f32, if move_hot { Color32::WHITE } else { gold }));
+            painter.text(screen, egui::Align2::CENTER_CENTER, "✥", egui::FontId::proportional(11.0), if move_hot { Color32::WHITE } else { gold });
+
+            let status_label = match gs.active {
+                Some(drag) if drag.kind == GizmoDragKind::Rotate => {
+                    format!("{} · {:.0}° (Shift = 15° snap)", m.label, drag.preview_angle.to_degrees().rem_euclid(360.0))
+                }
+                Some(_) => format!("Moving {}", m.label),
+                None => m.label.clone(),
+            };
+            draw_label_pill(painter, screen + Vec2::new(0.0, -24.0), &status_label, gold);
+        }
+    }
+
+    let shift = ui.input(|i| i.modifiers.shift);
+    let target_z = selected_draw.map_or(ov.default_z, |m| m.pos[2]);
+    if !gs.busy {
+        if let Some(h) = hover {
+            if let Some(placing) = &ov.placing {
+                if let Some(world) = cam.intersect_z(h, ov.default_z) {
+                    let accent = Color32::from_rgb(74, 222, 128);
+                    let ring_r = gizmo_world_scale(cam, world) * 0.55;
+                    draw_ground_ring(painter, cam, world, ring_r, placing.angle_deg.to_radians(), accent);
+                    if let Some((pt, _)) = cam.project(world) {
+                        draw_label_pill(painter, pt + Vec2::new(0.0, -22.0), &format!("Place {} · Click floor", placing.name), accent);
+                    }
+                }
+            } else if ov.moving_selected || (shift && ov.selected.is_some()) {
+                if let Some(world) = cam.intersect_z(h, target_z) {
+                    let accent = Color32::from_rgb(250, 204, 21);
+                    let ring_r = gizmo_world_scale(cam, world) * 0.55;
+                    let ang = selected_draw.map_or(0.0, |m| m.angle);
+                    if let Some(m) = selected_draw {
+                        if ov.moving_selected {
+                            event.live_preview = Some((m.index, world, ang));
+                        }
+                        if let Some(bounds) = m.bounds {
+                            draw_obb_highlight(painter, cam, world, ang, m.flipped, bounds, accent, 26);
+                        }
+                    }
+                    draw_ground_ring(painter, cam, world, ring_r, ang, accent);
+                    if let Some((pt, _)) = cam.project(world) {
+                        let name = ov.selected.as_ref().map_or("decoration", |s| s.name.as_str());
+                        draw_label_pill(painter, pt + Vec2::new(0.0, -22.0), &format!("Drop {name} here"), accent);
+                    }
+                }
+            }
+        }
+    }
+
+    if !gs.busy && resp.secondary_clicked() && (ov.placing.is_some() || ov.moving_selected) {
+        event.cancel_mode = true;
+    }
+
+    if !gs.busy && resp.clicked() {
+        if let Some(click) = resp.interact_pointer_pos().filter(|p| rect.contains(*p) && !(has_hud && hud_rect.contains(*p))) {
+            let pick_ground = || {
+                let ray = cam.ray(click);
+                let ground_tris = mesh
+                    .shapes
+                    .iter()
+                    .filter(|(name, _, _)| is_ground_shape(name))
+                    .flat_map(|(_, start, count)| *start..(*start + *count));
+                navigate::pick(positions, &mesh.indices, ground_tris, cam.eye, ray)
+                    .or_else(|| cam.intersect_z(click, target_z))
+            };
+            if ov.placing.is_some() {
+                event.clicked_ground = pick_ground();
+            } else if ov.moving_selected || (shift && ov.selected.is_some()) {
+                event.moved_selected = pick_ground();
+            } else if let Some(idx) = hovered_idx {
+                event.clicked_marker = Some(idx);
+            } else if ov.selected.is_some() {
+                event.deselect = true;
+            }
+        }
+    }
+
+    // Floating quick-action HUD bar at the bottom-center of the 3D viewport.
+    let dark = ui.visuals().dark_mode;
+    let fill = if dark { Color32::from_rgba_unmultiplied(18, 20, 28, 238) } else { Color32::from_rgba_unmultiplied(248, 250, 252, 242) };
+    let mtx_ink = if dark { Color32::from_rgb(250, 204, 21) } else { Color32::from_rgb(180, 83, 9) };
+    if let Some(placing) = &ov.placing {
+        let green = if dark { Color32::from_rgb(74, 222, 128) } else { Color32::from_rgb(21, 128, 61) };
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
+            ui.centered_and_justified(|ui| {
+                egui::Frame::none()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.2_f32, green.gamma_multiply(0.7)))
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(egui::RichText::new(format!("Placing: {}", placing.name)).small().strong().color(green));
+                            ui.separator();
+                            if ui.small_button("↺").on_hover_text("Rotate -45° (Q)").clicked() {
+                                event.rotate_delta_deg = Some(-45.0);
+                            }
+                            ui.label(egui::RichText::new(format!("{:.0}°", placing.angle_deg)).small().weak());
+                            if ui.small_button("↻").on_hover_text("Rotate +45° (E / R)").clicked() {
+                                event.rotate_delta_deg = Some(45.0);
+                            }
+                            if placing.variation_count > 1 {
+                                ui.separator();
+                                if ui.small_button("◀").on_hover_text("Previous variation").clicked() {
+                                    event.variation_delta = -1;
+                                }
+                                ui.label(egui::RichText::new(format!("{}/{}", placing.variation + 1, placing.variation_count)).small().weak());
+                                if ui.small_button("▶").on_hover_text("Next variation").clicked() {
+                                    event.variation_delta = 1;
+                                }
+                            }
+                            ui.separator();
+                            let mut flipped = placing.flipped;
+                            if ui.toggle_value(&mut flipped, "Flip").on_hover_text("Mirror before placing (F)").changed() {
+                                event.toggle_flip = true;
+                            }
+                            if ui.small_button("Done").on_hover_text("Stop placing (Esc or Right-click)").clicked() {
+                                event.cancel_mode = true;
+                            }
+                        });
+                    });
+            });
+        });
+    } else if let Some(sel) = &ov.selected {
+        let gold = Color32::from_rgb(250, 204, 21);
+        let stroke = Stroke::new(
+            if ov.moving_selected { 1.4_f32 } else { 1.0_f32 },
+            if ov.moving_selected { gold } else if dark { Color32::from_rgb(64, 68, 84) } else { Color32::from_rgb(203, 213, 225) },
+        );
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
+            ui.centered_and_justified(|ui| {
+                egui::Frame::none()
+                    .fill(fill)
+                    .stroke(stroke)
+                    .rounding(egui::Rounding::same(8.0))
+                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.label(egui::RichText::new(&sel.name).small().strong());
+                            if sel.is_mtx {
+                                ui.label(egui::RichText::new("MTX").size(9.5).color(mtx_ink));
+                            }
+                            ui.separator();
+                            let mut mv = ov.moving_selected;
+                            let mv_label = if ov.moving_selected { "Click floor..." } else { "Move" };
+                            if ui.toggle_value(&mut mv, mv_label).on_hover_text("Move decoration with cursor (M)").changed() {
+                                event.toggle_move_mode = true;
+                            }
+                            if ui.small_button("↺").on_hover_text("Rotate -45° (Q)").clicked() {
+                                event.rotate_delta_deg = Some(-45.0);
+                            }
+                            ui.label(egui::RichText::new(format!("{:.0}°", sel.angle_deg)).small().weak());
+                            if ui.small_button("↻").on_hover_text("Rotate +45° (E / R)").clicked() {
+                                event.rotate_delta_deg = Some(45.0);
+                            }
+                            if sel.variation_count > 1 {
+                                ui.separator();
+                                if ui.small_button("◀").on_hover_text("Previous variation").clicked() {
+                                    event.variation_delta = -1;
+                                }
+                                ui.label(egui::RichText::new(format!("{}/{}", sel.variation + 1, sel.variation_count)).small().weak());
+                                if ui.small_button("▶").on_hover_text("Next variation").clicked() {
+                                    event.variation_delta = 1;
+                                }
+                            }
+                            ui.separator();
+                            let mut flipped = sel.flipped;
+                            if ui.toggle_value(&mut flipped, "Flip").on_hover_text("Mirror decoration (F)").changed() {
+                                event.toggle_flip = true;
+                            }
+                            if ui.small_button("Copy").on_hover_text("Duplicate decoration (D)").clicked() {
+                                event.duplicate = true;
+                            }
+                            if ui.small_button("Delete").on_hover_text("Remove decoration (Del)").clicked() {
+                                event.delete = true;
+                            }
+                            if ui.small_button("✕").on_hover_text("Deselect (Esc)").clicked() {
+                                event.deselect = true;
+                            }
+                        });
+                    });
+            });
+        });
+    } else {
+        let hint = "Click any decoration to edit · Pick from Add tab to place";
+        draw_label_pill(painter, Pos2::new(rect.center().x, rect.bottom() - 18.0), hint, Color32::from_rgb(180, 186, 200));
+    }
+}
+
+fn draw_label_pill(painter: &egui::Painter, center: Pos2, text: &str, color: Color32) {
+    let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.0), color);
+    let size = galley.size() + Vec2::new(10.0, 4.0);
+    let box_rect = Rect::from_center_size(center, size);
+    painter.rect_filled(box_rect, 4.0, Color32::from_rgba_unmultiplied(15, 17, 24, 215));
+    painter.galley(box_rect.min + Vec2::new(5.0, 2.0), galley, Color32::PLACEHOLDER);
 }
 
 #[cfg(test)]
@@ -2126,6 +2894,20 @@ mod tests {
         let t = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 2.0, 3.0, 1.0]];
         let r = mul(&t, &t);
         assert_eq!(r[3], [2.0, 4.0, 6.0, 1.0]);
+    }
+
+    #[test]
+    fn ray_obb_hit_intersects_rotated_and_flipped_doodad_box() {
+        let bounds = ([-20.0, -50.0, -100.0], [20.0, 50.0, 0.0]);
+        // Rotate 90 degrees so the long 100-unit axis lies along X instead of Y.
+        let hit = ray_obb_hit([40.0, 0.0, -200.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2, false, bounds);
+        assert!(hit.is_some());
+        let miss = ray_obb_hit([0.0, 40.0, -200.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2, false, bounds);
+        assert!(miss.is_none());
+        // Asymmetric box flipped along local X.
+        let asym = ([10.0, -10.0, -40.0], [50.0, 10.0, 0.0]);
+        assert!(ray_obb_hit([-30.0, 0.0, -100.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], 0.0, true, asym).is_some());
+        assert!(ray_obb_hit([30.0, 0.0, -100.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], 0.0, true, asym).is_none());
     }
 }
 
