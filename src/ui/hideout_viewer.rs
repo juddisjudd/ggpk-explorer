@@ -553,6 +553,7 @@ impl Hideout {
     }
 
     /// The area as the client's own generator laid it out, lit by its `.env`, its tiles drawn with the materials its room graph's `master.tsi` names.
+    #[cfg(test)]
     pub fn generated(name: &str, layout: &crate::level_gen::client::Layout, graph: &str, env: &str, held: &[String], files: &Files) -> Self {
         Self::generated_with_hideout(name, layout, graph, env, held, None, None, files)
     }
