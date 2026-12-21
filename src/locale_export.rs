@@ -307,6 +307,7 @@ fn build_pack(
             &mut client_templates,
         );
         extract_pairs(rr, "CharacterPanelStats", &["Text"], spec.dat_folder, game, &mut client_labels);
+        extract_pairs(rr, "AlternateQualityTypes", &["Description"], spec.dat_folder, game, &mut client_labels);
     }
 
     let (stat_exact, mut stat_templates) = extract_stat_rules(csds, spec.csd_lang, game);
