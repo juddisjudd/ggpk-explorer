@@ -681,33 +681,40 @@ impl TreeView {
             });
         });
 
-        ui.horizontal(|ui| {
-            let has_text = !self.search_term.is_empty();
-            let clear_w = if has_text { 22.0 } else { 0.0 };
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.search_term)
-                    .id(ui.make_persistent_id("search_box"))
-                    .hint_text(hint(ui, "name  *.ext  folder/  !word"))
-                    .desired_width((ui.available_width() - clear_w).max(60.0)),
-            );
-            if response.gained_focus() {
-                self.has_focus = false;
-            }
-            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                trigger_search = true;
-            }
-            if has_text {
-                if ui
-                    .add_sized([20.0, 20.0], egui::Button::new(egui::RichText::new("×").size(12.0)).frame(false))
-                    .on_hover_text("Clear filter")
-                    .clicked()
-                {
-                    self.search_term.clear();
-                    self.typed.clear();
+        // Fix the filter row's outer width so TextEdit margin + clear button cannot grow SidePanel frame-over-frame.
+        let row_w = ui.available_width().max(80.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(row_w, 24.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let has_text = !self.search_term.is_empty();
+                if has_text {
+                    if ui
+                        .add_sized([20.0, 20.0], egui::Button::new(egui::RichText::new("×").size(12.0)).frame(false))
+                        .on_hover_text("Clear filter")
+                        .clicked()
+                    {
+                        self.search_term.clear();
+                        self.typed.clear();
+                        trigger_search = true;
+                    }
+                }
+                let edit_w = ui.available_width().max(40.0);
+                let response = ui.add_sized(
+                    [edit_w, 22.0],
+                    egui::TextEdit::singleline(&mut self.search_term)
+                        .id(ui.make_persistent_id("search_box"))
+                        .hint_text(hint(ui, "name  *.ext  folder/  !word"))
+                        .desired_width(f32::INFINITY),
+                );
+                if response.gained_focus() {
+                    self.has_focus = false;
+                }
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     trigger_search = true;
                 }
-            }
-        });
+            },
+        );
 
         if self.search_term != self.typed {
             self.typed = self.search_term.clone();
@@ -1414,5 +1421,45 @@ mod filter_tests {
         }
         let bottom = output.shapes.iter().map(|s| max_y(&s.shape)).fold(0.0_f32, f32::max);
         assert!(bottom > 470.0, "rows stopped at y={bottom}, leaving empty space at the bottom");
+    }
+
+    #[test]
+    fn filtering_in_sidebar_does_not_expand_panel_width() {
+        let index = Arc::new(sample_index(&[
+            "art/2ditems/jewels/diamondjewel.dds",
+            "art/microtransactions/aura/harmony_heritage/mb/aura_heritage_diamond.fmt",
+            "art/pet/kiwi/diamond/diamondkiwieffect.amd",
+        ]));
+        let mut tree = TreeView::new_bundled(None, &index);
+        tree.set_search_index(Some(Arc::clone(&index)));
+        tree.set_filter("diamond");
+
+        let ctx = egui::Context::default();
+        let mut expanded = true;
+        let mut sel = None;
+        let mut export = crate::ui::export_window::ExportWindow::new();
+        let mut widths = Vec::new();
+        for _ in 0..20 {
+            let mut panel_w = 0.0_f32;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 800.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::ui::sidebar::Sidebar::show(ctx, &mut expanded, &mut tree, &mut sel, None, true, &mut export);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel_w = ui.min_rect().left();
+                    });
+                },
+            );
+            widths.push(panel_w);
+        }
+        let first = widths[1];
+        let last = *widths.last().unwrap();
+        assert!(
+            (last - first).abs() < 1.0 && last < 280.0,
+            "sidebar expanded while filtering: widths={widths:?}"
+        );
     }
 }

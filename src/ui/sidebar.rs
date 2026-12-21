@@ -74,8 +74,9 @@ impl Sidebar {
             .resizable(*expanded)
             .frame(panel_frame);
 
+        let max_w = (ctx.screen_rect().width() * 0.6).max(320.0);
         let panel = if *expanded {
-            panel.min_width(240.0).default_width(260.0)
+            panel.min_width(240.0).default_width(260.0).max_width(max_w)
         } else {
             panel.exact_width(32.0)
         };
