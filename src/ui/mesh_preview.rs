@@ -459,7 +459,7 @@ impl ScreenTriangle<'_> {
         };
         let point = mix(self.world, share);
         let facing = norm(mix(self.normal, share));
-        let (mut normal, mut occlusion, mut gloss, mut shine) = (facing, 1.0, 0.3, 0.06);
+        let (mut normal, mut occlusion, mut gloss, mut specular) = (facing, 1.0, 0.25, 0.04);
         if let Some((level, packing)) = self.surface {
             let [u, v] = mix(self.uv, share);
             let map = level.sample(u, v).map(|channel| channel / 255.0);
@@ -467,13 +467,10 @@ impl ScreenTriangle<'_> {
                 SurfaceMap::NormalGlossAo | SurfaceMap::NormalRoughAo => (map[0] * 2.0 - 1.0, map[1] * 2.0 - 1.0),
                 SurfaceMap::NormalSpec => (map[3] * 2.0 - 1.0, map[1] * 2.0 - 1.0),
             };
-            (occlusion, gloss, shine) = match packing {
-                SurfaceMap::NormalGlossAo => (map[2], map[3], 0.04 + 0.5 * map[3]),
-                SurfaceMap::NormalRoughAo => {
-                    let g = 1.0 - map[3];
-                    (map[2], g, 0.04 + 0.5 * g)
-                }
-                SurfaceMap::NormalSpec => (1.0, map[0] * 0.65, 0.04 + 0.45 * map[0]),
+            (occlusion, gloss, specular) = match packing {
+                SurfaceMap::NormalGlossAo => (map[2], map[3], 0.04),
+                SurfaceMap::NormalRoughAo => (map[2], 1.0 - map[3], 0.04),
+                SurfaceMap::NormalSpec => (1.0, map[0] * 0.65, 0.04 + 0.08 * map[0]),
             };
             let tangent = mix(self.tangent, share);
             let along = [0, 1, 2].map(|i| tangent[i] - facing[i] * (tangent[0] * facing[0] + tangent[1] * facing[1] + tangent[2] * facing[2]));
@@ -491,9 +488,19 @@ impl ScreenTriangle<'_> {
         let reach = if direct > 0.0 { lights.shadow.light(lifted) } else { 0.0 };
         let sky = dot(normal, lights.up) * 0.5 + 0.5;
         let spread = 1.7 * direct * reach + 0.4 * dot(normal, lights.fill).max(0.0) + (0.16 + 0.3 * sky) * occlusion;
+        let rough = (1.0 - gloss).clamp(0.0, 1.0);
+        let alpha = (rough * rough).max(2e-3);
+        let alpha2 = alpha * alpha;
         let half = norm([lights.key[0] + view[0], lights.key[1] + view[1], lights.key[2] + view[2]]);
-        let glint = dot(normal, half).max(0.0).powf(8.0 + gloss * gloss * 240.0) * shine * (1.0 + gloss * 3.0) * reach;
-        let rim = (1.0 - dot(normal, view).max(0.0)).powi(3) * 0.1 * occlusion * sky;
+        let nh = dot(normal, half).clamp(0.0, 1.0);
+        let nv = dot(normal, view).clamp(0.0, 1.0);
+        let vh = dot(view, half).clamp(0.0, 1.0);
+        let d = alpha2 / ((alpha2 - 1.0) * nh * nh + 1.0).powi(2);
+        let k = alpha * 0.5;
+        let g = 1.0 / ((nv * (1.0 - k) + k) * (direct * (1.0 - k) + k));
+        let fresnel = specular + (1.0 - specular) * ((-5.55473 * vh - 6.98316) * vh).exp2();
+        let glint = d * fresnel * g * direct * 0.25 * 1.7 * reach;
+        let rim = (1.0 - nv).powi(3) * (0.04 + 0.06 * gloss) * occlusion * sky;
         let mut light = [0, 1, 2].map(|i| (LINEAR[texel[i] as usize] * self.tint[i] * spread + glint + rim).clamp(0.0, 1.0));
         if let Some(glow) = self.glow(share) {
             light = keep_hue([0, 1, 2].map(|i| light[i] + glow[i]));

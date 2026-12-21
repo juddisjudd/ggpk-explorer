@@ -57,7 +57,14 @@ fn is_colour_param(name: &str) -> bool {
 
 fn is_non_colour_texture_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.contains("_normal") || lower.contains("_mask") || lower.contains("_lut") || lower.contains("_roughness") || lower.contains("_ao_")
+    lower.contains("_normal")
+        || lower.contains("_mask")
+        || lower.contains("_lut")
+        || lower.contains("_roughness")
+        || lower.contains("_ao_")
+        || lower.contains("_depth")
+        || lower.contains("flowmap")
+        || lower.contains("noise_")
 }
 
 /// The texture a material is coloured by: the one its colour parameter samples, else the first sampled as sRGB, else its first non-normal texture.
@@ -119,15 +126,28 @@ pub fn surface_texture(doc: &Value) -> Option<(String, SurfaceMap)> {
                 continue;
             };
             match name {
-                "NormalGlossAO_TEX" | "NormalOcclusionGloss" | "NormalAOGloss_TEX" | "NormalRoughnessAO_TEX" | "NormalAOCurvature_TEX" => {
+                "NormalGlossAO_TEX"
+                | "03.NormalGlossAO_TEX"
+                | "NormalOcclusionGloss"
+                | "NormalAOGloss_TEX"
+                | "01.NormalAoGloss"
+                | "NormalRoughnessAO_TEX"
+                | "NormalAOCurvature_TEX"
+                | "NormalHeightGloss" => {
                     let is_roughness = if name == "NormalRoughnessAO_TEX" {
                         true
-                    } else if let Some(rough_toggle) = instance_bool(params, "Gloss | Roughness Toggle") {
+                    } else if let Some(rough_toggle) = instance_bool(params, "UseRoughness")
+                        .or_else(|| instance_bool(params, "UsesRoughness"))
+                        .or_else(|| instance_bool(params, "Gloss | Roughness Toggle"))
+                        .or_else(|| instance_bool(params, "Gloss|Roughness_Toggle"))
+                        .or_else(|| instance_bool(params, "Use_Roughness"))
+                        .or_else(|| instance_bool(params, "04.Use_Roughness"))
+                    {
                         rough_toggle
                     } else if let Some(uses_gloss) = instance_bool(params, "UsesGloss").or_else(|| instance_bool(params, "use gloss")) {
                         !uses_gloss
                     } else {
-                        parent.contains("metalrough") || parent.contains("anisotropicspecgloss")
+                        parent.contains("metalrough") || parent.contains("anisotropicspecgloss") || parent == "hair.fxgraph"
                     };
                     let packing = if is_roughness { SurfaceMap::NormalRoughAo } else { SurfaceMap::NormalGlossAo };
                     return Some((path, packing));
@@ -581,5 +601,52 @@ mod tests {
         assert_eq!(graph_colour_texture(&graph), Some("Art/KethBaseStone_colour_DXT1.dds".to_string()));
         assert!(is_water_path("art/models/terrain/islands/tiles/prison/textures/lowerprisonwaterc.mat"));
         assert!(!is_water_path("art/textures/wetrockc.mat"));
+    }
+
+    #[test]
+    fn recognizes_poe2_use_roughness_and_hair_surface_maps() {
+        let skin = json!({ "graphinstances": [{
+            "parent": "Metadata/Materials/DielectricSpecGloss.fxgraph",
+            "custom_parameters": [
+                { "name": "NormalGlossAO_TEX", "parameters": [{ "path": "Art/Body_Normal_BC7.dds", "srgb": false }] },
+                { "name": "UseRoughness", "parameters": [{ "value": true }] },
+            ]
+        }] });
+        assert_eq!(surface_texture(&skin), Some(("Art/Body_Normal_BC7.dds".to_string(), SurfaceMap::NormalRoughAo)));
+
+        let spec_mask = json!({ "graphinstances": [{
+            "parent": "Metadata/Materials/SpecGlossSpecMaskOpaqueBN.fxgraph",
+            "custom_parameters": [
+                { "name": "NormalGlossAO_TEX", "parameters": [{ "path": "Art/Prop_Normal.dds", "srgb": false }] },
+                { "name": "UsesRoughness", "parameters": [{ "value": true }] },
+            ]
+        }] });
+        assert_eq!(surface_texture(&spec_mask), Some(("Art/Prop_Normal.dds".to_string(), SurfaceMap::NormalRoughAo)));
+
+        let pbr_bn = json!({ "graphinstances": [{
+            "parent": "Metadata/Materials/PBRDielectricBN.fxgraph",
+            "custom_parameters": [
+                { "name": "NormalOcclusionGloss", "parameters": [{ "path": "Art/Wall_Normal.dds", "srgb": false }] },
+                { "name": "Gloss|Roughness_Toggle", "parameters": [{ "value": true }] },
+            ]
+        }] });
+        assert_eq!(surface_texture(&pbr_bn), Some(("Art/Wall_Normal.dds".to_string(), SurfaceMap::NormalRoughAo)));
+
+        let hair = json!({ "graphinstances": [{
+            "parent": "Metadata/Materials/Character/Hair.fxgraph",
+            "custom_parameters": [
+                { "name": "NormalAOGloss_TEX", "parameters": [{ "path": "Art/Hair_Normal.dds", "srgb": false }] },
+            ]
+        }] });
+        assert_eq!(surface_texture(&hair), Some(("Art/Hair_Normal.dds".to_string(), SurfaceMap::NormalRoughAo)));
+
+        let fur_noise = json!({ "graphinstances": [{
+            "parent": "Metadata/Effects/Graphs/General/FurV2.fxgraph",
+            "custom_parameters": [
+                { "name": "01. Noise_TEX", "parameters": [{ "path": "Art/particles/noise_grain_02_BC7.dds", "srgb": false }] },
+                { "name": "DepthMap_TEX", "parameters": [{ "path": "Art/Hair_Depth_BC1.dds", "srgb": false }] },
+            ]
+        }] });
+        assert_eq!(colour_texture(&fur_noise), None);
     }
 }

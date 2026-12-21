@@ -662,8 +662,6 @@ void main() {
     }
     vec3 normal = n;
     float occlusion = 1.0;
-    float gloss = 0.25;
-    float shine = 0.06;
     float game_gloss = 0.25;
     float specular = 0.04;
     if (u_surface_kind != 0) {
@@ -672,15 +670,10 @@ void main() {
         if (u_surface_kind == 1 || u_surface_kind == 3) {
             xy = m.rg * 2.0 - 1.0;
             occlusion = m.b;
-            float g = u_surface_kind == 3 ? (1.0 - m.a) : m.a;
-            gloss = g;
-            game_gloss = g;
-            shine = 0.04 + 0.5 * g;
+            game_gloss = u_surface_kind == 3 ? (1.0 - m.a) : m.a;
         } else {
             xy = vec2(m.a, m.g) * 2.0 - 1.0;
-            gloss = m.r * 0.65;
             game_gloss = m.r * 0.65;
-            shine = 0.04 + 0.45 * m.r;
             specular = 0.04 + 0.08 * m.r;
         }
         vec3 t = v_tangent.xyz;
@@ -728,15 +721,22 @@ void main() {
         o_colour = vec4(max(c, vec3(0.0)), 1.0);
         return;
     }
+    vec3 albedo = texel.rgb * u_tint;
     float direct = max(dot(normal, u_key), 0.0);
     float reach = direct > 0.0 ? light_reaching(v_world + face * u_reach * 0.008) : 0.0;
     float sky = dot(normal, u_up) * 0.5 + 0.5;
+    vec3 key_light = vec3(1.0, 0.97, 0.92) * (1.7 * reach);
+    vec3 fill_light = vec3(0.37, 0.40, 0.45);
     vec3 ambient = mix(vec3(0.17, 0.16, 0.15), vec3(0.44, 0.47, 0.52), sky) * occlusion;
-    vec3 spread = vec3(1.0, 0.97, 0.92) * (1.7 * direct * reach) + vec3(0.37, 0.4, 0.45) * max(dot(normal, u_fill), 0.0) + ambient;
-    vec3 halfway = normalize(u_key + view);
-    float glint = pow(max(dot(normal, halfway), 0.0), 8.0 + gloss * gloss * 240.0) * shine * (1.0 + gloss * 3.0) * reach;
-    float rim = pow(1.0 - max(dot(normal, view), 0.0), 3.0) * 0.1 * occlusion * sky;
-    vec3 c = shoulder(texel.rgb * u_tint * spread + vec3(glint + rim));
+    vec3 diffuse = albedo * (key_light * direct + fill_light * max(dot(normal, u_fill), 0.0) + ambient);
+    vec3 spec = ggx(u_key, normal, view, game_gloss, vec3(specular)) * key_light
+              + ggx(u_fill, normal, view, game_gloss, vec3(specular)) * fill_light;
+    float rough = clamp(1.0 - game_gloss, 0.0, 1.0);
+    vec2 brdf = sky_brdf(rough, max(dot(normal, view), 0.0));
+    float refl_sky = dot(reflect(-view, normal), u_up) * 0.5 + 0.5;
+    vec3 env_refl = mix(vec3(0.14, 0.14, 0.15), vec3(0.46, 0.50, 0.56), refl_sky);
+    spec += env_refl * (specular * brdf.x + brdf.y) * occlusion;
+    vec3 c = shoulder(diffuse + spec);
     if (u_glow_kind != 0) c += glow_light();
     o_colour = vec4(max(c, vec3(0.0)), 1.0);
 }
