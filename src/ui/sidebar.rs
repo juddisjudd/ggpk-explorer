@@ -1,41 +1,42 @@
-use eframe::egui;
-use crate::ui::tree_view::{TreeView, TreeViewAction};
-use crate::ui::export_window::ExportWindow;
 use crate::dat::schema::Schema;
+use crate::ui::export_window::ExportWindow;
+use crate::ui::tree_view::{TreeView, TreeViewAction};
+use eframe::egui;
 
 pub struct Sidebar;
 
 impl Sidebar {
-    fn hover_icon_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    fn hover_icon_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
         let button_size = egui::vec2(24.0, 24.0);
-        let (rect, response) = ui.allocate_exact_size(button_size, egui::Sense::click());
+        let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+        let (rect, response) = ui.allocate_exact_size(button_size, sense);
 
         let dark_mode = ui.visuals().dark_mode;
-        if response.hovered() {
+        if enabled && response.hovered() {
             let bg_color = if dark_mode {
                 egui::Color32::from_rgb(42, 42, 46)
             } else {
                 egui::Color32::from_rgb(220, 220, 225)
             };
-            ui.painter().rect_filled(
-                rect,
-                egui::Rounding::same(4.0),
-                bg_color,
-            );
+            ui.painter().rect_filled(rect, egui::Rounding::same(4.0), bg_color);
         }
 
-        let text_color = if response.hovered() {
+        let text_color = if !enabled {
+            if dark_mode {
+                egui::Color32::from_rgb(72, 72, 80)
+            } else {
+                egui::Color32::from_rgb(180, 180, 190)
+            }
+        } else if response.hovered() {
             if dark_mode {
                 egui::Color32::from_rgb(228, 228, 231)
             } else {
                 egui::Color32::from_rgb(24, 24, 28)
             }
+        } else if dark_mode {
+            egui::Color32::from_rgb(161, 161, 170)
         } else {
-            if dark_mode {
-                egui::Color32::from_rgb(161, 161, 170)
-            } else {
-                egui::Color32::from_rgb(80, 80, 90)
-            }
+            egui::Color32::from_rgb(80, 80, 90)
         };
 
         ui.painter().text(
@@ -46,7 +47,11 @@ impl Sidebar {
             text_color,
         );
 
-        response
+        if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        }
     }
 
     pub fn show(
@@ -94,7 +99,6 @@ impl Sidebar {
         export_window: &mut ExportWindow,
     ) {
         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-            // Fixed-height header row: 34px, content vertically centered
             let header_w = ui.available_width();
             ui.allocate_ui_with_layout(
                 egui::vec2(header_w, 34.0),
@@ -114,8 +118,27 @@ impl Sidebar {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(6.0);
-                        if Self::hover_icon_button(ui, "«").on_hover_text("Collapse Sidebar").clicked() {
+                        if Self::hover_icon_button(ui, "«", true)
+                            .on_hover_text("Collapse Sidebar")
+                            .clicked()
+                        {
                             *expanded = false;
+                        }
+                        if reader_available {
+                            let can_collapse = tree_view.has_expanded_folders();
+                            if Self::hover_icon_button(ui, "⊟", can_collapse)
+                                .on_hover_text("Collapse all folders")
+                                .clicked()
+                            {
+                                tree_view.collapse_all();
+                            }
+                            let can_locate = tree_view.can_locate_open();
+                            if Self::hover_icon_button(ui, "◎", can_locate)
+                                .on_hover_text("Reveal open file in tree")
+                                .clicked()
+                            {
+                                tree_view.locate_open();
+                            }
                         }
                     });
                 },
@@ -123,29 +146,18 @@ impl Sidebar {
             ui.separator();
 
             if reader_available {
-                // Transparent padding wrapper so tree content has left/right breathing room
                 egui::Frame {
-                    inner_margin: egui::Margin { left: 6.0, right: 4.0, top: 4.0, bottom: 8.0 },
+                    inner_margin: egui::Margin { left: 6.0, right: 4.0, top: 4.0, bottom: 4.0 },
                     ..Default::default()
                 }
                 .show(ui, |ui| {
-                    ui.push_id("tree_scroll", |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .drag_to_scroll(false)
-                            .show(ui, |ui| {
-                                #[allow(deprecated)]
-                                { ui.style_mut().wrap = Some(false); }
-
-                                let action = tree_view.show(ui, selected_file, schema);
-                                Self::handle_tree_action(action, export_window);
-                            });
-                    });
+                    let action = tree_view.show(ui, selected_file, schema);
+                    Self::handle_tree_action(action, export_window);
                 });
             } else {
-                 ui.centered_and_justified(|ui| {
+                ui.centered_and_justified(|ui| {
                     ui.label("No data loaded");
-                 });
+                });
             }
         });
     }
@@ -153,7 +165,7 @@ impl Sidebar {
     fn show_collapsed(ui: &mut egui::Ui, expanded: &mut bool) {
         ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.add_space(8.0);
-            if Self::hover_icon_button(ui, ">")
+            if Self::hover_icon_button(ui, ">", true)
                 .on_hover_text("Expand Sidebar")
                 .clicked()
             {
@@ -164,8 +176,7 @@ impl Sidebar {
 
     fn handle_tree_action(action: TreeViewAction, export_window: &mut ExportWindow) {
         match action {
-            TreeViewAction::None => {},
-            TreeViewAction::Select => {}, 
+            TreeViewAction::None | TreeViewAction::Select => {}
             TreeViewAction::RequestExport { hashes, immediate_hashes, name, is_folder, settings } => {
                 export_window.open_for(&name, is_folder);
                 export_window.hashes = hashes;

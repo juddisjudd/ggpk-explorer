@@ -3,13 +3,13 @@ use crate::dat::psg::PsgFile;
 use crate::skill_tree::atlas_node_db::{tree_context_for_graph_type, SkillGraphDatabase, SkillGraphNodeInfo, ATLAS_MAIN_TREE_BACKDROPS};
 use crate::skill_tree::art::{
     is_connector_sheet, poe1_atlas_backdrop_layer_path, poe1_atlas_league_backdrop, poe1_atlas_league_offset,
-    FrameArt, NodeFrameKind, SkillTreeArtSet, ATLAS_START, BACKGROUND_TILE, BREACH_BACKDROP, BREACH_START,
+    FrameArt, NodeFrameKind, SkillTreeArtSet, ATLAS_START, BREACH_BACKDROP, BREACH_START,
     MAIN_CIRCLE, MAIN_CIRCLE_ACTIVE, PLUS_FRAME_ACTIVE, PLUS_FRAME_NORMAL, POE1_ATLAS_BACKDROP_LAYERS,
     POE1_ATLAS_BG_WORLD_SCALE, POE1_ATLAS_LEGACY_BG, POE1_ATLAS_LEGACY_BG_ROOT_Y_OFFSET_FRAC,
     POE1_ATLAS_LEGACY_BG_WORLD_SCALE, POE1_ATLAS_START_HEIGHT_HALF, POE1_ATLAS_WORMHOLE_ACTIVE_ICON,
     POE1_ATLAS_WORMHOLE_DEFAULT_ICON, POE1_ATLAS_WORMHOLE_FRAME_ACTIVE, POE1_ATLAS_WORMHOLE_FRAME_NORMAL,
     POE1_BASE_CLASS_ILLUSTRATIONS, POE1_BLIGHTED_ACTIVE, POE1_BLIGHTED_NORMAL, POE1_START_INACTIVE,
-    POE2_ATLAS_BG_TILE, POE2_ATLAS_GENERAL_START, POE2_ATLAS_SUBTREE_BG_DEFAULT_SCALE,
+    POE2_ATLAS_GENERAL_START, POE2_ATLAS_SUBTREE_BG_DEFAULT_SCALE,
 };
 use crate::skill_tree::{poe1_atlas_kind, Poe1AtlasKind};
 use crate::skill_tree::geom;
@@ -439,7 +439,14 @@ impl<'a> PsgViewer<'a> {
                         }
                     }
                     let poe2_on_hub = !self.psg.is_poe1() && self.state.center_poe2_ascendancy;
-                    if !poe2_on_hub {
+                    if self.psg.is_poe1() {
+                        ui.checkbox(&mut self.state.spread_poe1_ascendancies, "Spread ascendancies (PoB)")
+                            .on_hover_text("Move ascendancies and bloodlines to Path of Building's non-overlapping layout");
+                    } else {
+                        ui.checkbox(&mut self.state.center_poe2_ascendancy, "Ascendancy in center")
+                            .on_hover_text("Place the chosen ascendancy inside the centre ring, as in game");
+                    }
+                    ui.add_enabled_ui(!poe2_on_hub, |ui| {
                         egui::ComboBox::from_id_salt("psg_other_asc")
                             .selected_text(self.state.other_ascendancies.label())
                             .show_ui(ui, |ui| {
@@ -448,15 +455,10 @@ impl<'a> PsgViewer<'a> {
                                         self.state.other_ascendancies = mode;
                                     }
                                 }
-                            });
-                    }
-                    if self.psg.is_poe1() {
-                        ui.checkbox(&mut self.state.spread_poe1_ascendancies, "Spread ascendancies (PoB)")
-                            .on_hover_text("Move ascendancies and bloodlines to Path of Building's non-overlapping layout");
-                    } else {
-                        ui.checkbox(&mut self.state.center_poe2_ascendancy, "Ascendancy in center")
-                            .on_hover_text("Place the chosen ascendancy inside the centre ring, as in game");
-                    }
+                            })
+                            .response
+                            .on_disabled_hover_text("Only applies when ascendancies sit around the outer ring");
+                    });
                     if let Some(a) = self.state.selected_ascendancy {
                         if ui.small_button("Go to ascendancy").clicked() {
                             if !self.psg.is_poe1() && self.state.center_poe2_ascendancy {
@@ -567,15 +569,7 @@ impl<'a> PsgViewer<'a> {
             let is_poe1_atlas = self.is_poe1_atlas();
             let is_poe1_char = self.psg.is_poe1() && self.psg.graph_type == 0;
 
-            let bg_tile = if self.psg.graph_type == 1 && !self.psg.is_poe1() {
-                self.find_texture(POE2_ATLAS_BG_TILE).map(|t| (t, 512.0)).or_else(|| self.find_texture(BACKGROUND_TILE).map(|t| (t, 128.0)))
-            } else {
-                self.find_texture(BACKGROUND_TILE).map(|t| (t, 128.0))
-            };
-            if let Some((tile, tile_px)) = bg_tile {
-                let uv = Rect::from_min_max(Pos2::ZERO, (response.rect.size() / tile_px).to_pos2());
-                painter.image(tile.id(), response.rect, uv, FULL);
-            }
+            painter.rect_filled(response.rect, 0.0, Color32::from_rgb(12, 12, 14));
 
             let selected_asc = self.state.selected_ascendancy;
             let selected_desc = self.state.selected_descendancy;

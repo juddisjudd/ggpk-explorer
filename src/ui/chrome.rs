@@ -28,7 +28,6 @@ pub struct ChromeActions {
     pub export_atlas: bool,
     pub export_tables: bool,
     pub open_command_palette: bool,
-    pub toggle_inspector: bool,
 }
 
 impl ChromeActions {
@@ -50,7 +49,6 @@ impl ChromeActions {
             export_atlas: false,
             export_tables: false,
             open_command_palette: false,
-            toggle_inspector: false,
         }
     }
 }
@@ -352,10 +350,10 @@ impl AppChrome {
     pub fn show(
         ctx: &egui::Context,
         location: &str,
+        location_meta: Option<(&str, Option<&str>)>,
         _status_msg: &str,
         _has_reader: bool,
         _is_loading: bool,
-        _inspector_open: &mut bool,
         games: &GameSwitch,
     ) -> ChromeActions {
         let mut actions = ChromeActions::new();
@@ -430,7 +428,6 @@ impl AppChrome {
                         let mut export_tree = false;
                         let mut export_atlas = false;
                         let mut export_tables = false;
-                        let mut toggle_inspector = false;
                         Self::nav_button_menu(ui, "File", |ui| {
                             if ui.button("Open GGPK...").clicked() {
                                 open_ggpk = true;
@@ -486,11 +483,6 @@ impl AppChrome {
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button("Toggle Inspector (Ctrl+I)").clicked() {
-                                toggle_inspector = true;
-                                ui.close_menu();
-                            }
-                            ui.separator();
                             if ui.button("Exit").clicked() {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                                 ui.close_menu();
@@ -516,9 +508,6 @@ impl AppChrome {
                         }
                         if export_tables {
                             actions.export_tables = true;
-                        }
-                        if toggle_inspector {
-                            actions.toggle_inspector = true;
                         }
 
                         if Self::nav_button(ui, "Home").clicked() {
@@ -582,6 +571,27 @@ impl AppChrome {
                         );
                         ui.add_space(4.0);
                         Self::show_location_breadcrumbs(ui, location);
+                        if let Some((meta_text, copy_value)) = location_meta {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(12.0);
+                                let text = egui::RichText::new(meta_text)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(path_label_color);
+                                if let Some(val) = copy_value {
+                                    if ui
+                                        .add(egui::Button::new(text).frame(false))
+                                        .on_hover_text(format!("Click to copy {}", val))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(val.to_string());
+                                    }
+                                } else {
+                                    ui.label(text);
+                                }
+                            });
+                        }
                     },
                 );
 

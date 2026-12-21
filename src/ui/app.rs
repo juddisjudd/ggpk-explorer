@@ -62,7 +62,6 @@ pub struct ExplorerApp {
     pub diff_window: crate::ui::diff_window::DiffWindow,
     pub update_state: crate::update::UpdateState,
     pub sidebar_expanded: bool,
-    pub inspector_open: bool,
     pub command_palette: crate::ui::command_palette::CommandPalette,
     search_page: crate::ui::search_page::SearchPage,
     levels_page: crate::ui::levels_page::LevelsPage,
@@ -182,7 +181,6 @@ impl ExplorerApp {
             diff_window: crate::ui::diff_window::DiffWindow::default(),
             update_state: crate::update::UpdateState::new(),
             sidebar_expanded: true,
-            inspector_open: true,
             command_palette: crate::ui::command_palette::CommandPalette::default(),
             search_page: crate::ui::search_page::SearchPage::default(),
             levels_page: crate::ui::levels_page::LevelsPage::default(),
@@ -1033,119 +1031,25 @@ impl ExplorerApp {
         true
     }
 
-    fn show_inspector(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::right("inspector_panel")
-            .resizable(true)
-            .min_width(220.0)
-            .default_width(240.0)
-            .frame(egui::Frame {
-                inner_margin: egui::Margin::same(0.0),
-                fill: ctx.style().visuals.panel_fill,
-                stroke: egui::Stroke::NONE,
-                ..Default::default()
-            })
-            .show(ctx, |ui| {
-                let header_w = ui.available_width();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(header_w, 34.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new("INSPECTOR")
-                                .monospace()
-                                .size(10.5)
-                                .color(egui::Color32::from_rgb(113, 113, 122)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(6.0);
-                            let btn_size = egui::vec2(20.0, 20.0);
-                            let (rect, response) = ui.allocate_exact_size(btn_size, egui::Sense::click());
-                            let color = if response.hovered() {
-                                egui::Color32::from_rgb(239, 68, 68)
-                            } else {
-                                egui::Color32::from_rgb(113, 113, 122)
-                            };
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "x",
-                                egui::FontId::proportional(13.0),
-                                color,
-                            );
-                            if response.on_hover_text("Close").clicked() {
-                                self.inspector_open = false;
-                            }
-                        });
-                    },
-                );
-                ui.separator();
-
-                // Content area with left/right padding
-                egui::Frame {
-                    inner_margin: egui::Margin { left: 10.0, right: 10.0, top: 8.0, bottom: 8.0 },
-                    ..Default::default()
-                }
-                .show(ui, |ui| {
-                    match &self.selected_file {
-                        Some(FileSelection::BundleFile(hash)) => {
-                            if let Some(index) = &self.bundle_index {
-                                if let Some(file) = index.files.get(hash) {
-                                    ui.label(
-                                        egui::RichText::new(&file.path)
-                                            .monospace()
-                                            .size(11.5),
-                                    );
-                                    ui.add_space(10.0);
-                                    inspector_kv(ui, "Type", std::path::Path::new(&file.path).extension().and_then(|ext| ext.to_str()).unwrap_or("unknown"));
-                                    inspector_kv(ui, "Size", &Self::format_bytes(file.file_size as u64));
-                                    inspector_kv(ui, "Hash", &format!("{:016x}", hash));
-                                }
-                            }
-                        }
-                        Some(FileSelection::Folder { hashes, path, .. }) => {
-                            ui.label(
-                                egui::RichText::new(path)
-                                    .monospace()
-                                    .size(11.5),
-                            );
-                            ui.add_space(10.0);
-                            inspector_kv(ui, "Type", "folder");
-                            inspector_kv(ui, "Items", &hashes.len().to_string());
-                        }
-                        Some(FileSelection::SearchResults { term, hashes }) => {
-                            ui.label(
-                                egui::RichText::new(format!("Search: \"{}\"", term))
-                                    .monospace()
-                                    .size(11.5),
-                            );
-                            ui.add_space(10.0);
-                            inspector_kv(ui, "Type", "search results");
-                            inspector_kv(ui, "Matches", &hashes.len().to_string());
-                        }
-                        Some(FileSelection::GgpkOffset(offset)) => {
-                            ui.label(
-                                egui::RichText::new(self.current_location_label())
-                                    .monospace()
-                                    .size(11.5),
-                            );
-                            ui.add_space(10.0);
-                            inspector_kv(ui, "Type", "raw record");
-                            inspector_kv(ui, "Offset", &format!("0x{:x}", offset));
-                        }
-                        std::option::Option::None => {
-                            ui.add_space(ui.available_height() * 0.4);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Select a file to inspect")
-                                        .size(11.5)
-                                        .color(egui::Color32::from_rgb(126, 126, 134)),
-                                );
-                            });
-                        }
-                    }
-                });
-            });
+    fn current_location_meta(&self) -> Option<(String, Option<String>)> {
+        match &self.selected_file {
+            Some(FileSelection::BundleFile(hash)) => {
+                let file = self.bundle_index.as_ref()?.files.get(hash)?;
+                let hex = format!("{:016x}", hash);
+                Some((format!("{} · {}", Self::format_bytes(file.file_size as u64), hex), Some(hex)))
+            }
+            Some(FileSelection::Folder { hashes, .. }) => {
+                Some((format!("{} items", hashes.len()), None))
+            }
+            Some(FileSelection::SearchResults { hashes, .. }) => {
+                Some((format!("{} matches", hashes.len()), None))
+            }
+            Some(FileSelection::GgpkOffset(offset)) => {
+                let hex = format!("0x{:x}", offset);
+                Some((hex.clone(), Some(hex)))
+            }
+            None => None,
+        }
     }
 
 }
@@ -1188,23 +1092,6 @@ fn handle_resize_zones(ctx: &egui::Context) {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
         }
     }
-}
-
-fn inspector_kv(ui: &mut egui::Ui, key: &str, value: &str) {
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(key)
-                .size(10.5)
-                .color(egui::Color32::from_rgb(113, 113, 122)),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(value)
-                    .size(11.0)
-                    .color(egui::Color32::from_rgb(228, 228, 231)),
-            );
-        });
-    });
 }
 
 fn fetch_latest_schema_timestamp() -> Result<i64, String> {
@@ -1387,8 +1274,11 @@ impl eframe::App for ExplorerApp {
             None if on_home => "Home".to_string(),
             None => self.current_location_label(),
         };
-        // A page has no file for the inspector to describe.
-        let on_page = on_home || page.is_some();
+        let location_meta = if page.is_none() && !on_home {
+            self.current_location_meta()
+        } else {
+            None
+        };
         // While a game is opening, the switch already shows the one that was asked for.
         let settled = is_loaded && !self.is_loading;
         let games = crate::ui::chrome::GameSwitch {
@@ -1400,10 +1290,10 @@ impl eframe::App for ExplorerApp {
         let chrome_actions = crate::ui::chrome::AppChrome::show(
             ctx,
             &location,
+            location_meta.as_ref().map(|(text, copy)| (text.as_str(), copy.as_deref())),
             &self.status_msg,
             is_loaded,
             self.is_loading,
-            &mut self.inspector_open,
             &games,
         );
 
@@ -1478,9 +1368,6 @@ impl eframe::App for ExplorerApp {
         if chrome_actions.open_diff {
             self.close_pages();
             self.diff_window.open_window();
-        }
-        if chrome_actions.toggle_inspector {
-            self.inspector_open = !self.inspector_open;
         }
         if chrome_actions.open_command_palette {
             self.command_palette.open();
@@ -1621,11 +1508,6 @@ impl eframe::App for ExplorerApp {
 
         self.command_palette.handle_shortcut(ctx);
 
-        // Inspector toggle shortcut (Ctrl+I)
-        if ctx.input(|i| i.key_pressed(egui::Key::I) && i.modifiers.ctrl && !i.modifiers.shift) {
-            self.inspector_open = !self.inspector_open;
-        }
-
         if self.command_palette.is_open() {
             ctx.request_repaint();
         }
@@ -1644,10 +1526,6 @@ impl eframe::App for ExplorerApp {
                 reader_available,
                 &mut self.export_window
             );
-        }
-
-        if self.inspector_open && !on_page {
-            self.show_inspector(ctx);
         }
 
         // Central Panel
@@ -1678,7 +1556,16 @@ impl eframe::App for ExplorerApp {
                  search_actions = self.search_page.show(ui, sources);
              } else if self.diff_window.is_open() {
                  let source = self.settings.steam_path_for(diff_game).or(self.settings.ggpk_path_for(diff_game)).cloned().unwrap_or_default();
-                 self.diff_window.show(ui, &self.bundle_index, self.settings.patch_version(diff_game), &source);
+                 let diff_ctx = crate::ui::diff_window::DiffContext {
+                     index: self.bundle_index.as_ref(),
+                     reader: self.reader.as_ref(),
+                     steam: self.content_view.steam_loader.as_ref(),
+                     cdn: self.content_view.cdn_loader.as_ref(),
+                     schema: self.content_view.dat_viewer.schema.as_ref(),
+                     patch_version: self.settings.patch_version(diff_game),
+                     source: &source,
+                 };
+                 self.diff_window.show(ui, &diff_ctx);
              } else if self.levels_page.is_open() {
                  let install = self.settings.install_root(open_game).map(std::path::Path::to_path_buf);
                  let keep = crate::settings::AppSettings::cache_dir(open_game).join(crate::ui::levels_page::KEPT_FOLDER).join(&open_version);
@@ -1849,6 +1736,7 @@ impl eframe::App for ExplorerApp {
 
         if let Some(hash) = self.diff_window.navigate_to.take() {
             self.selected_file = Some(FileSelection::BundleFile(hash));
+            self.diff_window.close();
         }
 
         if let Some(game) = self.settings_window.requested_game.take() {

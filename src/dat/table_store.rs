@@ -122,6 +122,24 @@ impl StoredTables {
     pub fn dir(&self) -> &Path {
         &self.dir
     }
+
+    pub fn load_all(&self, game: Game) -> std::collections::HashMap<String, Vec<u8>> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return std::collections::HashMap::new() };
+        let prefix = table_dir(game);
+        entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let file_name = e.file_name();
+                let name = file_name.to_str()?.strip_suffix(".zst")?;
+                if !name.ends_with(".datc64") {
+                    return None;
+                }
+                let packed = std::fs::read(e.path()).ok()?;
+                let bytes = zstd::stream::decode_all(&packed[..]).ok()?;
+                Some((format!("{}{}", prefix, name), bytes))
+            })
+            .collect()
+    }
 }
 
 impl crate::dat::relational::FileSource for StoredTables {

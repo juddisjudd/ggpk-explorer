@@ -14,4 +14,5 @@ pub mod exe_formulas;
 pub mod exe_layout;
 pub mod table_store;
 pub mod dump;
+pub mod diff;
 
