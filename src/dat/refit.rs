@@ -408,6 +408,7 @@ fn place_by_value(old: &DatReader, old_def: &Table, new: &DatReader, old_offsets
         // The value itself is the strongest evidence. Where it fails — keys
         // into a table that gained rows read differently on both sides — the
         // column's shape across the sample is tried instead, at a higher bar.
+        let is_single_key = !col.array && !col.interval && matches!(col.r#type.as_str(), "foreignrow" | "foreign_row" | "row");
         for mode in [Match::Exact, Match::Shape] {
             let distinct = match mode {
                 Match::Exact => old_values.iter().map(fingerprint).collect::<std::collections::HashSet<_>>().len(),
@@ -425,7 +426,10 @@ fn place_by_value(old: &DatReader, old_def: &Table, new: &DatReader, old_offsets
 
             let mut scores: Vec<(f32, usize)> = Vec::new();
             for offset in floor..=new_row_len.saturating_sub(size) {
-                let agrees = |rows: usize| -> usize {
+                let agrees = |rows: usize, require_distinct: bool| -> usize {
+                    if is_single_key && mode == Match::Exact {
+                        return shifted_key_agrees(&old_values, pairs, new, offset, col, rows, require_distinct);
+                    }
                     pairs
                         .iter()
                         .zip(&old_values)
@@ -439,10 +443,10 @@ fn place_by_value(old: &DatReader, old_def: &Table, new: &DatReader, old_offsets
                 };
                 // Probe a handful of rows before paying for the whole sample.
                 let probe_rows = PROBE_ROWS.min(pairs.len());
-                if (agrees(probe_rows) as f32) < bar * probe_rows as f32 {
+                if (agrees(probe_rows, false) as f32) < bar * probe_rows as f32 {
                     continue;
                 }
-                scores.push((agrees(pairs.len()) as f32 / pairs.len() as f32, offset));
+                scores.push((agrees(pairs.len(), true) as f32 / pairs.len() as f32, offset));
             }
             scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             // The client settles a tie between offsets that agree equally; a better match elsewhere stands, as the schema may have the type wrong.
@@ -470,6 +474,41 @@ fn place_by_value(old: &DatReader, old_def: &Table, new: &DatReader, old_offsets
         }
     }
     placed
+}
+
+/// Target tables often shift row indices by a constant delta across a patch; require two distinct keys for non-zero shifts.
+fn shifted_key_agrees(
+    old_values: &[DatValue],
+    pairs: &[(u32, u32)],
+    new: &DatReader,
+    offset: usize,
+    col: &Column,
+    rows: usize,
+    require_distinct: bool,
+) -> usize {
+    let mut nulls = 0usize;
+    let mut shifts: HashMap<i64, (usize, std::collections::HashSet<usize>)> = HashMap::new();
+    for (&(_, new_row), old_value) in pairs.iter().zip(old_values).take(rows) {
+        let Ok(DatValue::ForeignRow(now)) = new.read_cell_at(new_row, offset, col) else { continue };
+        let DatValue::ForeignRow(before) = *old_value else { continue };
+        match (before == usize::MAX, now == usize::MAX) {
+            (true, true) => nulls += 1,
+            (false, false) => {
+                let delta = (now as i64).wrapping_sub(before as i64);
+                let entry = shifts.entry(delta).or_default();
+                entry.0 += 1;
+                entry.1.insert(before);
+            }
+            _ => {}
+        }
+    }
+    let best_shift = shifts
+        .into_iter()
+        .filter(|(delta, (_, distinct))| *delta == 0 || !require_distinct || distinct.len() >= 2)
+        .map(|(_, (count, _))| count)
+        .max()
+        .unwrap_or(0);
+    nulls + best_shift
 }
 
 /// Each run of unplaced columns with the byte span it must fit; unnamed columns count, or a span never balances.
@@ -506,8 +545,13 @@ fn anchor_pointers(old_def: &Table, old_offsets: &[usize], new: &DatReader, clie
         let pointers: Vec<&Pointer> = client.pointers.iter().filter(|p| p.offset >= start && p.offset + p.width() <= end).collect();
         let fits = |a: usize, b: usize| pointers[b].fits(&old_def.columns[indices[columns[a]]]);
         // Bytes the run's other columns need before the first pairing, between two, and after the last.
-        let room = Room { before: &before, columns: &columns, starts: pointers.iter().map(|p| p.offset).collect(), ends: pointers.iter().map(|p| p.offset + p.width()).collect(), start, end };
-        for (a, b) in line_up(columns.len(), pointers.len(), fits, &room) {
+        let mut room = Room { before: &before, columns: &columns, starts: pointers.iter().map(|p| p.offset).collect(), ends: pointers.iter().map(|p| p.offset + p.width()).collect(), start, end, strict: true };
+        let mut paired = line_up(columns.len(), pointers.len(), &fits, &room);
+        if paired.is_empty() && before[indices.len()] > end.saturating_sub(start) {
+            room.strict = false;
+            paired = line_up(columns.len(), pointers.len(), &fits, &room);
+        }
+        for (a, b) in paired {
             let index = indices[columns[a]];
             placed[index] = Some(CarriedColumn {
                 name: old_def.columns[index].name.clone().unwrap_or_default(),
@@ -529,19 +573,21 @@ struct Room<'a> {
     ends: Vec<usize>,
     start: usize,
     end: usize,
+    strict: bool,
 }
 
 impl Room<'_> {
     fn leads(&self, a: usize, b: usize) -> bool {
-        self.starts[b] - self.start >= self.before[self.columns[a]]
+        !self.strict || self.starts[b] - self.start >= self.before[self.columns[a]]
     }
 
     fn follows(&self, from: (usize, usize), to: (usize, usize)) -> bool {
-        self.starts[to.1] >= self.ends[from.1] && self.starts[to.1] - self.ends[from.1] >= self.before[self.columns[to.0]] - self.before[self.columns[from.0] + 1]
+        self.starts[to.1] >= self.ends[from.1]
+            && (!self.strict || self.starts[to.1] - self.ends[from.1] >= self.before[self.columns[to.0]] - self.before[self.columns[from.0] + 1])
     }
 
     fn closes(&self, a: usize, b: usize) -> bool {
-        self.end - self.ends[b] >= self.before[self.before.len() - 1] - self.before[self.columns[a] + 1]
+        !self.strict || self.end - self.ends[b] >= self.before[self.before.len() - 1] - self.before[self.columns[a] + 1]
     }
 }
 
@@ -1162,10 +1208,63 @@ mod client_tests {
 
     #[test]
     fn a_pairing_that_ties_places_nothing() {
-        let room = |starts: Vec<usize>| Room { before: &[0, 8], columns: &[0], ends: starts.iter().map(|s| s + 8).collect(), starts, start: 0, end: 32 };
+        let room = |starts: Vec<usize>| Room { before: &[0, 8], columns: &[0], ends: starts.iter().map(|s| s + 8).collect(), starts, start: 0, end: 32, strict: true };
         assert_eq!(line_up(1, 1, |_, _| true, &room(vec![8])), vec![(0, 0)]);
         assert!(line_up(1, 2, |_, _| true, &room(vec![8, 16])).is_empty());
         assert_eq!(line_up(1, 2, |_, b| b == 1, &room(vec![8, 16])), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn a_table_that_lost_a_column_anchors_its_pointers() {
+        let names: Vec<String> = (0..4).map(|i| format!("Row{}", i)).collect();
+        let (var, ids) = strings(&names);
+        let key = |i: usize| row(&[&(i as u64).to_le_bytes(), &0u64.to_le_bytes()]);
+        let old_rows: Vec<Vec<u8>> = (0..4).map(|i| row(&[&ids[i].to_le_bytes(), &[0, 1, 0, 1], &key(i), &[0], &(10u16 + i as u16).to_le_bytes(), &key(i + 10)])).collect();
+        let new_rows: Vec<Vec<u8>> = (0..4).map(|i| row(&[&ids[i].to_le_bytes(), &[0, 1, 0], &key(i + 1), &[0], &(10u16 + i as u16).to_le_bytes(), &key(i + 11)])).collect();
+        let (old, new) = (file(&old_rows, &var), file(&new_rows, &var));
+        let unnamed = |ty: &str| Column { name: None, ..col("", ty, false, None) };
+        let def = table(vec![
+            col("Id", "string", false, None),
+            unnamed("bool"),
+            unnamed("bool"),
+            unnamed("bool"),
+            unnamed("bool"),
+            col("Stat1", "foreignrow", false, Some("Stats")),
+            unnamed("bool"),
+            unnamed("i16"),
+            col("Stat2", "foreignrow", false, Some("Stats")),
+        ]);
+        let client = layout(46, vec![pointer(0, Kind::String, None), pointer(11, Kind::Key, Some("Stats")), pointer(30, Kind::Key, Some("Stats"))]);
+        let report = carry_across_patch(&old, &def, &new, Some(&client)).unwrap();
+        assert_eq!((offset_of(&report, "Id"), offset_of(&report, "Stat1"), offset_of(&report, "Stat2")), (Some(0), Some(11), Some(30)));
+        assert!(report.lost.is_empty(), "lost {:?}", report.lost);
+        assert_eq!(report.table.columns.iter().map(|c| get_column_size(c, true)).sum::<usize>(), 46);
+    }
+
+    #[test]
+    fn shifted_foreign_keys_do_not_steal_an_adjacent_key_column() {
+        let names: Vec<String> = (0..10).map(|i| format!("Row{}", i)).collect();
+        let (var, ids) = strings(&names);
+        let key = |v: Option<u64>| match v {
+            Some(k) => row(&[&k.to_le_bytes(), &0u64.to_le_bytes()]),
+            None => vec![0xFE; 16],
+        };
+        let old_impact = [Some(1406), Some(1422), Some(1409), Some(1349), None, None, None, None, None, None];
+        let old_start = [Some(1405), None, Some(1408), Some(1348), None, None, None, None, None, None];
+        let new_impact = old_impact.map(|v| v.map(|k| k + 1));
+        let new_start = old_start.map(|v| v.map(|k| k + 1));
+        let old_rows: Vec<Vec<u8>> = (0..10).map(|i| row(&[&ids[i].to_le_bytes(), &key(old_impact[i]), &key(old_start[i])])).collect();
+        let new_rows: Vec<Vec<u8>> = (0..10).map(|i| row(&[&ids[i].to_le_bytes(), &key(new_impact[i]), &key(new_start[i]), &[0; 4]])).collect();
+        let (old, new) = (file(&old_rows, &var), file(&new_rows, &var));
+        let def = table(vec![
+            col("Id", "string", false, None),
+            col("SoundEffectImpact", "foreignrow", false, Some("SoundEffects")),
+            col("SoundEffectStart", "foreignrow", false, Some("SoundEffects")),
+        ]);
+        let client = layout(44, vec![pointer(0, Kind::String, None), pointer(8, Kind::Key, Some("SoundEffects")), pointer(24, Kind::Key, Some("SoundEffects"))]);
+        let report = carry_across_patch(&old, &def, &new, Some(&client)).unwrap();
+        assert_eq!((offset_of(&report, "SoundEffectImpact"), offset_of(&report, "SoundEffectStart")), (Some(8), Some(24)));
+        assert!(report.lost.is_empty(), "lost {:?}", report.lost);
     }
 
     /// `cargo test --release client_repair_misplaces_nothing -- --ignored --nocapture`
