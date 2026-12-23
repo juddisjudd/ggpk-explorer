@@ -171,7 +171,8 @@ impl Cols {
             granted_skill: t.require(&["GrantedSkill"])?,
             weapon_points: t.require(&["WeaponPointsGranted"])?,
             free: t.pick(&["IsFree", "FreeAllocate"]),
-            apply_to_armour: t.column_or_after(&["ApplyToArmour"], "IsFree", 1),
+            // dat-schema names the post-IsFree applyToArmour flag HideConnection
+            apply_to_armour: t.column_or_after(&["ApplyToArmour", "HideConnection"], "IsFree", 1),
             constraint: t.pick(&["UnlockedBy", "ConstraintNode"]),
             ascendancy_unlock: t.pick(&["VisibleForAscendancy", "AscendancyUnlock"]),
             frame_art: t.pick(&["NodeFrameArt", "FrameArt"]),
