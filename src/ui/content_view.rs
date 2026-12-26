@@ -537,6 +537,9 @@ impl ContentView {
                               if file_info.path.ends_with(".dat") || file_info.path.ends_with(".dat64") || file_info.path.ends_with(".datc64") || file_info.path.ends_with(".datl") || file_info.path.ends_with(".datl64") {
                                    // DatViewer handles its own scrolling via TableBuilder
                                    // If dat viewer has error, show generic hex views?
+                                 if ui.button("Export...").clicked() {
+                                     self.export_requested = Some((vec![hash], file_info.path.clone(), None));
+                                 }
                                    if let Some(lines) = self.not_tables.get(&hash).cloned() {
                                        self.show_unreadable(ui, hash, &lines, false);
                                    } else if self.is_loading(hash) {
@@ -1346,7 +1349,12 @@ impl ContentView {
                             if response.clicked() {
                                 self.selection_requested = Some(crate::ui::app::FileSelection::BundleFile(hash));
                             }
-                            response.on_hover_text(&file_info.path);
+                            response.on_hover_text(&file_info.path).context_menu(|ui| {
+                                if ui.button("Export...").clicked() {
+                                    self.export_requested = Some((vec![hash], file_info.path.clone(), None));
+                                    ui.close_menu();
+                                }
+                            });
                         });
 
                         row.col(|ui| {
@@ -1562,6 +1570,12 @@ impl ContentView {
 
         let computed = Self::build_immediate_subfolders(index, path);
         self.folder_children_cache.insert(path.to_string(), computed.clone());
+                        response.context_menu(|ui| {
+                            if ui.button("Export...").clicked() {
+                                self.export_requested = Some((vec![hash], file_info.path.clone(), None));
+                                ui.close_menu();
+                            }
+                        });
         computed
     }
 
@@ -2270,6 +2284,9 @@ impl ContentView {
                         }
                     } else if file.name.ends_with(".dat") || file.name.ends_with(".dat64") {
                          if self.dat_viewer.loaded_filename() != Some(file.name.as_str()) {
+                        if ui.button("Export...").clicked() {
+                            self.export_requested = Some((vec![offset], file.name.clone(), None));
+                        }
                              self.dat_viewer.load(reader, offset);
                          }
                          self.dat_viewer.show(ui, is_poe2, None);

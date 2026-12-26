@@ -80,7 +80,8 @@ When you open an install on a patch the app has not checked yet, it checks every
 The **Diff** button records a snapshot of the current bundle index and compares any saved snapshot against the live one. It lists the files a patch added, removed, resized, and repacked. The app snapshots on its own when it notices a new patch, so you can still diff across an update you did not plan for.
 
 ### Export
-- Right-click any file or folder in the tree to export it.
+- Right-click any file or folder in the tree to export it, or press **Export...** above an open file.
+- A single file can go two ways: **Save As...** writes just that file where you choose, and **Export to Folder...** keeps its game path inside the folder you pick.
 - Convert while exporting: textures to PNG or WebP, audio to WAV, DAT tables and stat descriptions to JSON, and any file with a parser (`.ao`, `.mat`, `.fmt`, `.dgr`, `.pet`, ...) to JSON beside its path as `<file>.json`.
 - Progress tracking with per-file status for large folder exports.
 - **Skill trees**: The PSG viewer's **Export tree…** button (and **File → Export Atlas Tree…** for the atlas) writes a tree in GGG's official web export layout: `data.json`, WebP sprite sheets, and a standalone `index.html` viewer. PoE 1's atlas comes out the way GGG's atlastree-export lays it out: `data.json` and `league.json`, their Ruthless versions, and the `atlas-*` sheets at all five zoom levels.

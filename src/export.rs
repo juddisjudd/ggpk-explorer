@@ -43,6 +43,38 @@ pub struct ExportSettings {
     pub parsed_format: DataFormat,
     pub recursive: bool,
     pub is_poe2: bool,
+    /// Where a single file goes, in place of its game path under the target folder.
+    pub save_as: Option<PathBuf>,
+}
+
+impl ExportSettings {
+    /// The name `file_name` gets once these settings have converted it.
+    pub fn output_name(&self, file_name: &str) -> String {
+        let lower = file_name.to_ascii_lowercase();
+        let is_table = [".dat", ".dat64", ".datc64", ".datl", ".datl64"].iter().any(|e| lower.ends_with(e));
+        let with = |ext: &str| Path::new(file_name).with_extension(ext).to_string_lossy().into_owned();
+        if lower.ends_with(".dds") {
+            match self.texture_format {
+                TextureFormat::OriginalDds => file_name.to_string(),
+                TextureFormat::WebP => with("webp"),
+                TextureFormat::Png => with("png"),
+            }
+        } else if lower.ends_with(".ogg") && self.audio_format == AudioFormat::Wav {
+            with("wav")
+        } else if (is_table || lower.ends_with(".csd")) && self.data_format == DataFormat::Json {
+            with("json")
+        } else if lower.ends_with(".psg") {
+            if self.psg_format == PsgFormat::Json { with("json") } else { file_name.to_string() }
+        } else if !is_table
+            && !lower.ends_with(".csd")
+            && self.parsed_format == DataFormat::Json
+            && crate::parsers::translate::handles(file_name)
+        {
+            format!("{file_name}.json")
+        } else {
+            file_name.to_string()
+        }
+    }
 }
 
 impl Default for ExportSettings {
@@ -55,6 +87,7 @@ impl Default for ExportSettings {
             parsed_format: DataFormat::Original,
             recursive: true,
             is_poe2: false,
+            save_as: None,
         }
     }
 }
@@ -356,6 +389,41 @@ pub fn run_export(
     });
 }
 
+/// Writes one file to exactly `dest`, or fails without writing anything if it cannot be converted.
+pub fn run_save_as(
+    hash: u64,
+    reader: Option<Arc<GgpkReader>>,
+    bundle_index: Option<Arc<BundleIndex>>,
+    mut settings: ExportSettings,
+    dest: PathBuf,
+    cdn_loader: Option<crate::bundles::cdn::CdnBundleLoader>,
+    steam_loader: Option<crate::bundles::steam::SteamBundleLoader>,
+    schema: Option<Schema>,
+    tx: Sender<ExportStatus>,
+) {
+    settings.save_as = Some(dest.clone());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        export_single_file(
+            hash,
+            reader.as_deref(),
+            bundle_index.as_deref(),
+            &settings,
+            Path::new(""),
+            &cdn_loader,
+            &steam_loader,
+            &schema,
+            &mut BundleCache::new(),
+            &mut DirectoryCache::new(),
+        )
+    }))
+    .unwrap_or_else(|_| Err("the exporter crashed on this file (see crash.log)".to_string()));
+
+    let _ = tx.send(match result {
+        Ok(_) => ExportStatus::Complete { count: 1, errors: 0, message: format!("Saved {}", dest.display()) },
+        Err(e) => ExportStatus::Complete { count: 0, errors: 1, message: format!("Could not save the file: {e}") },
+    });
+}
+
 fn run_grouped_export(
     groups: Vec<ExportWorkGroup>,
     total: usize,
@@ -644,6 +712,83 @@ mod tests {
         assert_eq!(groups[1].hashes, vec![10]);
     }
 
+    fn write_texture(settings: &ExportSettings, data: &[u8], target: &Path) -> Result<(), String> {
+        export_file_data("art/2dart/icon.dds", data, settings, target, &None, &mut DirectoryCache::new())
+    }
+
+    fn small_dds() -> Vec<u8> {
+        let image = image_dds::image::RgbaImage::from_pixel(4, 4, image_dds::image::Rgba([200, 100, 50, 255]));
+        let dds = image_dds::dds_from_image(
+            &image,
+            image_dds::ImageFormat::Rgba8Unorm,
+            image_dds::Quality::Fast,
+            image_dds::Mipmaps::Disabled,
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        dds.write(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn one_texture_saves_where_asked_and_a_folder_export_keeps_its_path() {
+        let dir = std::env::temp_dir().join(format!("ggpk_save_as_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dds = small_dds();
+        for (format, name) in [(TextureFormat::OriginalDds, "my.pick.dds"), (TextureFormat::Png, "my.pick.png"), (TextureFormat::WebP, "my.pick.webp")] {
+            let dest = dir.join("one").join(name);
+            let settings = ExportSettings { texture_format: format, save_as: Some(dest.clone()), ..Default::default() };
+            write_texture(&settings, &dds, Path::new("")).unwrap();
+            let written = std::fs::read(&dest).unwrap();
+            match format {
+                TextureFormat::OriginalDds => assert_eq!(written, dds),
+                _ => assert_eq!(image::load_from_memory(&written).unwrap().to_rgba8().dimensions(), (4, 4)),
+            }
+        }
+        assert_eq!(std::fs::read_dir(dir.join("one")).unwrap().count(), 3);
+
+        let settings = ExportSettings { texture_format: TextureFormat::Png, ..Default::default() };
+        write_texture(&settings, &dds, &dir.join("tree")).unwrap();
+        assert!(dir.join("tree/art/2dart/icon.png").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_as_never_writes_the_original_under_a_converted_name() {
+        let dir = std::env::temp_dir().join(format!("ggpk_save_as_bad_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("icon.png");
+        let settings = ExportSettings { texture_format: TextureFormat::Png, save_as: Some(dest.clone()), ..Default::default() };
+        assert!(write_texture(&settings, b"not a texture", Path::new("")).is_err());
+        assert!(!dest.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn output_names_follow_the_chosen_formats() {
+        let original = ExportSettings::default();
+        let converted = ExportSettings {
+            texture_format: TextureFormat::Png,
+            audio_format: AudioFormat::Wav,
+            data_format: DataFormat::Json,
+            psg_format: PsgFormat::Json,
+            parsed_format: DataFormat::Json,
+            ..Default::default()
+        };
+        for (name, expected) in [
+            ("icon.dds", "icon.png"),
+            ("hit.ogg", "hit.wav"),
+            ("mods.datc64", "mods.json"),
+            ("stats.csd", "stats.json"),
+            ("tree.psg", "tree.json"),
+            ("rig.ao", "rig.ao.json"),
+            ("clip.bk2", "clip.bk2"),
+        ] {
+            assert_eq!(original.output_name(name), name);
+            assert_eq!(converted.output_name(name), expected);
+        }
+    }
+
     #[test]
     fn progress_limiter_sends_first_interval_and_final_updates() {
         let limiter = ProgressLimiter::new(4);
@@ -846,7 +991,15 @@ fn export_file_data(
     directory_cache: &mut DirectoryCache,
 ) -> Result<(), String> {
     let relative_path = std::path::Path::new(&path_str);
-    let full_path = target_dir.join(relative_path);
+    let full_path = settings.save_as.clone().unwrap_or_else(|| target_dir.join(relative_path));
+    let converted_path = |ext: &str| match &settings.save_as {
+        Some(dest) => dest.clone(),
+        None => full_path.with_extension(ext),
+    };
+    let keep_original = || match &settings.save_as {
+        Some(_) => Err(format!("{path_str} could not be converted; choose its original format instead")),
+        None => std::fs::write(&full_path, file_data).map_err(|e| e.to_string()),
+    };
 
     ensure_parent_dir(&full_path, directory_cache)?;
 
@@ -861,14 +1014,14 @@ fn export_file_data(
                 if let Ok(dds) = ddsfile::Dds::read(&mut cursor) {
                     if let Ok(image) = image_dds::image_from_dds(&dds, 0) {
                         let img = image::DynamicImage::ImageRgba8(image);
-                        let dest = full_path.with_extension("webp");
+                        let dest = converted_path("webp");
                         if img.save_with_format(dest, image::ImageFormat::WebP).is_ok() {
                             converted = true;
                         }
                     }
                 }
                 if !converted {
-                    std::fs::write(&full_path, file_data).map_err(|e| e.to_string())?;
+                    keep_original()?;
                 }
             }
             TextureFormat::Png => {
@@ -877,14 +1030,14 @@ fn export_file_data(
                 if let Ok(dds) = ddsfile::Dds::read(&mut cursor) {
                     if let Ok(image) = image_dds::image_from_dds(&dds, 0) {
                         let img = image::DynamicImage::ImageRgba8(image);
-                        let dest = full_path.with_extension("png");
+                        let dest = converted_path("png");
                         if img.save_with_format(dest, image::ImageFormat::Png).is_ok() {
                             converted = true;
                         }
                     }
                 }
                 if !converted {
-                    std::fs::write(&full_path, file_data).map_err(|e| e.to_string())?;
+                    keep_original()?;
                 }
             }
             TextureFormat::OriginalDds => {
@@ -903,7 +1056,7 @@ fn export_file_data(
                         bits_per_sample: 16,
                         sample_format: hound::SampleFormat::Int,
                     };
-                    let dest = full_path.with_extension("wav");
+                    let dest = converted_path("wav");
                     let mut writer =
                         hound::WavWriter::create(dest, spec).map_err(|e| e.to_string())?;
                     for sample in source {
@@ -913,7 +1066,7 @@ fn export_file_data(
                     }
                     writer.finalize().map_err(|e| e.to_string())?;
                 } else {
-                    std::fs::write(&full_path, file_data).map_err(|e| e.to_string())?;
+                    keep_original()?;
                 }
             }
             AudioFormat::Original => {
@@ -938,16 +1091,16 @@ fn export_file_data(
                     (Some((schema, table_def)), Some(reader)) => {
                         let fit = crate::dat::analysis::check_fit(&reader, table_def, 40);
                         if fit.is_broken() {
-                            std::fs::write(&full_path, file_data).map_err(|e| e.to_string())?;
+                            keep_original()?;
                             return Err(format!("{} kept as a table file: {}", path_str, fit.summary()));
                         }
                         // One file at a time has no other tables to read keys from, so references stay row indices.
                         let no_keys = |_: &str| -> Option<std::rc::Rc<Vec<crate::data_export::json::J>>> { None };
                         let rows = crate::dat::dump::Dumper::new(schema, settings.is_poe2, &no_keys).table(&reader, table_def);
-                        std::fs::write(full_path.with_extension("json"), crate::data_export::json::pretty(&rows))
+                        std::fs::write(converted_path("json"), crate::data_export::json::pretty(&rows))
                             .map_err(|e| e.to_string())?;
                     }
-                    _ => std::fs::write(&full_path, file_data).map_err(|e| e.to_string())?,
+                    _ => keep_original()?,
                 }
             }
             DataFormat::Original => {
@@ -960,7 +1113,7 @@ fn export_file_data(
                 let mut converted = false;
                 if let Ok(psg_file) = crate::dat::psg::parse_psg(file_data) {
                     if let Ok(json_val) = serde_json::to_value(&psg_file) {
-                        let dest = full_path.with_extension("json");
+                        let dest = converted_path("json");
                         let s =
                             serde_json::to_string_pretty(&json_val).map_err(|e| e.to_string())?;
                         std::fs::write(dest, s).map_err(|e| e.to_string())?;
@@ -968,7 +1121,7 @@ fn export_file_data(
                     }
                 }
                 if !converted {
-                    std::fs::write(&full_path, file_data).map_err(|e| e.to_string())?;
+                    keep_original()?;
                 }
             }
             PsgFormat::Original | PsgFormat::Tree => {
@@ -980,13 +1133,13 @@ fn export_file_data(
             DataFormat::Json => {
                 let mut converted = false;
                 if let Ok(csd_file) = crate::dat::csd::parse_csd(file_data, path_str) {
-                    let dest = full_path.with_extension("json");
+                    let dest = converted_path("json");
                     let s = serde_json::to_string_pretty(&csd_file).map_err(|e| e.to_string())?;
                     std::fs::write(dest, s).map_err(|e| e.to_string())?;
                     converted = true;
                 }
                 if !converted {
-                    std::fs::write(&full_path, file_data).map_err(|e| e.to_string())?;
+                    keep_original()?;
                 }
             }
             DataFormat::Original => {
@@ -999,11 +1152,13 @@ fn export_file_data(
         match converted {
             Ok(json) => {
                 let mut dest = full_path.clone().into_os_string();
-                dest.push(".json");
+                if settings.save_as.is_none() {
+                    dest.push(".json");
+                }
                 std::fs::write(dest, json).map_err(|e| e.to_string())?;
             }
             Err(e) => {
-                std::fs::write(&full_path, file_data).map_err(|e| e.to_string())?;
+                keep_original()?;
                 return Err(format!("{} kept as written, it did not parse: {}", path_str, e));
             }
         }

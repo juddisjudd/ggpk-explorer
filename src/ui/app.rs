@@ -991,6 +991,31 @@ impl ExplorerApp {
         });
     }
 
+    fn save_file_as(&mut self) {
+        let Some(&hash) = self.export_window.hashes.first() else { return };
+        let name = self.export_window.output_name();
+        let mut dialog = rfd::FileDialog::new().set_title("Save file as").set_file_name(&name);
+        if let Some(ext) = std::path::Path::new(&name).extension().and_then(|e| e.to_str()) {
+            dialog = dialog.add_filter(format!("{} file", ext.to_uppercase()), &[ext]);
+        }
+        let Some(dest) = dialog.save_file() else { return };
+
+        let mut settings = self.export_window.settings.clone();
+        settings.is_poe2 = self.is_poe2;
+        let reader = self.reader.clone();
+        let index = self.bundle_index.clone();
+        let cdn = self.content_view.cdn_loader.clone();
+        let steam = self.content_view.steam_loader.clone();
+        let schema = self.content_view.dat_viewer.schema.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.export_status_rx = Some(rx);
+        self.status_msg = format!("Saving {name}...");
+        self.is_loading = true;
+        std::thread::spawn(move || {
+            crate::export::run_save_as(hash, reader, index, settings, dest, cdn, steam, schema, tx);
+        });
+    }
+
     /// Runs the official-layout skill tree export when the export dialog
     /// targeted a single `.psg` with the "Skill tree" format selected.
     fn try_start_tree_export(&mut self, hashes: &[u64], target_dir: &std::path::Path) -> bool {
@@ -1428,7 +1453,9 @@ impl eframe::App for ExplorerApp {
         let _ = self.export_window.show(ctx);
         if self.export_window.confirmed {
              self.export_window.confirmed = false;
-             if let Some(target_dir) = rfd::FileDialog::new().set_directory("/").pick_folder() {
+             if self.export_window.save_as {
+                 self.save_file_as();
+             } else if let Some(target_dir) = rfd::FileDialog::new().set_directory("/").pick_folder() {
                  let mut settings = self.export_window.settings.clone();
                  settings.is_poe2 = self.is_poe2;
                  let hashes = if self.export_window.settings.recursive {

@@ -7,6 +7,8 @@ pub struct ExportWindow {
     open: bool,
     pub settings: ExportSettings,
     pub confirmed: bool,
+    /// The confirmed export writes one file where the user picks, not its game path under a folder.
+    pub save_as: bool,
     target_name: String,
     is_folder: bool,
     pub hashes: Vec<u64>,
@@ -19,6 +21,7 @@ impl Default for ExportWindow {
             open: false,
             settings: ExportSettings::default(),
             confirmed: false,
+            save_as: false,
             target_name: String::new(),
             is_folder: false,
             hashes: Vec::new(),
@@ -35,10 +38,17 @@ impl ExportWindow {
     pub fn open_for(&mut self, name: &str, is_folder: bool) {
         self.open = true;
         self.confirmed = false;
+        self.save_as = false;
         self.target_name = name.to_string();
         self.is_folder = is_folder;
         self.settings.recursive = is_folder;
         self.immediate_hashes = None;
+    }
+
+    /// The file name to offer in the save dialog, in the format chosen.
+    pub fn output_name(&self) -> String {
+        let file_name = self.target_name.rsplit(['/', '\\']).next().unwrap_or(&self.target_name);
+        self.settings.output_name(file_name)
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> bool {
@@ -48,10 +58,11 @@ impl ExportWindow {
         let mut confirmed_now = false;
         let mut should_close = false;
 
-        let is_dds = self.target_name.ends_with(".dds");
-        let is_ogg = self.target_name.ends_with(".ogg");
-        let is_dat = self.target_name.contains(".dat") || self.target_name.ends_with(".csd");
-        let is_psg = self.target_name.ends_with(".psg");
+        let name = self.target_name.to_ascii_lowercase();
+        let is_dds = name.ends_with(".dds");
+        let is_ogg = name.ends_with(".ogg");
+        let is_dat = name.contains(".dat") || name.ends_with(".csd");
+        let is_psg = name.ends_with(".psg");
         let is_parsed = crate::parsers::translate::handles(&self.target_name);
         let show_all = self.is_folder;
 
@@ -145,7 +156,28 @@ impl ExportWindow {
 
             });
             modal::footer(ui, |ui| {
-                if action(ui, "Export", Kind::Primary, true).clicked() {
+                let writes_folder = self.is_folder || (is_psg && self.settings.psg_format == PsgFormat::Tree);
+                let mut chosen = None;
+                if writes_folder {
+                    if action(ui, "Export", Kind::Primary, true).clicked() {
+                        chosen = Some(false);
+                    }
+                } else {
+                    if action(ui, "Save As...", Kind::Primary, true)
+                        .on_hover_text("Save this one file where you choose")
+                        .clicked()
+                    {
+                        chosen = Some(true);
+                    }
+                    if action(ui, "Export to Folder...", Kind::Secondary, true)
+                        .on_hover_text("Keep the file's game path inside the folder you choose")
+                        .clicked()
+                    {
+                        chosen = Some(false);
+                    }
+                }
+                if let Some(save_as) = chosen {
+                    self.save_as = save_as;
                     self.confirmed = true;
                     confirmed_now = true;
                     should_close = true;
