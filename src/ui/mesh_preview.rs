@@ -1321,11 +1321,16 @@ pub struct MeshPreviewState {
     /// The last picture drawn and the hash of everything it was drawn from.
     picture: Option<(u64, egui::TextureHandle)>,
     shadow: Option<(u64, Arc<ShadowMap>)>,
+    pub export_enabled: bool,
+    pub export_requested: bool,
+    pub export_blender_nodes: bool,
+    pub exporting: bool,
+    pub export_status: Option<(bool, String)>,
 }
 
 impl Default for MeshPreviewState {
     fn default() -> Self {
-        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, game_view: false, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, area_light: true, game_shaders: false, picture: None, shadow: None }
+        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, game_view: false, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, area_light: true, game_shaders: false, picture: None, shadow: None, export_enabled: false, export_requested: false, export_blender_nodes: false, exporting: false, export_status: None }
     }
 }
 
@@ -1607,6 +1612,29 @@ impl MeshPreview {
                             ui.selectable_value(&mut state.shape, Some(i), format!("{} · {} tris", name, count));
                         }
                     });
+            }
+            if state.export_enabled {
+                if state.exporting {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Exporting…").weak());
+                } else {
+                    if ui
+                        .button("Export for Blender…")
+                        .on_hover_text("Export model, PBR textures, rig and animations as .glb or .gltf")
+                        .clicked()
+                    {
+                        state.export_requested = true;
+                    }
+                    if mesh.materials.iter().any(|m| m.is_some()) {
+                        ui.checkbox(&mut state.export_blender_nodes, "Shader nodes")
+                            .on_hover_text("Also export a <name>_blender.py script that rebuilds PoE's .fxgraph shaders as native Blender Shader Nodes");
+                    }
+                }
+                if let Some((is_err, msg)) = &state.export_status {
+                    let color = if *is_err { Color32::from_rgb(245, 158, 11) } else { Color32::from_rgb(134, 239, 172) };
+                    ui.add(egui::Label::new(egui::RichText::new(msg).small().color(color)).truncate())
+                        .on_hover_text(msg);
+                }
             }
         });
 

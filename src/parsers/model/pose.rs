@@ -85,10 +85,10 @@ fn compose(b: [f32; 4], a: [f32; 4]) -> [f32; 4] {
 
 /// Scale, rotation and translation: what a track keys for one bone.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Parts {
-    scale: [f32; 3],
-    rotation: [f32; 4],
-    position: [f32; 3],
+pub(crate) struct Parts {
+    pub(crate) scale: [f32; 3],
+    pub(crate) rotation: [f32; 4],
+    pub(crate) position: [f32; 3],
 }
 
 impl Parts {
@@ -140,11 +140,11 @@ fn sample<const N: usize, const K: usize>(keys: &[[f32; K]], frame: f32) -> Opti
     }
 }
 
-struct Track {
-    bone: usize,
-    scales: Vec<[f32; 4]>,
-    rotations: Vec<[f32; 5]>,
-    positions: Vec<[f32; 4]>,
+pub(crate) struct Track {
+    pub(crate) bone: usize,
+    pub(crate) scales: Vec<[f32; 4]>,
+    pub(crate) rotations: Vec<[f32; 5]>,
+    pub(crate) positions: Vec<[f32; 4]>,
 }
 
 impl Track {
@@ -164,7 +164,7 @@ pub struct Clip {
     pub frames: f32,
     /// The clip this one is keyed as offsets from, when the file names one.
     pub base: Option<usize>,
-    tracks: Vec<Track>,
+    pub(crate) tracks: Vec<Track>,
 }
 
 impl Clip {
@@ -178,13 +178,13 @@ pub struct Skeleton {
     pub names: Vec<String>,
     pub parents: Vec<Option<usize>>,
     /// Every bone after its parent.
-    order: Vec<usize>,
-    rest: Vec<Parts>,
+    pub(crate) order: Vec<usize>,
+    pub(crate) rest: Vec<Parts>,
     /// Each bone's place in the model in the bind pose.
     pub bind: Vec<Mat4>,
-    unbind: Vec<Mat4>,
+    pub(crate) unbind: Vec<Mat4>,
     /// For a bone of an attached object, the holder's bone it moves with.
-    follows: Vec<Option<usize>>,
+    pub(crate) follows: Vec<Option<usize>>,
     pub clips: Vec<Clip>,
 }
 
@@ -258,7 +258,7 @@ impl Skeleton {
     }
 
     /// Each bone's local parts at `frame` of a clip, its base clip's keys under its own when it has one.
-    fn local(&self, clip: usize, frame: f32, depth: usize) -> Vec<Parts> {
+    pub(crate) fn local(&self, clip: usize, frame: f32, depth: usize) -> Vec<Parts> {
         let Some(c) = self.clips.get(clip) else { return self.rest.clone() };
         let (mut parts, offsets) = match c.base.filter(|_| depth < 8) {
             Some(base) => (self.local(base, frame.min(self.clips[base].frames), depth + 1), true),

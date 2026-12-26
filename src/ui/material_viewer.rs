@@ -52,7 +52,19 @@ fn sampled(doc: &Value) -> impl Iterator<Item = (&str, String, bool)> + '_ {
 }
 
 fn is_colour_param(name: &str) -> bool {
-    matches!(name, "base_color_texture" | "AlbedoTransparency_TEX" | "AlbedoTransparency" | "Base_Albedo" | "Albedo_TEX" | "Colour_TEX" | "Diffuse_TEX")
+    matches!(
+        name,
+        "base_color_texture"
+            | "AlbedoTransparency_TEX"
+            | "AlbedoTransparency"
+            | "AlbedoSpecMask_TEX"
+            | "AlbedoMetalness_TEX"
+            | "AlbedoMetallic_TEX"
+            | "Base_Albedo"
+            | "Albedo_TEX"
+            | "Colour_TEX"
+            | "Diffuse_TEX"
+    )
 }
 
 fn is_non_colour_texture_path(path: &str) -> bool {
@@ -295,6 +307,116 @@ pub fn is_shadow_only(doc: &Value) -> bool {
 pub fn is_opaque(doc: &Value) -> bool {
     let blend = doc.pointer("/defaultgraph/overriden_blend_mode").and_then(|m| m.as_str());
     blend.is_none_or(|mode| mode.eq_ignore_ascii_case("Opaque")) && !graph_names(doc).any(|graph| graph.contains("alpha"))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MetallicSource {
+    Texture(String),
+    AlbedoAlpha,
+    Factor(f32),
+}
+
+pub fn metallic_source(doc: &Value) -> Option<MetallicSource> {
+    let instances = doc.get("graphinstances").and_then(Value::as_array)?;
+    let mut albedo_alpha = false;
+    let mut factor: Option<f32> = None;
+    for inst in instances {
+        let Some(params) = inst.get("custom_parameters").and_then(Value::as_array) else { continue };
+        let parent = inst
+            .get("parent")
+            .and_then(Value::as_str)
+            .map(|p| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase())
+            .unwrap_or_default();
+        for p in params {
+            let Some(name) = p.get("name").and_then(Value::as_str) else { continue };
+            let lower = name.to_ascii_lowercase();
+            let path = p
+                .get("parameters")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find_map(|v| v.get("path").and_then(Value::as_str)))
+                .map(links::normalize);
+            if matches!(name, "AlbedoSpecMask_TEX" | "AlbedoMetalness_TEX" | "AlbedoMetallic_TEX") && path.is_some() {
+                albedo_alpha = true;
+                continue;
+            }
+            if let Some(tex) = path {
+                if lower.contains("metal") && !lower.contains("albedo") && !lower.contains("normal") {
+                    return Some(MetallicSource::Texture(tex));
+                }
+            } else if matches!(lower.as_str(), "metallic" | "metalness" | "metal") || (parent.contains("metalrough") && lower.contains("metal")) {
+                if let Some(v) = p
+                    .get("parameters")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.get("value"))
+                    .and_then(Value::as_f64)
+                {
+                    factor = Some((v as f32).clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+    if albedo_alpha && is_opaque(doc) {
+        return Some(MetallicSource::AlbedoAlpha);
+    }
+    factor.filter(|&v| v > 0.0).map(MetallicSource::Factor)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BlendKind {
+    Opaque,
+    Mask(f32),
+    Blend,
+}
+
+fn is_alpha_blend_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "AlphaBlend"
+            | "NoZWriteAlphaBlend"
+            | "DownScaledAlphaBlend"
+            | "ForegroundAlphaBlend"
+            | "AlphaBlendNoGI"
+            | "PremultipliedAlphaBlend"
+            | "Addablend"
+            | "DownScaledAddablend"
+    )
+}
+
+pub fn blend_kind(doc: &Value, graph_blend: impl Fn(&str) -> Option<String>, graph_cut: impl Fn(&str) -> Option<f32>) -> BlendKind {
+    let default_blend = doc.pointer("/defaultgraph/overriden_blend_mode").and_then(Value::as_str);
+    let mut mode: Option<String> = default_blend.map(str::to_string);
+    for path in graph_paths(doc) {
+        if let Some(b) = graph_blend(&path) {
+            mode = Some(b);
+        }
+    }
+    if let Some(m) = mode.as_deref() {
+        if is_alpha_blend_mode(m) {
+            return BlendKind::Blend;
+        }
+        if m.to_ascii_lowercase().contains("alphatest") {
+            return BlendKind::Mask(alpha_cut(doc, graph_cut).unwrap_or(ALPHA_CUT));
+        }
+    }
+    if graph_names(doc).any(|g| matches!(g.as_str(), "forcealpha.fxgraph" | "forcedownscaledalphablend.fxgraph" | "forcenozwritealphablend.fxgraph")) {
+        return BlendKind::Blend;
+    }
+    if !is_opaque(doc) {
+        return BlendKind::Mask(alpha_cut(doc, graph_cut).unwrap_or(ALPHA_CUT));
+    }
+    BlendKind::Opaque
+}
+
+pub fn own_double_sided(doc: &Value) -> bool {
+    doc.pointer("/render_state_overwrite/cull_mode")
+        .or_else(|| doc.pointer("/defaultgraph/render_state_overwrite/cull_mode"))
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("none"))
+}
+
+pub fn is_double_sided(doc: &Value, graph_double_sided: impl Fn(&str) -> bool) -> bool {
+    own_double_sided(doc) || graph_paths(doc).iter().any(|g| graph_double_sided(g))
 }
 
 fn value_summary(v: &Value) -> String {
@@ -648,5 +770,33 @@ mod tests {
             ]
         }] });
         assert_eq!(colour_texture(&fur_noise), None);
+    }
+
+    #[test]
+    fn detects_metallic_sources_blend_modes_and_double_sided() {
+        let spec_mask = json!({
+            "defaultgraph": { "overriden_blend_mode": "Opaque" },
+            "graphinstances": [{
+                "parent": "Metadata/Materials/SpecGlossSpecMaskOpaqueBN.fxgraph",
+                "custom_parameters": [{ "name": "AlbedoSpecMask_TEX", "parameters": [{ "path": "Art/Armour_colour.dds", "srgb": true }] }]
+            }]
+        });
+        assert_eq!(metallic_source(&spec_mask), Some(MetallicSource::AlbedoAlpha));
+        assert_eq!(blend_kind(&spec_mask, |_| None, |_| None), BlendKind::Opaque);
+
+        let metal_tex = json!({
+            "graphinstances": [{
+                "parent": "Metadata/Materials/MetalRoughBN.fxgraph",
+                "custom_parameters": [{ "name": "Metallic_TEX", "parameters": [{ "path": "Art/Sword_metal.dds" }] }]
+            }]
+        });
+        assert_eq!(metallic_source(&metal_tex), Some(MetallicSource::Texture("Art/Sword_metal.dds".into())));
+
+        let alpha_blend = json!({
+            "render_state_overwrite": { "cull_mode": "none" },
+            "graphinstances": [{ "parent": "Metadata/Effects/Graphs/General/ForceAlpha.fxgraph" }]
+        });
+        assert_eq!(blend_kind(&alpha_blend, |_| None, |_| None), BlendKind::Blend);
+        assert!(is_double_sided(&alpha_blend, |_| false));
     }
 }

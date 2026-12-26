@@ -12,6 +12,7 @@ pub mod cli;
 pub mod diff;
 pub mod update;
 pub mod export;
+pub mod model_export;
 pub mod data_export;
 pub mod pob_export;
 pub mod pob_tree;
@@ -81,6 +82,13 @@ fn main() -> eframe::Result<()> {
         }
         Some("export") => {
             if let Err(e) = cli::run_file_export(&args[2..]) {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        Some("export-model") => {
+            if let Err(e) = cli::run_model_export(&args[2..]) {
                 eprintln!("{}", e);
                 std::process::exit(1);
             }

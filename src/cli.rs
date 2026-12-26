@@ -79,6 +79,7 @@ USAGE:
     ggpk-explorer                          Launch the GUI
     ggpk-explorer inspect                  Print GGPK/bundle index diagnostics
     ggpk-explorer export <PATH> [OPTIONS]  Extract game files, e.g. Art/2DArt
+    ggpk-explorer export-model <PATH> [OPTIONS]  Export a model (.ao, .sm, .smd, .fmt, .tgm, .ast) for Blender (.glb / .gltf)
     ggpk-explorer export-data [OPTIONS]    Write RePoE-style semantic JSON dumps
     ggpk-explorer export-pob [OPTIONS]     Write Path of Building's data files as pob-data JSON
     ggpk-explorer export-tree [OPTIONS]    Write Path of Building's passive tree folders (src/TreeData)
@@ -102,6 +103,21 @@ EXPORT OPTIONS:
         --dry-run          Count the files instead of writing them
         --poe1 / --poe2    Which game to read (default: the one the install's log names)
     Plus the source options below (--ggpk / --steam / --cdn / --schema).
+
+EXPORT-MODEL OPTIONS:
+    Exports a model (.ao, .aoc, .sm, .smd, .fmt, .tgm, .ast) to glTF 2.0
+    (.glb or .gltf + PNG textures) with Blender-ready PBR materials (Base Color,
+    OpenGL normal map, ORM roughness/AO/metallic, HDR emissive glow), rig, and
+    animation clips.
+    -o, --out <FILE>       Output file (.glb or .gltf; default: <name>.glb)
+        --format <FMT>     glb or gltf (default: inferred from --out, else glb)
+        --scale <N>        Unit scale from PoE cm (default: 0.01 for Blender metres)
+        --clip <NAME>      Export only the named animation clip
+        --no-animations    Skip animation clips (bind pose only)
+        --include-hidden   Include shadow-only and other hidden game shapes
+        --blender-nodes    Also write <name>_blender.py + raw PNG textures to rebuild PoE's
+                           .fxgraph material graphs as native Blender Shader Node trees
+    Plus --ggpk / --steam / --cdn / --schema / --poe1 / --poe2 as below.
 
 EXPORT-DATA OPTIONS:
     -o, --out <DIR>        Output folder (default: ./data)
@@ -532,6 +548,143 @@ fn drive_export(
     if failed > 0 {
         let unit = if kind == DataKind::Tables { "table(s)" } else { "module(s)" };
         return Err(format!("{} {} failed — see {}/data_export_errors.log", failed, unit, out_display));
+    }
+    Ok(())
+}
+
+/// Exports a single model asset (`.ao`, `.sm`, `.smd`, `.fmt`, `.tgm`, `.ast`) to glTF/GLB for Blender.
+pub fn run_model_export(args: &[String]) -> Result<(), String> {
+    use crate::model_export::{ExportFormat, ModelExportOptions};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let mut asset_path: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut format_override: Option<ExportFormat> = None;
+    let mut ggpk: Option<String> = None;
+    let mut steam: Option<String> = None;
+    let mut cdn_version: Option<Option<String>> = None;
+    let mut schema_path: Option<String> = None;
+    let mut requested_game: Option<Game> = None;
+    let mut options = ModelExportOptions::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let value = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i).cloned().ok_or_else(|| format!("{} needs a value", arg))
+        };
+        match arg {
+            "-o" | "--out" => out = Some(PathBuf::from(value(&mut i)?)),
+            "--format" => {
+                format_override = Some(match value(&mut i)?.to_ascii_lowercase().as_str() {
+                    "glb" => ExportFormat::Glb,
+                    "gltf" => ExportFormat::Gltf,
+                    other => return Err(format!("--format takes glb or gltf, not {}", other)),
+                });
+            }
+            "--scale" => {
+                let raw = value(&mut i)?;
+                let scale: f32 = raw.parse().map_err(|_| format!("--scale takes a number, not {}", raw))?;
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err("--scale must be a positive number".to_string());
+                }
+                options.scale = scale;
+            }
+            "--clip" => options.clip_filter = Some(value(&mut i)?),
+            "--no-animations" => options.include_animations = false,
+            "--include-hidden" => options.include_hidden = true,
+            "--blender-nodes" => options.blender_nodes = true,
+            "--ggpk" => ggpk = Some(value(&mut i)?),
+            "--steam" => steam = Some(value(&mut i)?),
+            "--schema" => schema_path = Some(value(&mut i)?),
+            "--cdn" => {
+                let explicit = args.get(i + 1).filter(|v| !v.starts_with('-')).cloned();
+                if explicit.is_some() {
+                    i += 1;
+                }
+                cdn_version = Some(explicit);
+            }
+            "--poe1" => requested_game = Some(Game::Poe1),
+            "--poe2" => requested_game = Some(Game::Poe2),
+            "-h" | "--help" => {
+                println!("{}", USAGE);
+                return Ok(());
+            }
+            other if other.starts_with('-') => return Err(format!("Unknown option {}\n\n{}", other, USAGE)),
+            path => asset_path = Some(path.to_string()),
+        }
+        i += 1;
+    }
+
+    let asset_path = asset_path
+        .ok_or_else(|| format!("Name a model path to export, e.g. Metadata/Monsters/...\n\n{}", USAGE))?;
+
+    let saved = AppSettings::load();
+    let schema = load_schema(schema_path.or_else(|| saved.schema_local_path.clone())).ok();
+
+    let defaults = requested_game.unwrap_or_default();
+    let cdn_requested = cdn_version.is_some();
+    let ggpk = ggpk.or_else(|| if steam.is_some() || cdn_requested { None } else { saved.ggpk_path_for(defaults).cloned() });
+    let steam = steam.or_else(|| if ggpk.is_some() || cdn_requested { None } else { saved.steam_path_for(defaults).cloned() });
+    let game = resolve_game(requested_game, ggpk.as_deref(), steam.as_deref(), cdn_version.as_ref().and_then(|v| v.as_deref()));
+    let cdn = cdn_version
+        .map(|explicit| {
+            let version = cdn_patch_version(explicit, &saved, game)?;
+            Ok::<_, String>(crate::bundles::cdn::CdnBundleLoader::new(&AppSettings::file_cache_dir(game), Some(&version), game))
+        })
+        .transpose()?;
+    let (reader, steam_loader, index) = open_source(ggpk, steam, cdn.as_ref(), game)?;
+    let index = Arc::new(index);
+
+    let stem = crate::model_export::materials::sanitize_stem(&asset_path);
+    let target = match (out, format_override) {
+        (Some(path), Some(fmt)) => {
+            options.format = fmt;
+            path
+        }
+        (Some(path), None) => {
+            options.format = ExportFormat::from_path(&path);
+            path
+        }
+        (None, Some(fmt)) => {
+            options.format = fmt;
+            PathBuf::from(format!("{stem}.{}", if fmt == ExportFormat::Gltf { "gltf" } else { "glb" }))
+        }
+        (None, None) => {
+            options.format = ExportFormat::Glb;
+            PathBuf::from(format!("{stem}.glb"))
+        }
+    };
+
+    let report = crate::model_export::export_asset_path(
+        &asset_path,
+        &index,
+        reader.as_deref(),
+        steam_loader.as_ref(),
+        cdn.as_ref(),
+        schema.as_ref(),
+        game.is_poe2(),
+        &target,
+        &options,
+    )?;
+
+    println!("{}", report.summary());
+    println!("  Output: {}", report.output_path.display());
+    if let Some(script) = &report.blender_script {
+        println!(
+            "  Blender shader script: {} ({} materials, {} graph layers, {} textures, {} translated / {} fallback nodes)",
+            script.script_path.display(),
+            script.materials,
+            script.graph_layers,
+            script.textures,
+            script.translated_nodes,
+            script.fallback_nodes,
+        );
+    }
+    for warning in &report.warnings {
+        println!("  Note: {}", warning);
     }
     Ok(())
 }

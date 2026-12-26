@@ -169,6 +169,8 @@ pub struct ContentView {
     pub psg_texture_sizes: HashMap<String, [u32; 2]>,
     /// In-flight skill tree export: file hash it was started from + status channel.
     tree_export_rx: Option<(u64, std::sync::mpsc::Receiver<crate::export::ExportStatus>)>,
+    /// In-flight Blender model export: file hash + result channel.
+    model_export_rx: Option<(u64, std::sync::mpsc::Receiver<Result<crate::model_export::ModelExportReport, String>>)>,
     psg_texture_pending: std::collections::HashSet<String>,
     /// Paths that could not be resolved/decoded — never re-requested.
     psg_texture_failed: std::collections::HashSet<String>,
@@ -179,6 +181,12 @@ pub struct ContentView {
 enum BankStreamIntent {
     Play,
     Export,
+}
+
+enum ModelExportTarget {
+    Mesh(std::sync::Arc<crate::ui::mesh_preview::MeshData>),
+    Skinned(std::sync::Arc<crate::ui::skinned_mesh_viewer::SkinnedMesh>),
+    Animated(std::sync::Arc<crate::ui::animated_object_viewer::AnimatedObject>),
 }
 
 impl Default for ContentView {
@@ -274,6 +282,7 @@ impl Default for ContentView {
             psg_texture_cache: HashMap::new(),
             psg_texture_sizes: HashMap::new(),
             tree_export_rx: None,
+            model_export_rx: None,
             psg_texture_pending: std::collections::HashSet::new(),
             psg_texture_failed: std::collections::HashSet::new(),
             psg_texture_rx: None,
@@ -396,6 +405,7 @@ impl ContentView {
         self.thumbs.poll(ui.ctx(), |path, image| ui.ctx().load_texture(format!("thumb:{}", path), image, egui::TextureOptions::LINEAR));
         self.mesh_textures.poll(ui.ctx(), |_, material| std::sync::Arc::new(material));
         self.poll_tree_export();
+        self.poll_model_export(ui.ctx());
         if let Some(rx) = &self.psg_texture_rx {
             match rx.try_recv() {
                 Ok(batch) => {
@@ -527,6 +537,9 @@ impl ContentView {
                                  crate::ui::components::badge(ui, file_kind_label(&file_info.path));
                                  crate::ui::components::badge(ui, &format_file_size(file_info.file_size as u64));
                                  crate::ui::components::badge(ui, &format!("{:016x}", hash));
+                                 if ui.button("Export...").clicked() {
+                                     self.export_requested = Some((vec![hash], file_info.path.clone(), None));
+                                 }
                              });
                              ui.separator();
 
@@ -537,9 +550,6 @@ impl ContentView {
                               if file_info.path.ends_with(".dat") || file_info.path.ends_with(".dat64") || file_info.path.ends_with(".datc64") || file_info.path.ends_with(".datl") || file_info.path.ends_with(".datl64") {
                                    // DatViewer handles its own scrolling via TableBuilder
                                    // If dat viewer has error, show generic hex views?
-                                 if ui.button("Export...").clicked() {
-                                     self.export_requested = Some((vec![hash], file_info.path.clone(), None));
-                                 }
                                    if let Some(lines) = self.not_tables.get(&hash).cloned() {
                                        self.show_unreadable(ui, hash, &lines, false);
                                    } else if self.is_loading(hash) {
@@ -700,6 +710,7 @@ impl ContentView {
                                      match (&mesh, summary_view) {
                                          (Some(mesh), false) => {
                                              let mut wanted = Vec::new();
+                                             let mut export_model: Option<ModelExportTarget> = None;
                                              if let crate::parsers::model::ModelFile::Ast(ast) = &*model {
                                                  if !self.animated_objects.iter().any(|(h, _)| *h == hash) {
                                                      let object = crate::ui::animated_object_viewer::AnimatedObject::from_skeleton(&file_info.path, ast);
@@ -708,13 +719,27 @@ impl ContentView {
                                                  if let (_, Some(object)) = self.animated_object(ui.ctx(), hash) {
                                                      let anim = self.animation_state.entry(hash).or_default();
                                                      let state = self.mesh_view_state.entry(hash).or_default();
-                                                     if let Some(p) = crate::ui::animated_object_viewer::AnimatedObjectViewer::show(ui, hash, &object, anim, state, &self.mesh_textures.cache, &mut wanted) {
+                                                     state.export_enabled = true;
+                                                     let opened = crate::ui::animated_object_viewer::AnimatedObjectViewer::show(ui, hash, &object, anim, state, &self.mesh_textures.cache, &mut wanted);
+                                                     if state.export_requested {
+                                                         state.export_requested = false;
+                                                         export_model = Some(ModelExportTarget::Animated(object));
+                                                     }
+                                                     if let Some(p) = opened {
                                                          self.open_path(index, &p);
                                                      }
                                                  }
                                              } else {
                                                  let state = self.mesh_view_state.entry(hash).or_default();
+                                                 state.export_enabled = true;
                                                  crate::ui::mesh_preview::MeshPreview::show(ui, hash, mesh, state, &self.mesh_textures.cache, &mut wanted);
+                                                 if state.export_requested {
+                                                     state.export_requested = false;
+                                                     export_model = Some(ModelExportTarget::Mesh(mesh.clone()));
+                                                 }
+                                             }
+                                             if let Some(target) = export_model {
+                                                 self.start_model_export(hash, &file_info.path, target, reader.clone(), index);
                                              }
                                              self.ensure_mesh_textures(reader.clone(), index, wanted);
                                          }
@@ -1016,7 +1041,14 @@ impl ContentView {
                                                                 match self.skinned_mesh_cache[&hash].clone() {
                                                                     Ok(sm) => {
                                                                         let state = self.mesh_view_state.entry(hash).or_default();
-                                                                        crate::ui::skinned_mesh_viewer::SkinnedMeshViewer::show(ui, hash, &sm, state, &self.mesh_textures.cache, &mut wanted_mesh_textures)
+                                                                        state.export_enabled = sm.mesh.is_ok();
+                                                                        let opened = crate::ui::skinned_mesh_viewer::SkinnedMeshViewer::show(ui, hash, &sm, state, &self.mesh_textures.cache, &mut wanted_mesh_textures);
+                                                                        let do_export = state.export_requested;
+                                                                        state.export_requested = false;
+                                                                        if do_export {
+                                                                            self.start_model_export(hash, &file_info.path, ModelExportTarget::Skinned(sm), reader.clone(), index);
+                                                                        }
+                                                                        opened
                                                                     }
                                                                     Err(e) => {
                                                                         ui.colored_label(egui::Color32::from_rgb(245, 158, 11), format!("Could not read the skinned mesh: {}", e));
@@ -1096,8 +1128,14 @@ impl ContentView {
                                                     } else if let (Some(model), false) = (&model, inspect) {
                                                         let anim = self.animation_state.entry(hash).or_default();
                                                         let state = self.mesh_view_state.entry(hash).or_default();
+                                                        state.export_enabled = true;
                                                         let mut wanted = Vec::new();
                                                         let opened = crate::ui::animated_object_viewer::AnimatedObjectViewer::show(ui, hash, model, anim, state, &self.mesh_textures.cache, &mut wanted);
+                                                        let do_export = state.export_requested;
+                                                        state.export_requested = false;
+                                                        if do_export {
+                                                            self.start_model_export(hash, &file_info.path, ModelExportTarget::Animated(model.clone()), reader.clone(), index);
+                                                        }
                                                         self.ensure_mesh_textures(reader.clone(), index, wanted);
                                                         opened
                                                     } else {
@@ -1532,6 +1570,12 @@ impl ContentView {
                             }));
                             self.selection_requested = Some(crate::ui::app::FileSelection::BundleFile(hash));
                         }
+                        response.context_menu(|ui| {
+                            if ui.button("Export...").clicked() {
+                                self.export_requested = Some((vec![hash], file_info.path.clone(), None));
+                                ui.close_menu();
+                            }
+                        });
                     });
 
                     row.col(|ui| {
@@ -1570,12 +1614,6 @@ impl ContentView {
 
         let computed = Self::build_immediate_subfolders(index, path);
         self.folder_children_cache.insert(path.to_string(), computed.clone());
-                        response.context_menu(|ui| {
-                            if ui.button("Export...").clicked() {
-                                self.export_requested = Some((vec![hash], file_info.path.clone(), None));
-                                ui.close_menu();
-                            }
-                        });
         computed
     }
 
@@ -2246,6 +2284,9 @@ impl ContentView {
                         crate::ui::components::badge(ui, file_kind_label(&file.name));
                         crate::ui::components::badge(ui, &format_file_size(file.data_length));
                         crate::ui::components::badge(ui, &format!("Offset {}", file.offset));
+                        if ui.button("Export...").clicked() {
+                            self.export_requested = Some((vec![offset], file.name.clone(), None));
+                        }
                     });
                     ui.separator();
                     
@@ -2284,9 +2325,6 @@ impl ContentView {
                         }
                     } else if file.name.ends_with(".dat") || file.name.ends_with(".dat64") {
                          if self.dat_viewer.loaded_filename() != Some(file.name.as_str()) {
-                        if ui.button("Export...").clicked() {
-                            self.export_requested = Some((vec![offset], file.name.clone(), None));
-                        }
                              self.dat_viewer.load(reader, offset);
                          }
                          self.dat_viewer.show(ui, is_poe2, None);
@@ -3086,6 +3124,118 @@ impl ContentView {
         }
         if finished {
             self.tree_export_rx = None;
+        }
+    }
+
+    fn start_model_export(
+        &mut self,
+        hash: u64,
+        asset_path: &str,
+        target: ModelExportTarget,
+        reader: Option<std::sync::Arc<GgpkReader>>,
+        index: &std::sync::Arc<crate::bundles::index::Index>,
+    ) {
+        if self.model_export_rx.is_some() {
+            return;
+        }
+        let stem = crate::model_export::materials::sanitize_stem(asset_path);
+        let Some(out_path) = rfd::FileDialog::new()
+            .set_title("Export model for Blender")
+            .set_file_name(format!("{stem}.glb"))
+            .add_filter("glTF Binary — single file (*.glb)", &["glb"])
+            .add_filter("glTF + separate PNG textures (*.gltf)", &["gltf"])
+            .save_file()
+        else {
+            return;
+        };
+
+        let blender_nodes = self
+            .mesh_view_state
+            .get(&hash)
+            .is_some_and(|s| s.export_blender_nodes);
+        let options = crate::model_export::ModelExportOptions {
+            format: crate::model_export::ExportFormat::from_path(&out_path),
+            blender_nodes,
+            ..Default::default()
+        };
+        let model_name = asset_path.rsplit('/').next().unwrap_or(asset_path).to_string();
+        let index = index.clone();
+        let steam = self.steam_loader.clone();
+        let cdn = self.cdn_loader.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.model_export_rx = Some((hash, rx));
+        if let Some(state) = self.mesh_view_state.get_mut(&hash) {
+            state.exporting = true;
+            state.export_status = None;
+        }
+
+        std::thread::spawn(move || {
+            let result = match &target {
+                ModelExportTarget::Mesh(mesh) => crate::model_export::export_loaded_model(
+                    &model_name,
+                    Some(mesh),
+                    None,
+                    &index,
+                    reader.as_deref(),
+                    steam.as_ref(),
+                    cdn.as_ref(),
+                    &out_path,
+                    &options,
+                ),
+                ModelExportTarget::Skinned(sm) => match &sm.mesh {
+                    Ok(mesh) => crate::model_export::export_loaded_model(
+                        &model_name,
+                        Some(mesh),
+                        None,
+                        &index,
+                        reader.as_deref(),
+                        steam.as_ref(),
+                        cdn.as_ref(),
+                        &out_path,
+                        &options,
+                    ),
+                    Err(e) => Err(e.clone()),
+                },
+                ModelExportTarget::Animated(ao) => crate::model_export::export_loaded_model(
+                    &model_name,
+                    ao.mesh.as_ref(),
+                    ao.skeleton.as_ref(),
+                    &index,
+                    reader.as_deref(),
+                    steam.as_ref(),
+                    cdn.as_ref(),
+                    &out_path,
+                    &options,
+                ),
+            };
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_model_export(&mut self, ctx: &egui::Context) {
+        let Some((hash, rx)) = &self.model_export_rx else { return };
+        let hash = *hash;
+        match rx.try_recv() {
+            Ok(result) => {
+                self.model_export_rx = None;
+                if let Some(state) = self.mesh_view_state.get_mut(&hash) {
+                    state.exporting = false;
+                    state.export_status = Some(match result {
+                        Ok(report) => (false, report.summary()),
+                        Err(e) => (true, format!("Export failed: {e}")),
+                    });
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.model_export_rx = None;
+                if let Some(state) = self.mesh_view_state.get_mut(&hash) {
+                    state.exporting = false;
+                    state.export_status = Some((true, "Export interrupted".to_string()));
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint();
+            }
         }
     }
 
