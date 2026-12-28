@@ -382,7 +382,7 @@ pub fn parse(text: &str) -> Result<Vec<Block>, String> {
     Ok(blocks)
 }
 
-/// The library files the client loads, in its order (0x135dbd0).
+/// The library files, in the order they build on each other.
 pub const LIBRARY: [&str; 28] = [
     "Shaders/Renderer/Common.ffx",
     "Shaders/Renderer/DynamicInput.ffx",

@@ -2,38 +2,25 @@
 
 use super::{dot, look, Camera, MeshPreviewState};
 use eframe::egui::{self, Color32, Pos2, Rect, Response, Sense, Stroke, Vec2};
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6, PI};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 const ZOOM: std::ops::RangeInclusive<f32> = 0.01..=60.0;
 const STEP: f32 = PI / 12.0;
+pub(super) const FIELD_OF_VIEW: f32 = FRAC_PI_4;
 
-/// Where the camera stands: its turn about the up axis, its tilt down, how far back it is against the framed distance, the point it turns about, from the middle of the model in model radii, and its vertical field of view.
+/// Where the camera stands: its turn about the up axis, its tilt down, how far back it is against the framed distance, and the point it turns about, from the middle of the model in model radii.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Pose {
     pub yaw: f32,
     pub pitch: f32,
     pub zoom: f32,
     pub focus: [f32; 3],
-    pub fov: f32,
 }
 
 impl Default for Pose {
     fn default() -> Self {
-        Self { yaw: 0.6, pitch: 0.45, zoom: 1.0, focus: [0.0; 3], fov: FRAC_PI_4 }
+        Self { yaw: 0.6, pitch: 0.45, zoom: 1.0, focus: [0.0; 3] }
     }
-}
-
-/// The game's camera as its client builds it: where the eye stands from the point it looks at before an area's `z_rotation` turns it, and its vertical field of view.
-const GAME_EYE: [f32; 3] = [-1000.0, -1000.0, -1610.75];
-const GAME_FOV: f32 = FRAC_PI_6;
-
-/// The pose of the game's camera looking at `target`, its eye turned `turn` about the up axis as an area's `z_rotation` turns it.
-pub(super) fn game_view(target: [f32; 3], turn: f32, frame: &Frame) -> Pose {
-    let (s, c) = turn.sin_cos();
-    let eye = [GAME_EYE[0] * c - GAME_EYE[1] * s, GAME_EYE[0] * s + GAME_EYE[1] * c, GAME_EYE[2]];
-    let distance = dot(eye, eye).sqrt();
-    let fwd = eye.map(|v| -v / distance);
-    Pose { yaw: (-fwd[0]).atan2(fwd[1]), pitch: fwd[2].asin(), zoom: distance / frame.distance, focus: std::array::from_fn(|k| (target[k] - frame.centre[k]) / frame.radius), fov: GAME_FOV }
 }
 
 /// What the camera frames: the model's middle and size, how far back zoom 1 stands, and which way is up.
@@ -211,16 +198,15 @@ impl Pose {
     /// One step of the glide toward `goal`, true once there.
     fn glide(&mut self, goal: &Pose, dt: f32) -> bool {
         let t = 1.0 - (-dt * 16.0).exp();
-        let (yaw, pitch, zoom, fov) = (wrap(goal.yaw - self.yaw), goal.pitch - self.pitch, (goal.zoom / self.zoom).ln(), goal.fov - self.fov);
+        let (yaw, pitch, zoom) = (wrap(goal.yaw - self.yaw), goal.pitch - self.pitch, (goal.zoom / self.zoom).ln());
         let focus: [f32; 3] = std::array::from_fn(|k| goal.focus[k] - self.focus[k]);
-        if yaw.abs().max(pitch.abs()).max(zoom.abs()).max(fov.abs()).max(focus.iter().fold(0.0, |m, f| m.max(f.abs()))) < 1e-3 {
+        if yaw.abs().max(pitch.abs()).max(zoom.abs()).max(focus.iter().fold(0.0, |m, f| m.max(f.abs()))) < 1e-3 {
             *self = Pose { yaw: self.yaw + yaw, ..*goal };
             return true;
         }
         self.yaw += yaw * t;
         self.pitch += pitch * t;
         self.zoom *= (zoom * t).exp();
-        self.fov += fov * t;
         for k in 0..3 {
             self.focus[k] += focus[k] * t;
         }
@@ -229,8 +215,7 @@ impl Pose {
 }
 
 /// Turns, moves and zooms the camera from the viewport's mouse, the keys and the gizmo, and glides toward any view asked for; returns the gizmo to draw over the picture.
-/// `game_turn` is the area's turn of the game's camera, where the game view is offered.
-pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &Frame, state: &mut MeshPreviewState, game_turn: Option<f32>, allow_primary_drag: bool, pick: impl FnOnce([f32; 3], [f32; 3]) -> Option<[f32; 3]>) -> Gizmo {
+pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &Frame, state: &mut MeshPreviewState, pick: impl FnOnce([f32; 3], [f32; 3]) -> Option<[f32; 3]>) -> Gizmo {
     let cam = frame.camera(&state.pose, rect);
     let mut gizmo = Gizmo::lay_out(rect, &cam, frame.z_up);
     // Placed after the viewport, the gizmo takes the pointer wherever it lies over it.
@@ -248,12 +233,12 @@ pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &
     };
     let [zoom, pan, fit] = buttons;
     let (zoom, pan, fit) = (zoom.on_hover_text("Drag to zoom (wheel, Ctrl+middle-drag)"), pan.on_hover_text("Drag to pan (right-drag, Shift+middle-drag)"), fit.on_hover_text("Frame the model (Home)"));
-    let framed = |base: Pose| Pose { zoom: 1.0, focus: [0.0; 3], fov: Pose::default().fov, ..base };
+    let framed = |base: Pose| Pose { zoom: 1.0, focus: [0.0; 3], ..base };
 
     let (shift, ctrl, dt) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl || i.modifiers.command, i.stable_dt.min(0.1)));
     let before = state.pose;
     let pose = &mut state.pose;
-    if allow_primary_drag && viewport.dragged_by(egui::PointerButton::Primary) {
+    if viewport.dragged_by(egui::PointerButton::Primary) {
         let d = viewport.drag_delta();
         if shift && state.lit {
             state.light = [state.light[0] + d.x * 0.01, (state.light[1] + d.y * 0.01).clamp(0.1, 1.5)];
@@ -302,7 +287,6 @@ pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &
     if fit.clicked() {
         asked = Some(framed(base));
     }
-    let mut game_at = std::mem::take(&mut state.game_view).then_some(cam.center);
     let turn_at = viewport.double_clicked().then(|| viewport.interact_pointer_pos()).flatten();
     let over = viewport.hovered() || ring.hovered() || zoom.hovered() || pan.hovered() || fit.hovered();
     if over && !ui.ctx().wants_keyboard_input() {
@@ -342,25 +326,13 @@ pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &
         if pressed(Key::Home) || pressed(Key::Period) {
             asked = Some(framed(base));
         }
-        if pressed(Key::G) {
-            game_at = viewport.hover_pos();
-        }
     }
-    let ray = |at: Pos2| {
+    if let Some(at) = turn_at {
         let off = at - cam.center;
-        super::norm(std::array::from_fn(|k| cam.fwd[k] * cam.focal + cam.right[k] * off.x - cam.up[k] * off.y))
-    };
-    match (game_turn.zip(game_at), turn_at) {
-        (Some((turn, at)), _) => {
-            let target = pick(cam.eye, ray(at)).unwrap_or_else(|| frame.target(&base));
-            asked = Some(game_view(target, turn, frame));
+        let ray = super::norm(std::array::from_fn(|k| cam.fwd[k] * cam.focal + cam.right[k] * off.x - cam.up[k] * off.y));
+        if let Some(hit) = pick(cam.eye, ray) {
+            asked = Some(Pose { focus: std::array::from_fn(|k| (hit[k] - frame.centre[k]) / frame.radius), ..base });
         }
-        (None, Some(at)) => {
-            if let Some(hit) = pick(cam.eye, ray(at)) {
-                asked = Some(Pose { focus: std::array::from_fn(|k| (hit[k] - frame.centre[k]) / frame.radius), ..base });
-            }
-        }
-        (None, None) => {}
     }
 
     if let Some(goal) = asked {
@@ -462,7 +434,7 @@ mod tests {
     #[test]
     fn a_glide_takes_the_short_way_round_and_arrives() {
         let mut pose = Pose { yaw: 3.0, ..Pose::default() };
-        let goal = Pose { yaw: -3.0, pitch: FRAC_PI_2, zoom: 2.0, focus: [0.1, 0.0, 0.0], fov: 0.5 };
+        let goal = Pose { yaw: -3.0, pitch: FRAC_PI_2, zoom: 2.0, focus: [0.1, 0.0, 0.0] };
         let first = {
             let mut p = pose;
             p.glide(&goal, 1.0 / 60.0);
@@ -471,22 +443,7 @@ mod tests {
         assert!(first > 3.0, "it should turn up through pi, not back through zero: {}", first);
         let frames = (0..200).take_while(|_| !pose.glide(&goal, 1.0 / 60.0)).count();
         assert!(frames < 60, "{} frames", frames);
-        assert!((wrap(pose.yaw - goal.yaw)).abs() < 1e-5 && pose.pitch == goal.pitch && pose.zoom == goal.zoom && pose.fov == goal.fov);
-    }
-
-    #[test]
-    fn the_game_view_stands_and_looks_as_the_clients_camera_does() {
-        let (frame, rect) = (frame(), rect());
-        let target = [120.0, -40.0, -5.0];
-        let close = |a: [f32; 3], b: [f32; 3], within: f32| (0..3).all(|k| (a[k] - b[k]).abs() < within);
-        // The client's look-at, run on its own code, gives these axes for the eye at (-1000, -1000, -1610.75) from the point.
-        let cam = frame.camera(&game_view(target, 0.0, &frame), rect);
-        assert!(close(cam.right, [std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2, 0.0], 1e-3) && close(cam.up, [0.5314, 0.5314, -0.6598], 1e-3) && close(cam.fwd, [0.4665, 0.4665, 0.7515], 1e-3), "{:?} {:?} {:?}", cam.right, cam.up, cam.fwd);
-        assert!((cam.focal - 300.0 / 15_f32.to_radians().tan()).abs() < 0.01);
-        // Its `z_rotation` turns the eye's offset by 0.5 to here.
-        let cam = frame.camera(&game_view(target, 0.5, &frame), rect);
-        let eye = [target[0] - 398.157, target[1] - 1357.008, target[2] - 1610.75];
-        assert!(close(cam.eye, eye, 0.05), "{:?} against {:?}", cam.eye, eye);
+        assert!((wrap(pose.yaw - goal.yaw)).abs() < 1e-5 && pose.pitch == goal.pitch && pose.zoom == goal.zoom);
     }
 
     #[test]

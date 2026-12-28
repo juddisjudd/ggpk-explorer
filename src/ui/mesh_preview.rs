@@ -10,11 +10,8 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-mod game;
 mod gpu;
 mod navigate;
-
-pub use game::{texture_paths, GamePipeline, GameShading, HalfTexture, GGX_LOOKUP};
 
 const MAX_TRIS: usize = 300_000;
 const MAX_WIRE_TRIS: usize = 60_000;
@@ -32,8 +29,6 @@ pub struct Material {
     pub hidden: bool,
     /// Shown only on the minimap, so it casts no shadow either.
     pub minimap_only: bool,
-    /// A water surface, which the graphics card draws over what lies beneath it.
-    pub water: bool,
     /// Drawn by the game only into depth, as the far plane, after its opaque shapes and before the rest, so what is drawn after shows through them (`DepthOverride`).
     pub depth_override: bool,
     /// Drawn in the game's opaque pass, which comes before its depth overrides.
@@ -79,40 +74,6 @@ impl MeshTexture {
         Self { cut_out: image.pixels().any(|p| dropped(p.0[3] as f32, cut)).then_some(cut), levels }
     }
 
-    /// A texture read as numbers rather than seen, at the levels its `.dds` keeps.
-    pub fn from_dds(bytes: &[u8]) -> Result<Self, String> {
-        let at = bytes.windows(4).take(64).position(|w| w == b"DDS ").unwrap_or(0);
-        let dds = ddsfile::Dds::read(&mut std::io::Cursor::new(&bytes[at..])).map_err(|e| e.to_string())?;
-        let surface = image_dds::Surface::from_dds(&dds).map_err(|e| e.to_string())?;
-        let texels = surface.decode_rgba8().map_err(|e| e.to_string())?.data;
-        let (width, height) = (surface.width as usize, surface.height as usize);
-        let mut levels = Vec::new();
-        let mut start = 0;
-        for mip in 0..surface.mipmaps as usize {
-            let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
-            let Some(level) = texels.get(start..start + w * h * 4) else { break };
-            levels.push(Level { width: w, height: h, pixels: level.as_chunks::<4>().0.to_vec() });
-            start += w * h * 4;
-        }
-        if levels.is_empty() {
-            return Err("the texture holds no texels".to_string());
-        }
-        Ok(Self { levels, cut_out: None })
-    }
-
-    /// The texture in a `.dds` from its first level no wider or taller than `largest`, decoding only that one.
-    pub fn from_dds_largest(bytes: &[u8], largest: u32) -> Result<Self, String> {
-        let at = bytes.windows(4).take(64).position(|w| w == b"DDS ").unwrap_or(0);
-        let dds = ddsfile::Dds::read(&mut std::io::Cursor::new(&bytes[at..])).map_err(|e| e.to_string())?;
-        let mips = dds.get_num_mipmap_levels().max(1);
-        let (mut mip, mut side) = (0, dds.get_width().max(dds.get_height()));
-        while side > largest && mip + 1 < mips {
-            mip += 1;
-            side /= 2;
-        }
-        Ok(Self::new(&image_dds::image_from_dds(&dds, mip).map_err(|e| e.to_string())?))
-    }
-
     /// The level for a triangle that spends `share` of the texture's area on each pixel it fills.
     fn level(&self, share: f32) -> &Level {
         let full = &self.levels[0];
@@ -150,114 +111,6 @@ impl Level {
             upper + (lower - upper) * down
         })
     }
-}
-
-/// A cube of sky light in linear floats, its faces in the order +X, -X, +Y, -Y, +Z, -Z, from its largest kept level down.
-pub struct CubeMap {
-    pub size: usize,
-    /// Each level's six faces, four floats a texel, row by row.
-    pub levels: Vec<[Vec<f32>; 6]>,
-}
-
-impl CubeMap {
-    /// The cubemap in a `.dds`, without the levels wider than `largest`.
-    pub fn from_dds(bytes: &[u8], largest: usize) -> Result<Self, String> {
-        let at = bytes.windows(4).take(64).position(|w| w == b"DDS ").unwrap_or(0);
-        let dds = ddsfile::Dds::read(&mut std::io::Cursor::new(&bytes[at..])).map_err(|e| e.to_string())?;
-        let surface = image_dds::Surface::from_dds(&dds).map_err(|e| e.to_string())?;
-        if surface.layers != 6 || surface.width != surface.height {
-            return Err(format!("not a cubemap: {} layers of {}×{}", surface.layers, surface.width, surface.height));
-        }
-        let (size, mips) = (surface.width as usize, surface.mipmaps as usize);
-        let floats = surface.decode_rgbaf32().map_err(|e| e.to_string())?.data;
-        let side = |mip: usize| (size >> mip).max(1);
-        let layer_len: usize = (0..mips).map(|m| side(m) * side(m) * 4).sum();
-        if floats.len() < layer_len * 6 {
-            return Err("the cubemap holds fewer texels than its size says".to_string());
-        }
-        let first = (0..mips).find(|m| side(*m) <= largest).unwrap_or(mips - 1);
-        let levels = (first..mips)
-            .map(|mip| {
-                let start: usize = (0..mip).map(|m| side(m) * side(m) * 4).sum();
-                std::array::from_fn(|face| floats[face * layer_len + start..][..side(mip) * side(mip) * 4].to_vec())
-            })
-            .collect();
-        Ok(CubeMap { size: side(first), levels })
-    }
-}
-
-/// An area's colour table: a cube of colours the finished picture is looked up in, red across, green down and blue deep.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ColourTable {
-    pub side: usize,
-    /// Red, green, blue and alpha bytes, sRGB-encoded, red changing fastest.
-    pub texels: Vec<u8>,
-}
-
-impl ColourTable {
-    /// The table in a `.post.dds`: a volume of four-byte texels, red or blue in the low byte.
-    pub fn from_dds(bytes: &[u8]) -> Result<Self, String> {
-        let at = bytes.windows(4).take(64).position(|w| w == b"DDS ").ok_or("not a DDS file")?;
-        let dds = &bytes[at..];
-        let word = |offset: usize| dds.get(offset..offset + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("the DDS header is cut short");
-        let (height, width, depth) = (word(12)? as usize, word(16)? as usize, word(24)? as usize);
-        let masks = [word(92)?, word(96)?, word(100)?];
-        let blue_first = match masks {
-            [0xff, 0xff00, 0xff_0000] => false,
-            [0xff_0000, 0xff00, 0xff] => true,
-            _ => return Err(format!("not a table of four-byte colours: masks {masks:x?}")),
-        };
-        if word(88)? != 32 {
-            return Err(format!("not a table of four-byte colours: {} bits", word(88)?));
-        }
-        if width == 0 || width != height || width != depth {
-            return Err(format!("not a cube of colours: {width}×{height}×{depth}"));
-        }
-        let mut texels = dds.get(128..128 + width * width * width * 4).ok_or("the table holds fewer colours than its size says")?.to_vec();
-        if blue_first {
-            texels.as_chunks_mut::<4>().0.iter_mut().for_each(|texel| texel.swap(0, 2));
-        }
-        Ok(ColourTable { side: width, texels })
-    }
-}
-
-/// The light an area is drawn in, from its `.env`: the sun and the sky's cubemaps, which only the graphics card draws.
-pub struct Lighting {
-    pub env: crate::parsers::env::Environment,
-    pub diffuse: Option<CubeMap>,
-    pub specular: Option<CubeMap>,
-    /// What the graphics card grades the finished picture through, as the game does.
-    pub colour_table: Option<ColourTable>,
-    /// Lamps, torches and fires; only the graphics card draws them.
-    pub lights: Vec<PointLight>,
-    /// The game's noise texture, which the cloud shadows and the fog are read from.
-    pub noise: Option<MeshTexture>,
-    pub fog: Option<ScreenFog>,
-    /// The game's own shaders for the area's shapes, set once they are found after the area is shown.
-    pub game: std::sync::OnceLock<Arc<GameShading>>,
-}
-
-/// An area's screen fog as its `ScreenspaceFogEnv` material draws it: the layer texture, the light it adds of its own, how much of the sky reaches it, and the ground it lies over.
-pub struct ScreenFog {
-    pub texture: MeshTexture,
-    pub ambient: [f32; 3],
-    pub occlusion: f32,
-    /// What the wind's strength is multiplied by, `Speed_multi`.
-    pub wind_speed: f32,
-    /// Where the fog thins as it does around the player, when the material fixes it in the world rather than on the player.
-    pub thinned_at: Option<[f32; 2]>,
-    /// The client's height map as halves, every level of it.
-    pub heights: Vec<([usize; 2], Vec<u16>)>,
-    /// The world the height map spans, in units.
-    pub span: [f32; 2],
-}
-
-/// A light at a point, as the game's point light: ten times its colour where it stands, fading to nothing at its radius.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PointLight {
-    pub at: [f32; 3],
-    pub colour: [f32; 3],
-    pub radius: f32,
 }
 
 /// A colour byte as the amount of light it stands for, and that amount back as a byte.
@@ -580,70 +433,20 @@ pub struct MeshData {
     /// One per position: the way the texture runs across, then the sign that turns normal x tangent to run down it; zero where the file gives none.
     pub tangents: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
-    /// One per position where the mesh came from a DOLm block: the vertex as the game's own shaders take it; empty otherwise.
-    pub game: Vec<GameVertex>,
+    /// One per position where the mesh came from a DOLm block: its second texture coordinates; empty otherwise.
+    pub uv2: Vec<[f32; 2]>,
     /// Bone segments for skeletons.
     pub lines: Vec<(usize, usize)>,
     /// `(name, first triangle, triangle count)`.
     pub shapes: Vec<(String, usize, usize)>,
     /// The `.mat` each shape is drawn with, as a key into `Materials`, where the file names one.
     pub materials: Vec<Option<String>>,
-    /// One per shape: how the game draws it.
-    pub drawn: Vec<Drawn>,
     /// One per position for a mesh bound to bones: up to four bone indices and their weights out of 255; empty otherwise.
     pub skin: Vec<([u16; 4], [u8; 4])>,
     pub min: [f32; 3],
     pub max: [f32; 3],
-    /// How the vertices at its end move, where the graphics card bends them each frame.
-    pub rig: Option<Arc<Rig>>,
     /// Unique to this geometry, so a copy kept on the graphics card can be found again.
     serial: u64,
-}
-
-/// A vertex as the game's input layout hands it to its shaders: normal and tangent as signed bytes over 127, not made unit length, and the colour over 255.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GameVertex {
-    pub normal: [f32; 4],
-    pub tangent: [f32; 4],
-    pub uv2: [f32; 2],
-    pub colour: [f32; 4],
-    pub group: u32,
-}
-
-impl Default for GameVertex {
-    fn default() -> Self {
-        GameVertex { normal: [0.0; 4], tangent: [0.0; 4], uv2: [0.0; 2], colour: [1.0; 4], group: 0 }
-    }
-}
-
-fn snorm(byte: i8) -> f32 {
-    (byte as f32 / 127.0).max(-1.0)
-}
-
-/// What the game draws a shape as, which decides the graphs its material's shaders are built from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MeshKind {
-    #[default]
-    Model,
-    Tile,
-    /// A tile's ground, which the game blends from the grounds under it.
-    Ground,
-}
-
-/// How the game draws a shape: as what, and the DOLm vertex format of its mesh where the file has one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Drawn {
-    pub kind: MeshKind,
-    pub format: Option<u32>,
-}
-
-/// The vertices from `from` on as the graphics card bends them: each drawn from its model's bind pose through its bones, the palette of bone matrices sent each frame in `Motion`.
-pub struct Rig {
-    pub from: usize,
-    /// Per moving vertex, twelve floats: its position, normal and tangent in its model's bind pose, the first two padded.
-    pub bind: Vec<f32>,
-    /// Per moving vertex: the palette matrix its copy's bones start at, the top bit set where the copy is mirrored; its four bones two to a word; its four weights out of 255.
-    pub skin: Vec<[u32; 4]>,
 }
 
 /// A skinned mesh's vertices once its bones have moved.
@@ -661,8 +464,6 @@ pub struct Motion<'a> {
     pub version: u64,
     pub effects: Option<crate::ui::effects::Shown<'a>>,
     pub bounds: Option<([f32; 3], [f32; 3])>,
-    /// The bone matrices the mesh's `Rig` bends its vertices through, twelve floats each: three rows acting on a point.
-    pub palette: Option<&'a [f32]>,
 }
 
 impl MeshData {
@@ -686,11 +487,10 @@ impl MeshData {
         if !self.skin.is_empty() {
             self.skin.resize(self.positions.len(), ([0; 4], [255, 0, 0, 0]));
         }
-        if !self.game.is_empty() {
-            self.game.resize(self.positions.len(), GameVertex::default());
+        if !self.uv2.is_empty() {
+            self.uv2.resize(self.positions.len(), [0.0; 2]);
         }
         self.materials.resize(self.shapes.len(), None);
-        self.drawn.resize(self.shapes.len(), Drawn::default());
         self.serial = next_serial();
         self
     }
@@ -723,11 +523,11 @@ impl MeshData {
                 false => self.skin.extend(std::iter::repeat_n(([0; 4], [255, 0, 0, 0]), other.positions.len())),
             }
         }
-        if !self.game.is_empty() || !other.game.is_empty() {
-            self.game.resize(self.positions.len(), GameVertex::default());
-            match other.game.is_empty() {
-                false => self.game.extend(other.game),
-                true => self.game.extend(std::iter::repeat_n(GameVertex::default(), other.positions.len())),
+        if !self.uv2.is_empty() || !other.uv2.is_empty() {
+            self.uv2.resize(self.positions.len(), [0.0; 2]);
+            match other.uv2.is_empty() {
+                false => self.uv2.extend(other.uv2),
+                true => self.uv2.extend(std::iter::repeat_n([0.0; 2], other.positions.len())),
             }
         }
         self.positions.extend(other.positions);
@@ -736,13 +536,10 @@ impl MeshData {
         self.tangents.extend(other.tangents);
         self.indices.extend(other.indices.into_iter().map(|i| i + base));
         self.materials.resize(self.shapes.len(), None);
-        self.drawn.resize(self.shapes.len(), Drawn::default());
-        let (mut materials, mut drawn) = (other.materials, other.drawn);
+        let mut materials = other.materials;
         materials.resize(other.shapes.len(), None);
-        drawn.resize(other.shapes.len(), Drawn::default());
         self.shapes.extend(other.shapes.into_iter().map(|(name, start, count)| (name, start + first, count)));
         self.materials.extend(materials);
-        self.drawn.extend(drawn);
         let whole = std::mem::replace(self, empty());
         *self = whole.finish();
     }
@@ -761,7 +558,6 @@ impl MeshData {
         let mut indices = Vec::with_capacity(self.indices.len());
         let mut shapes = Vec::with_capacity(self.shapes.len().saturating_sub(hidden.len()));
         let mut materials = Vec::with_capacity(shapes.capacity());
-        let mut drawn = Vec::with_capacity(shapes.capacity());
         for (i, (name, start, count)) in self.shapes.iter().enumerate() {
             if hidden.contains(&i) {
                 continue;
@@ -769,17 +565,10 @@ impl MeshData {
             shapes.push((name.clone(), indices.len() / 3, *count));
             indices.extend_from_slice(&self.indices[start * 3..(start + count) * 3]);
             materials.push(self.materials.get(i).cloned().flatten());
-            drawn.push(self.drawn.get(i).copied().unwrap_or_default());
         }
-        (self.indices, self.shapes, self.materials, self.drawn) = (indices, shapes, materials, drawn);
+        (self.indices, self.shapes, self.materials) = (indices, shapes, materials);
         self.serial = next_serial();
         hidden.len()
-    }
-
-    /// A copy without bones that keeps the vertices where `posed` put them.
-    pub fn still(&self, posed: Posed) -> MeshData {
-        let Posed { positions, normals, tangents } = posed;
-        MeshData { positions, normals, tangents, uvs: self.uvs.clone(), game: self.game.clone(), indices: self.indices.clone(), shapes: self.shapes.clone(), materials: self.materials.clone(), drawn: self.drawn.clone(), ..empty() }.finish()
     }
 
     /// The vertices carried by `skinning`, one matrix per bone; an unskinned mesh comes back as it is.
@@ -862,93 +651,7 @@ fn next_serial() -> u64 {
 }
 
 fn empty() -> MeshData {
-    MeshData { positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), tangents: Vec::new(), game: Vec::new(), indices: Vec::new(), lines: Vec::new(), shapes: Vec::new(), materials: Vec::new(), drawn: Vec::new(), skin: Vec::new(), min: [0.0; 3], max: [0.0; 3], rig: None, serial: 0 }
-}
-
-/// A turn in the ground plane, rows first, which may mirror.
-pub type Turn = [[f32; 2]; 2];
-
-/// A turn in the ground plane that leaves a mesh as it is.
-pub const UNTURNED: Turn = [[1.0, 0.0], [0.0, 1.0]];
-
-/// A shape's name, the material it is drawn with and how the game draws it.
-type ShapeKey = (String, Option<String>, Drawn);
-
-/// A mesh without bones as it is placed among others: through `linear`, rows first (a turn and a size, which may mirror), then moved by `at`.
-pub struct Part<'a> {
-    pub mesh: &'a MeshData,
-    pub linear: [[f32; 3]; 3],
-    pub at: [f32; 3],
-}
-
-impl<'a> Part<'a> {
-    /// A part turned in the ground plane alone.
-    pub fn flat(mesh: &'a MeshData, turn: Turn, at: [f32; 3]) -> Self {
-        Part { mesh, linear: [[turn[0][0], turn[0][1], 0.0], [turn[1][0], turn[1][1], 0.0], [0.0, 0.0, 1.0]], at }
-    }
-
-    /// Where a point of the mesh lands.
-    pub fn place(&self, p: [f32; 3]) -> [f32; 3] {
-        let [x, y, z] = times(&self.linear, p);
-        [x + self.at[0], y + self.at[1], z + self.at[2]]
-    }
-}
-
-fn times(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
-    m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
-}
-
-/// Copies of meshes without bones, each placed as its part says, joined into one with a shape for each name and material their shapes share.
-pub fn assemble(parts: &[Part]) -> MeshData {
-    let mut out = empty();
-    let mut groups: Vec<(ShapeKey, Vec<u32>)> = Vec::new();
-    let mut group_of: HashMap<ShapeKey, usize> = HashMap::new();
-    for part in parts {
-        let (mesh, m) = (part.mesh, &part.linear);
-        let base = out.positions.len() as u32;
-        let mirrored = dot(m[0], cross(m[1], m[2])) < 0.0;
-        let direction = |v: [f32; 3]| if v == [0.0; 3] { v } else { norm(times(m, v)) };
-        if !out.game.is_empty() || !mesh.game.is_empty() {
-            out.game.resize(out.positions.len(), GameVertex::default());
-            let turned = |v: [f32; 4], w: f32| {
-                let [x, y, z] = times(m, [v[0], v[1], v[2]]);
-                [x, y, z, w]
-            };
-            match mesh.game.is_empty() {
-                // The game turns a placed mesh's normal and tangent by its whole transform, and a mirror flips the tangent's sign through `flip_tangent`.
-                false => out.game.extend(mesh.game.iter().map(|g| GameVertex { normal: turned(g.normal, g.normal[3]), tangent: turned(g.tangent, if mirrored { -g.tangent[3] } else { g.tangent[3] }), ..*g })),
-                true => out.game.extend(std::iter::repeat_n(GameVertex::default(), mesh.positions.len())),
-            }
-        }
-        out.positions.extend(mesh.positions.iter().map(|p| part.place(*p)));
-        out.uvs.extend_from_slice(&mesh.uvs);
-        out.normals.extend(mesh.normals.iter().map(|n| direction(*n)));
-        // A mirror flips which way normal x tangent runs.
-        out.tangents.extend(mesh.tangents.iter().map(|t| {
-            let [x, y, z] = direction([t[0], t[1], t[2]]);
-            [x, y, z, if mirrored { -t[3] } else { t[3] }]
-        }));
-        let whole = [(String::new(), 0, mesh.triangle_count())];
-        let shapes = if mesh.shapes.is_empty() { &whole[..] } else { &mesh.shapes[..] };
-        for (i, (name, start, count)) in shapes.iter().enumerate() {
-            let key = (name.clone(), mesh.materials.get(i).cloned().flatten(), mesh.drawn.get(i).copied().unwrap_or_default());
-            let group = *group_of.entry(key.clone()).or_insert_with(|| {
-                groups.push((key, Vec::new()));
-                groups.len() - 1
-            });
-            for [a, b, c] in mesh.indices[start * 3..(start + count) * 3].as_chunks::<3>().0 {
-                let [a, b, c] = [a + base, b + base, c + base];
-                groups[group].1.extend(if mirrored { [a, c, b] } else { [a, b, c] });
-            }
-        }
-    }
-    for ((name, material, drawn), indices) in groups.into_iter().filter(|(_, indices)| !indices.is_empty()) {
-        out.shapes.push((name, out.indices.len() / 3, indices.len() / 3));
-        out.materials.push(material);
-        out.drawn.push(drawn);
-        out.indices.extend(indices);
-    }
-    out.finish()
+    MeshData { positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), tangents: Vec::new(), uv2: Vec::new(), indices: Vec::new(), lines: Vec::new(), shapes: Vec::new(), materials: Vec::new(), skin: Vec::new(), min: [0.0; 3], max: [0.0; 3], serial: 0 }
 }
 
 /// The key a material's texture is cached under, for a path that names a `.mat`.
@@ -989,14 +692,8 @@ fn tangent(bytes: [u8; 4], packing: AxisBytes) -> [f32; 4] {
 
 fn push_vertices(out: &mut MeshData, vertices: &[crate::parsers::model::dolm::Vertex], packing: AxisBytes) {
     if packing == AxisBytes::Signed {
-        out.game.resize(out.positions.len(), GameVertex::default());
-        out.game.extend(vertices.iter().map(|v| GameVertex {
-            normal: v.normal.map(snorm),
-            tangent: v.tangent.map(snorm),
-            uv2: v.tex_coord1.unwrap_or([0.0; 2]),
-            colour: v.skin_extra.map_or([1.0; 4], |c| c.map(|b| b as f32 / 255.0)),
-            group: v.extra_vformat_6.map_or(0, u32::from_le_bytes),
-        }));
+        out.uv2.resize(out.positions.len(), [0.0; 2]);
+        out.uv2.extend(vertices.iter().map(|v| v.tex_coord1.unwrap_or([0.0; 2])));
     }
     out.uvs.resize(out.positions.len(), [0.0, 0.0]);
     out.normals.resize(out.positions.len(), [0.0; 3]);
@@ -1043,116 +740,6 @@ fn append_cell_part(out: &mut MeshData, lod: &crate::parsers::model::dolm::Mesh,
     out.indices.extend(range.iter().map(|i| i - lo + base as u32));
 }
 
-/// A cell part's shapes, each `(first index, index count, name, material)`, with the part's vertices moved by `[x, y]`; a shape that follows one drawn the same way joins it.
-fn append_cell_shapes(out: &mut MeshData, lod: &crate::parsers::model::dolm::Mesh, all: &[u32], shapes: &[(u32, u32, String, Option<String>)], [x, y]: [f32; 2], drawn: Drawn) {
-    let range = |first: u32, count: u32| all.get(first as usize..first as usize + count as usize);
-    let used = shapes.iter().filter_map(|&(first, count, ..)| range(first, count)).flatten();
-    let (Some(lo), Some(hi)) = (used.clone().min().copied(), used.max().copied()) else { return };
-    let Some(vertices) = lod.vertices.get(lo as usize..=hi as usize) else { return };
-    let base = out.positions.len() as u32;
-    push_vertices(out, vertices, AxisBytes::Signed);
-    for p in &mut out.positions[base as usize..] {
-        p[0] += x;
-        p[1] += y;
-    }
-    for (first, count, name, material) in shapes {
-        let Some(indices) = range(*first, *count) else { continue };
-        let start = out.indices.len() / 3;
-        out.indices.extend(indices.iter().map(|i| i - lo + base));
-        let triangles = out.indices.len() / 3 - start;
-        match (out.shapes.last_mut(), out.materials.last(), out.drawn.last()) {
-            (Some((last, from, n)), Some(m), Some(d)) if last == name && m == material && *d == drawn && *from + *n == start => *n += triangles,
-            _ => {
-                out.shapes.push((name.clone(), start, triangles));
-                out.materials.push(material.clone());
-                out.drawn.push(drawn);
-            }
-        }
-    }
-}
-
-/// What a shape drawn with `material` is listed as: the material's file name, after `part` for a tile's ground.
-fn shape_name(part: &str, material: Option<&str>) -> String {
-    let stem = material.map(|m| m.rsplit('/').next().unwrap_or(m).trim_end_matches(".mat").to_string());
-    match (part, stem) {
-        ("main", Some(stem)) => stem,
-        (part, Some(stem)) => format!("{part}{GROUND_SEPARATOR}{stem}"),
-        (part, None) => part.to_string(),
-    }
-}
-
-const GROUND_SEPARATOR: &str = " · ";
-
-/// Whether a shape `extract_tile` made is a tile's ground.
-pub fn is_ground_shape(name: &str) -> bool {
-    name.strip_prefix("ground").is_some_and(|rest| rest.is_empty() || rest.starts_with(GROUND_SEPARATOR))
-}
-
-/// A tile's geometry with a material for each shape. `main` gives the material of a cell's shape by the cell's number, counted row by row from the south-west, and the shape's place in the cell; `ground` gives a cell's ground material. A tile kept in one file per cell is cell 0.
-pub fn extract_tile(model: &ModelFile, main: &dyn Fn(usize, usize) -> Option<String>, ground: &dyn Fn(usize) -> Option<String>) -> Option<MeshData> {
-    extract_tile_cells(model, None, main, ground)
-}
-
-/// Cell `n` of a tile's `.tgm`, row by row from the south-west, in its own frame; a file before version 15 holds one cell.
-pub fn extract_tile_cell(model: &ModelFile, n: usize, main: &dyn Fn(usize, usize) -> Option<String>, ground: &dyn Fn(usize) -> Option<String>) -> Option<MeshData> {
-    match model {
-        ModelFile::Tgm(t) if matches!(t.section, tgm::Section::V15(_)) => extract_tile_cells(model, Some(n), main, ground),
-        _ if n == 0 => extract_tile(model, main, ground),
-        _ => None,
-    }
-}
-
-fn extract_tile_cells(model: &ModelFile, only: Option<usize>, main: &dyn Fn(usize, usize) -> Option<String>, ground: &dyn Fn(usize) -> Option<String>) -> Option<MeshData> {
-    let ModelFile::Tgm(t) = model else { return extract(model) };
-    let mut out = empty();
-    match &t.section {
-        tgm::Section::V15(s) => {
-            let mut indices: Vec<Option<Vec<u32>>> = vec![None; s.meshes.len()];
-            let width = s.size[0].max(1) as usize;
-            for (n, cell) in s.cells.iter().enumerate() {
-                let Some(cell) = cell.as_ref().filter(|_| only.is_none_or(|o| o == n)) else { continue };
-                let at = if only.is_some() { [0.0, 0.0] } else { [(n % width) as f32 * crate::parsers::arm::WORLD_UNITS_PER_TILE, (n / width) as f32 * crate::parsers::arm::WORLD_UNITS_PER_TILE] };
-                for (part, name) in [(&cell.main, "main"), (&cell.ground, "ground")] {
-                    let Some(part) = part else { continue };
-                    let Some((lod, format)) = s.meshes.get(part.mesh as usize).and_then(|(_, m)| Some((m.lods.first()?, m.vertex_format))) else { continue };
-                    let drawn = Drawn { kind: if name == "main" { MeshKind::Tile } else { MeshKind::Ground }, format: Some(format) };
-                    let material = |k: usize| if name == "main" { main(n, k) } else { ground(n) };
-                    let shapes: Vec<_> = if part.shapes.is_empty() {
-                        vec![(part.first_index, part.indices, shape_name(name, material(0).as_deref()), material(0))]
-                    } else {
-                        part.shapes.iter().enumerate().map(|(k, shape)| (shape.first_index, shape.indices, shape_name(name, material(k).as_deref()), material(k))).collect()
-                    };
-                    let indices = indices[part.mesh as usize].get_or_insert_with(|| indices_of(&lod.indices));
-                    append_cell_shapes(&mut out, lod, indices, &shapes, at, drawn);
-                }
-            }
-        }
-        tgm::Section::V9(s) => {
-            for (gi, g) in s.geometries.iter().enumerate() {
-                for (k, (start, count)) in append_dolm(&mut out, &g.dolm).into_iter().enumerate() {
-                    let material = if gi == 0 { main(0, k) } else { ground(0) };
-                    out.shapes.push((shape_name(if gi == 0 { "main" } else { "ground" }, material.as_deref()), start, count));
-                    out.materials.push(material);
-                    out.drawn.push(Drawn { kind: if gi == 0 { MeshKind::Tile } else { MeshKind::Ground }, format: Some(g.dolm.vertex_format) });
-                }
-            }
-        }
-        tgm::Section::V8(_) => {
-            let mut mesh = extract(model)?;
-            mesh.materials = mesh.shapes.iter().enumerate().map(|(i, _)| if i == 0 { main(0, 0) } else { ground(0) }).collect();
-            mesh.drawn = mesh.shapes.iter().enumerate().map(|(i, _)| Drawn { kind: if i == 0 { MeshKind::Tile } else { MeshKind::Ground }, format: None }).collect();
-            for (i, (name, ..)) in mesh.shapes.iter_mut().enumerate() {
-                *name = shape_name(name, mesh.materials[i].as_deref());
-            }
-            return Some(mesh);
-        }
-    }
-    if out.positions.is_empty() {
-        return None;
-    }
-    Some(out.finish())
-}
-
 /// Triangle ranges for shapes that record only where each one starts.
 fn ranges_from_starts(starts: impl Iterator<Item = usize>, total: usize) -> Vec<(usize, usize)> {
     let starts: Vec<usize> = starts.map(|s| s.min(total)).collect();
@@ -1169,10 +756,6 @@ pub fn extract(model: &ModelFile) -> Option<MeshData> {
     match model {
         ModelFile::Fmt(f) => {
             // v9 shapes carry no triangle start; their ranges are the DOLm LOD's shape extents.
-            let format = match &f.section {
-                fmt::Section::V8(_) => None,
-                fmt::Section::V9(d) => Some(d.vertex_format),
-            };
             let ranges = match &f.section {
                 fmt::Section::V8(s) => {
                     out.positions.extend(s.vertex_buffer.iter().map(|v| v.pos));
@@ -1187,7 +770,6 @@ pub fn extract(model: &ModelFile) -> Option<MeshData> {
             for (s, (start, count)) in f.shapes.iter().zip(ranges) {
                 out.shapes.push((if s.name.is_empty() { s.material.clone() } else { s.name.clone() }, start, count));
                 out.materials.push(material_key(&s.material));
-                out.drawn.push(Drawn { kind: MeshKind::Model, format });
             }
         }
         ModelFile::Tgm(t) => match &t.section {
@@ -1235,7 +817,6 @@ pub fn extract(model: &ModelFile) -> Option<MeshData> {
                     let name = v3.shape_names.get(i).cloned().unwrap_or_else(|| format!("shape {}", i));
                     out.shapes.push((name, start, count));
                     out.materials.push(None);
-                    out.drawn.push(Drawn { kind: MeshKind::Model, format: Some(v3.dolm.vertex_format) });
                 }
             }
         },
@@ -1301,8 +882,6 @@ pub struct MeshPreviewState {
     home: navigate::Pose,
     /// The view a key or a click asked for, which the camera glides to.
     goal: Option<navigate::Pose>,
-    /// The game view was asked for, around what is in the middle of the view.
-    game_view: bool,
     pub wireframe: bool,
     pub cull: bool,
     pub z_up: bool,
@@ -1314,10 +893,6 @@ pub struct MeshPreviewState {
     pub bones: bool,
     /// Draw with the graphics card when it can, rather than in software.
     pub gpu: bool,
-    /// Light an area by its own sun and sky rather than the studio light.
-    pub area_light: bool,
-    /// Draw the shapes the game's own shaders were found for with them.
-    pub game_shaders: bool,
     /// The last picture drawn and the hash of everything it was drawn from.
     picture: Option<(u64, egui::TextureHandle)>,
     shadow: Option<(u64, Arc<ShadowMap>)>,
@@ -1330,15 +905,7 @@ pub struct MeshPreviewState {
 
 impl Default for MeshPreviewState {
     fn default() -> Self {
-        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, game_view: false, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, area_light: true, game_shaders: false, picture: None, shadow: None, export_enabled: false, export_requested: false, export_blender_nodes: false, exporting: false, export_status: None }
-    }
-}
-
-impl MeshPreviewState {
-    /// A view from high above, as the game's camera looks at a level.
-    pub fn looking_down() -> Self {
-        let home = navigate::Pose { pitch: 0.95, ..navigate::Pose::default() };
-        Self { pose: home, home, game_shaders: true, ..Self::default() }
+        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, picture: None, shadow: None, export_enabled: false, export_requested: false, export_blender_nodes: false, exporting: false, export_status: None }
     }
 }
 
@@ -1390,7 +957,7 @@ impl Camera {
         let right = if z_up { [cy, sy, 0.0] } else { [-cy, 0.0, sy] };
         let up = norm(cross(fwd, right));
         let eye = [target[0] - fwd[0] * dist, target[1] - fwd[1] * dist, target[2] - fwd[2] * dist];
-        let focal = rect.height() / (2.0 * (pose.fov * 0.5).tan());
+        let focal = rect.height() / (2.0 * (navigate::FIELD_OF_VIEW * 0.5).tan());
         Self { right, up, fwd, eye, focal, center: rect.center() }
     }
 
@@ -1404,72 +971,6 @@ impl Camera {
         let y = dot(d, self.up) / z * self.focal;
         Some((Pos2::new(self.center.x + x, self.center.y - y), z))
     }
-
-    fn ray(&self, p: Pos2) -> [f32; 3] {
-        let (dx, dy) = ((p.x - self.center.x) / self.focal, (self.center.y - p.y) / self.focal);
-        norm([0, 1, 2].map(|k| self.fwd[k] + self.right[k] * dx + self.up[k] * dy))
-    }
-
-    fn intersect_z(&self, p: Pos2, z: f32) -> Option<[f32; 3]> {
-        let r = self.ray(p);
-        if r[2].abs() < 1e-5 {
-            return None;
-        }
-        let t = (z - self.eye[2]) / r[2];
-        (t > 0.0).then(|| [self.eye[0] + r[0] * t, self.eye[1] + r[1] * t, z])
-    }
-}
-
-/// One placed hideout doodad projected as a selectable 3D viewport marker.
-#[derive(Clone, Debug)]
-pub struct DoodadMarker {
-    pub index: usize,
-    pub pos: [f32; 3],
-    pub angle: f32,
-    pub flipped: bool,
-    pub selected: bool,
-    pub label: String,
-    pub bounds: Option<([f32; 3], [f32; 3])>,
-}
-
-/// Metadata for the currently selected doodad shown in the 3D floating HUD bar.
-#[derive(Clone, Debug)]
-pub struct SelectedHudInfo {
-    pub name: String,
-    pub angle_deg: f32,
-    pub variation: usize,
-    pub variation_count: usize,
-    pub flipped: bool,
-    pub is_mtx: bool,
-}
-
-/// Interactive overlay drawn on top of the 3D viewport during hideout editing.
-pub struct EditorOverlay<'a> {
-    pub markers: &'a [DoodadMarker],
-    pub show_unselected_markers: bool,
-    pub placing: Option<SelectedHudInfo>,
-    pub selected: Option<SelectedHudInfo>,
-    pub moving_selected: bool,
-    pub default_z: f32,
-}
-
-/// Pointer and gizmo interactions reported back from the 3D editor overlay.
-#[derive(Default, Clone, Debug)]
-pub struct OverlayEvent {
-    pub clicked_marker: Option<usize>,
-    pub deselect: bool,
-    pub cancel_mode: bool,
-    pub toggle_move_mode: bool,
-    pub clicked_ground: Option<[f32; 3]>,
-    pub shift_clicked_ground: Option<[f32; 3]>,
-    pub moved_selected: Option<[f32; 3]>,
-    pub rotated_selected: Option<f32>,
-    pub live_preview: Option<(usize, [f32; 3], f32)>,
-    pub rotate_delta_deg: Option<f32>,
-    pub variation_delta: i32,
-    pub toggle_flip: bool,
-    pub duplicate: bool,
-    pub delete: bool,
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -1513,36 +1014,20 @@ impl MeshPreview {
                         materials.get(path).cloned().flatten()
                     })
                     .collect();
-                gpu::EffectDraw { first: run.first, count: run.count, model: run.model, blend: batch.blend, light: batch.light, look: look.clone(), cells: batch.cells, textures }
+                gpu::EffectDraw { first: run.first, count: run.count, model: run.model, blend: batch.blend, look: look.clone(), cells: batch.cells, textures }
             })
             .collect();
         gpu::EffectScene { vertices: pieces.vertices, instances: pieces.instances, models: shown.meshes.clone(), draws, time: shown.frame.time }
     }
 
     pub fn show(ui: &mut egui::Ui, id: u64, mesh: &MeshData, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_posed(ui, id, mesh, None, None, state, materials, wanted);
+        Self::show_posed(ui, id, mesh, None, state, materials, wanted);
     }
 
     /// The mesh as `motion` moves it, with its bones drawn over it when asked; the camera still frames the bind pose.
     /// Every material it draws is pushed to `wanted`, which keeps the decoded ones from being dropped while they are on screen.
     #[allow(clippy::too_many_arguments)]
-    pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, lighting: Option<&Arc<Lighting>>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_posed_with_overlay(ui, id, mesh, motion, lighting, state, materials, wanted, None);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn show_posed_with_overlay(
-        ui: &mut egui::Ui,
-        id: u64,
-        mesh: &MeshData,
-        motion: Option<&Motion>,
-        lighting: Option<&Arc<Lighting>>,
-        state: &mut MeshPreviewState,
-        materials: &Materials,
-        wanted: &mut Vec<String>,
-        overlay: Option<&EditorOverlay<'_>>,
-    ) -> OverlayEvent {
-        let mut event = OverlayEvent::default();
+    pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
         let dark = ui.visuals().dark_mode;
         let is_skeleton = mesh.indices.is_empty();
         let (positions, normals, tangents) = match motion.and_then(|m| m.posed) {
@@ -1571,19 +1056,13 @@ impl MeshPreview {
             if !is_skeleton {
                 ui.toggle_value(&mut state.lit, "Lit").on_hover_text("Light the model with its normal and gloss maps and cast a shadow; shift-drag moves the light");
             }
-            if !is_skeleton && lighting.is_some() && state.lit && state.gpu && gpu::problem(ui.ctx()).is_none() {
-                ui.toggle_value(&mut state.area_light, "Area light").on_hover_text("Light the area by its own sun and sky, as its environment file sets them");
-                if state.area_light && state.textured && lighting.and_then(|l| l.game.get()).is_some_and(|g| !g.pipelines.is_empty()) {
-                    ui.toggle_value(&mut state.game_shaders, "Game shaders").on_hover_text("Draw the tiles with the game's own compiled shaders, where they are found");
-                }
-            }
             if !is_skeleton && !links.is_empty() {
                 ui.toggle_value(&mut state.bones, "Bones").on_hover_text("Draw the skeleton over the model");
             }
             if !is_skeleton {
                 match gpu::problem(ui.ctx()) {
                     None => {
-                        ui.toggle_value(&mut state.gpu, "GPU").on_hover_text("Draw with the graphics card: smooth edges, a finer shadow, effects and moving objects. Turn off to draw in software");
+                        ui.toggle_value(&mut state.gpu, "GPU").on_hover_text("Draw with the graphics card: smooth edges, a finer shadow and effects. Turn off to draw in software");
                     }
                     Some(problem) => {
                         ui.label(egui::RichText::new("Software").weak()).on_hover_text(format!("The graphics card cannot draw this view: {}.", problem));
@@ -1594,9 +1073,6 @@ impl MeshPreview {
             if ui.button("Reset view").clicked() {
                 state.goal = Some(state.home);
                 state.light = MeshPreviewState::default().light;
-            }
-            if state.z_up && !is_skeleton && ui.button("Game view").on_hover_text("See what is in the middle of the view from the game's camera: its angle, distance and field of view. G does the same at the pointer").clicked() {
-                state.game_view = true;
             }
             if mesh.shapes.len() > 1 {
                 // A row too narrow for the picker would widen the viewport past the window instead of wrapping.
@@ -1656,11 +1132,7 @@ impl MeshPreview {
             true => vec![(tri_start, tri_end)],
             false => mesh.shapes.iter().enumerate().filter(|(i, _)| !undrawn(*i)).map(|(_, (_, start, count))| (*start.max(&tri_start), (start + count).min(tri_end))).filter(|(first, end)| first < end).collect(),
         };
-        let game_turn = (state.z_up && !is_skeleton).then(|| lighting.map_or(0.0, |l| l.env.camera_turn));
-        let pre_cam = frame.camera(&state.pose, rect);
-        let gizmo_state = overlay.map(|ov| editor_gizmo_interact(ui, id, rect, &pre_cam, ov, &mut event));
-        let allow_primary_drag = gizmo_state.as_ref().is_none_or(|g| !g.busy);
-        let gizmo = navigate::steer(ui, &resp, rect, &frame, state, game_turn, allow_primary_drag, |eye, ray| navigate::pick(positions, &mesh.indices, drawn.into_iter().flat_map(|(first, end)| first..end), eye, ray));
+        let gizmo = navigate::steer(ui, &resp, rect, &frame, state, |eye, ray| navigate::pick(positions, &mesh.indices, drawn.into_iter().flat_map(|(first, end)| first..end), eye, ray));
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, if dark { Color32::from_rgb(22, 22, 28) } else { Color32::from_rgb(240, 240, 246) });
@@ -1700,7 +1172,7 @@ impl MeshPreview {
             }
             draw_bones(&painter, 2.0);
             gizmo.draw(&painter, dark);
-            return event;
+            return;
         }
 
         let total = tri_end - tri_start;
@@ -1722,11 +1194,7 @@ impl MeshPreview {
             .collect();
         let hidden = |tri: usize| shape_materials.get(shape_of(tri)).copied().flatten().is_some_and(|m| m.hidden);
         if state.gpu {
-            let lighting = lighting.filter(|_| lit && state.area_light).cloned();
-            let key = match &lighting {
-                Some(lighting) => norm(lighting.env.sun_toward),
-                None => look(state.light[0], state.light[1], state.z_up).map(|axis| -axis),
-            };
+            let key = look(state.light[0], state.light[1], state.z_up).map(|axis| -axis);
             let fill = norm([0, 1, 2].map(|i| -fwd[i] + right[i] * 0.6 + up[i] * 0.15));
             let reach = (0..3).map(|k| (high[k] - low[k]).powi(2)).sum::<f32>().sqrt().max(1.0) * 0.55;
             let shown = match state.shape.filter(|s| *s < mesh.shapes.len()) {
@@ -1738,14 +1206,12 @@ impl MeshPreview {
                     let (_, start, count) = &mesh.shapes[i];
                     let material = mesh.materials.get(i).cloned().flatten().filter(|_| state.textured).and_then(|m| materials.get(&m).cloned().flatten());
                     let (tint, darkest) = surface_tint(material.as_ref().is_some_and(|m| m.colour.is_some()), lit, shape_color(i, dark));
-                    let game = lighting.as_ref().filter(|_| state.game_shaders && state.textured).and_then(|l| l.game.get()).and_then(|g| g.by_shape.get(i).copied().flatten());
-                    let shadowless = lighting.as_ref().and_then(|l| l.game.get()).is_some_and(|g| g.shadowless.contains(&i));
-                    gpu::Draw { first: start * 3, count: count * 3, hidden: material.as_ref().is_some_and(|m| m.hidden), material, tint, darkest, game, shadowless }
+                    gpu::Draw { first: start * 3, count: count * 3, hidden: material.as_ref().is_some_and(|m| m.hidden), material, tint, darkest }
                 })
                 .collect();
             if mesh.shapes.is_empty() {
                 let (tint, darkest) = surface_tint(false, lit, shape_color(0, dark));
-                draws.push(gpu::Draw { first: 0, count: mesh.indices.len(), material: None, tint, darkest, hidden: false, game: None, shadowless: false });
+                draws.push(gpu::Draw { first: 0, count: mesh.indices.len(), material: None, tint, darkest, hidden: false });
             }
             let world_up = if state.z_up { [0.0, 0.0, -1.0] } else { [0.0, 1.0, 0.0] };
             let view = gpu::View {
@@ -1774,25 +1240,13 @@ impl MeshPreview {
                 step,
                 line: grid_c,
                 effects: motion.and_then(|m| m.effects.as_ref()).map(|shown| Self::effect_scene(shown, &cam, materials, wanted)),
-                lighting,
-                time: ui.input(|i| i.time) as f32,
-                palette: motion.and_then(|m| m.palette),
             };
-            let water = view.draws.iter().any(|d| !d.hidden && d.material.as_ref().is_some_and(|m| m.water));
-            let drifting_clouds = view.lighting.as_ref().is_some_and(|l| l.env.shadows && l.env.clouds.intensity > 0.0 && l.env.clouds.velocity != [0.0; 2] && l.noise.is_some());
-            let fog = view.lighting.as_ref().is_some_and(|l| l.fog.is_some());
-            if water || drifting_clouds || fog {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-            }
             if gpu::draw(&painter, view) {
                 if state.bones {
                     draw_bones(&painter, 1.5);
                 }
-                if let (Some(ov), Some(gs)) = (overlay, &gizmo_state) {
-                    draw_editor_overlay(ui, &painter, &resp, rect, &cam, positions, mesh, ov, gs, &mut event);
-                }
                 gizmo.draw(&painter, dark);
-                return event;
+                return;
             }
         }
         let projected: Vec<Option<(Pos2, f32)>> = positions.iter().map(|p| cam.project(*p)).collect();
@@ -1925,709 +1379,13 @@ impl MeshPreview {
         if stride > 1 {
             painter.text(rect.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, format!("showing every {}th triangle", stride), egui::FontId::proportional(11.0), Color32::from_rgb(245, 158, 11));
         }
-        if let (Some(ov), Some(gs)) = (overlay, &gizmo_state) {
-            draw_editor_overlay(ui, &painter, &resp, rect, &cam, positions, mesh, ov, gs, &mut event);
-        }
         gizmo.draw(&painter, dark);
-        event
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GizmoDragKind {
-    MoveFree,
-    MoveX,
-    MoveY,
-    Rotate,
-}
-
-#[derive(Clone, Copy)]
-struct GizmoDragPersist {
-    index: usize,
-    kind: GizmoDragKind,
-    start_pos: [f32; 3],
-    grab_offset: [f32; 2],
-    preview_pos: [f32; 3],
-    preview_angle: f32,
-}
-
-#[derive(Default)]
-struct GizmoInteractState {
-    busy: bool,
-    hovered_handle: Option<GizmoDragKind>,
-    active: Option<GizmoDragPersist>,
-}
-
-fn hud_bar_rect(rect: Rect) -> Rect {
-    let w = (rect.width() - 24.0).clamp(240.0, 680.0);
-    let h = 38.0;
-    Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 28.0), Vec2::new(w, h))
-}
-
-fn gizmo_world_scale(cam: &Camera, pos: [f32; 3]) -> f32 {
-    let d = [pos[0] - cam.eye[0], pos[1] - cam.eye[1], pos[2] - cam.eye[2]];
-    let dist = dot(d, d).sqrt();
-    (dist * 0.085).clamp(42.0, 240.0)
-}
-
-fn editor_gizmo_interact(
-    ui: &mut egui::Ui,
-    id: u64,
-    rect: Rect,
-    cam: &Camera,
-    ov: &EditorOverlay<'_>,
-    event: &mut OverlayEvent,
-) -> GizmoInteractState {
-    let mut out = GizmoInteractState::default();
-    let store_id = egui::Id::new(("hideout_gizmo_drag", id));
-    let mut active: Option<GizmoDragPersist> = ui.data(|d| d.get_temp(store_id));
-
-    let has_hud = ov.selected.is_some() || ov.placing.is_some();
-    let over_hud = has_hud
-        && ui.input(|i| i.pointer.hover_pos().or(i.pointer.press_origin())).is_some_and(|p| hud_bar_rect(rect).contains(p));
-    if ov.moving_selected || ov.placing.is_some() {
-        if active.is_some() {
-            ui.data_mut(|d| d.remove::<GizmoDragPersist>(store_id));
-        }
-        out.busy = over_hud;
-        return out;
-    }
-
-    let Some(sel) = ov.markers.iter().find(|m| m.selected) else {
-        if active.is_some() {
-            ui.data_mut(|d| d.remove::<GizmoDragPersist>(store_id));
-        }
-        out.busy = over_hud;
-        return out;
-    };
-    if active.is_some_and(|a| a.index != sel.index) {
-        active = None;
-    }
-
-    let pos = active.map_or(sel.pos, |a| a.preview_pos);
-    let angle = active.map_or(sel.angle, |a| a.preview_angle);
-    let scale = gizmo_world_scale(cam, pos);
-    let ring_r = scale * 0.72;
-    let axis_len = scale * 1.05;
-
-    let origin_s = cam.project(pos).map(|(p, _)| p);
-    let x_tip_s = cam.project([pos[0] + axis_len, pos[1], pos[2]]).map(|(p, _)| p);
-    let y_tip_s = cam.project([pos[0], pos[1] + axis_len, pos[2]]).map(|(p, _)| p);
-    let rot_knob_s = cam.project([pos[0] + angle.cos() * ring_r, pos[1] + angle.sin() * ring_r, pos[2]]).map(|(p, _)| p);
-
-    let interact_handle = |ui: &mut egui::Ui, pt: Option<Pos2>, tag: &str, radius: f32| -> Option<egui::Response> {
-        let pt = pt.filter(|p| rect.contains(*p))?;
-        let r = Rect::from_center_size(pt, Vec2::splat(radius * 2.0));
-        Some(ui.interact(r, egui::Id::new(("hideout_gizmo", id, tag)), egui::Sense::drag()))
-    };
-
-    let handles = [
-        (GizmoDragKind::Rotate, interact_handle(ui, rot_knob_s, "rot", 15.0)),
-        (GizmoDragKind::MoveX, interact_handle(ui, x_tip_s, "x", 15.0)),
-        (GizmoDragKind::MoveY, interact_handle(ui, y_tip_s, "y", 15.0)),
-        (GizmoDragKind::MoveFree, interact_handle(ui, origin_s, "move", 16.0)),
-    ];
-
-    let pointer = ui.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
-    let shift = ui.input(|i| i.modifiers.shift);
-
-    for (kind, resp) in &handles {
-        let Some(resp) = resp else { continue };
-        if resp.hovered() {
-            out.hovered_handle = Some(*kind);
-        }
-        if resp.drag_started_by(egui::PointerButton::Primary) {
-            let hit = pointer.and_then(|p| cam.intersect_z(p, sel.pos[2])).unwrap_or(sel.pos);
-            active = Some(GizmoDragPersist {
-                index: sel.index,
-                kind: *kind,
-                start_pos: sel.pos,
-                grab_offset: [sel.pos[0] - hit[0], sel.pos[1] - hit[1]],
-                preview_pos: sel.pos,
-                preview_angle: sel.angle,
-            });
-        }
-        if resp.dragged_by(egui::PointerButton::Primary) {
-            if let (Some(drag), Some(pt)) = (active.as_mut(), pointer) {
-                if drag.kind == *kind {
-                    if let Some(hit) = cam.intersect_z(pt, drag.start_pos[2]) {
-                        match drag.kind {
-                            GizmoDragKind::MoveFree => {
-                                drag.preview_pos = [hit[0] + drag.grab_offset[0], hit[1] + drag.grab_offset[1], drag.start_pos[2]];
-                            }
-                            GizmoDragKind::MoveX => {
-                                drag.preview_pos = [hit[0] + drag.grab_offset[0], drag.start_pos[1], drag.start_pos[2]];
-                            }
-                            GizmoDragKind::MoveY => {
-                                drag.preview_pos = [drag.start_pos[0], hit[1] + drag.grab_offset[1], drag.start_pos[2]];
-                            }
-                            GizmoDragKind::Rotate => {
-                                let mut a = (hit[1] - drag.start_pos[1]).atan2(hit[0] - drag.start_pos[0]);
-                                if shift {
-                                    let step = 15.0_f32.to_radians();
-                                    a = (a / step).round() * step;
-                                }
-                                drag.preview_angle = a.rem_euclid(std::f32::consts::TAU);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if resp.drag_stopped() {
-            if let Some(drag) = active.take() {
-                match drag.kind {
-                    GizmoDragKind::MoveFree | GizmoDragKind::MoveX | GizmoDragKind::MoveY => {
-                        event.moved_selected = Some(drag.preview_pos);
-                    }
-                    GizmoDragKind::Rotate => {
-                        event.rotated_selected = Some(drag.preview_angle);
-                    }
-                }
-            }
-        }
-    }
-
-    // If the mouse button was released outside handle hit boxes, commit and clear the drag.
-    if active.is_some() && !ui.input(|i| i.pointer.primary_down()) {
-        if let Some(drag) = active.take() {
-            match drag.kind {
-                GizmoDragKind::MoveFree | GizmoDragKind::MoveX | GizmoDragKind::MoveY => {
-                    event.moved_selected = Some(drag.preview_pos);
-                }
-                GizmoDragKind::Rotate => {
-                    event.rotated_selected = Some(drag.preview_angle);
-                }
-            }
-        }
-    }
-
-    if let Some(drag) = active {
-        ui.data_mut(|d| d.insert_temp(store_id, drag));
-        event.live_preview = Some((drag.index, drag.preview_pos, drag.preview_angle));
-        ui.ctx().set_cursor_icon(match drag.kind {
-            GizmoDragKind::Rotate => egui::CursorIcon::Grabbing,
-            _ => egui::CursorIcon::Move,
-        });
-    } else {
-        ui.data_mut(|d| d.remove::<GizmoDragPersist>(store_id));
-        if let Some(kind) = out.hovered_handle {
-            ui.ctx().set_cursor_icon(match kind {
-                GizmoDragKind::Rotate => egui::CursorIcon::Grab,
-                _ => egui::CursorIcon::Move,
-            });
-        }
-    }
-
-    out.busy = active.is_some() || out.hovered_handle.is_some() || over_hud;
-    out.active = active;
-    out
-}
-
-/// Tests a camera ray `(eye, dir)` against a doodad's oriented local bounding box; returns `(t_hit, volume)`.
-fn ray_obb_hit(
-    eye: [f32; 3],
-    dir: [f32; 3],
-    pos: [f32; 3],
-    angle: f32,
-    flipped: bool,
-    (mut lo, mut hi): ([f32; 3], [f32; 3]),
-) -> Option<(f32, f32)> {
-    // Pad flat props slightly so floor decals, ferns, and rubble are easy to pick.
-    for k in 0..3 {
-        if hi[k] - lo[k] < 16.0 {
-            let mid = (lo[k] + hi[k]) * 0.5;
-            lo[k] = mid - 8.0;
-            hi[k] = mid + 8.0;
-        }
-    }
-    let (s, c) = angle.sin_cos();
-    let to_local = |v: [f32; 3]| -> [f32; 3] {
-        let mut x = v[0] * c + v[1] * s;
-        let y = -v[0] * s + v[1] * c;
-        if flipped {
-            x = -x;
-        }
-        [x, y, v[2]]
-    };
-    let o = to_local([eye[0] - pos[0], eye[1] - pos[1], eye[2] - pos[2]]);
-    let d = to_local(dir);
-    let (mut tmin, mut tmax) = (0.0_f32, f32::INFINITY);
-    for k in 0..3 {
-        if d[k].abs() < 1e-7 {
-            if o[k] < lo[k] || o[k] > hi[k] {
-                return None;
-            }
-        } else {
-            let inv = 1.0 / d[k];
-            let mut t1 = (lo[k] - o[k]) * inv;
-            let mut t2 = (hi[k] - o[k]) * inv;
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
-            }
-            tmin = tmin.max(t1);
-            tmax = tmax.min(t2);
-            if tmin > tmax {
-                return None;
-            }
-        }
-    }
-    let vol = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
-    Some((tmin, vol))
-}
-
-/// Projects and paints a 3D wireframe bounding box (with translucent floor base) around a doodad.
-fn draw_obb_highlight(
-    painter: &egui::Painter,
-    cam: &Camera,
-    pos: [f32; 3],
-    angle: f32,
-    flipped: bool,
-    (lo, hi): ([f32; 3], [f32; 3]),
-    color: Color32,
-    fill_alpha: u8,
-) -> Option<Pos2> {
-    let (s, c) = angle.sin_cos();
-    let to_world = |x: f32, y: f32, z: f32| -> [f32; 3] {
-        let fx = if flipped { -x } else { x };
-        [pos[0] + fx * c - y * s, pos[1] + fx * s + y * c, pos[2] + z]
-    };
-    let corners: [Option<Pos2>; 8] = [
-        cam.project(to_world(lo[0], lo[1], lo[2])).map(|(p, _)| p),
-        cam.project(to_world(hi[0], lo[1], lo[2])).map(|(p, _)| p),
-        cam.project(to_world(hi[0], hi[1], lo[2])).map(|(p, _)| p),
-        cam.project(to_world(lo[0], hi[1], lo[2])).map(|(p, _)| p),
-        cam.project(to_world(lo[0], lo[1], hi[2])).map(|(p, _)| p),
-        cam.project(to_world(hi[0], lo[1], hi[2])).map(|(p, _)| p),
-        cam.project(to_world(hi[0], hi[1], hi[2])).map(|(p, _)| p),
-        cam.project(to_world(lo[0], hi[1], hi[2])).map(|(p, _)| p),
-    ];
-    // Translucent fill on the lower face (-Z is up, so hi[2] is the floor base).
-    if fill_alpha > 0 {
-        if let [Some(a), Some(b), Some(c), Some(d)] = [corners[4], corners[5], corners[6], corners[7]] {
-            painter.add(egui::Shape::convex_polygon(
-                vec![a, b, c, d],
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha),
-                Stroke::NONE,
-            ));
-        }
-    }
-    const EDGES: [(usize, usize); 12] = [
-        (0, 1), (1, 2), (2, 3), (3, 0),
-        (4, 5), (5, 6), (6, 7), (7, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
-    ];
-    let stroke = Stroke::new(1.8_f32, color);
-    let side_stroke = Stroke::new(1.2_f32, color.gamma_multiply(0.75));
-    for (ei, &(a, b)) in EDGES.iter().enumerate() {
-        if let (Some(pa), Some(pb)) = (corners[a], corners[b]) {
-            painter.line_segment([pa, pb], if ei >= 8 { side_stroke } else { stroke });
-        }
-    }
-    // Anchor label pill above the highest projected corner.
-    let mut top: Option<Pos2> = None;
-    let mut sum_x = 0.0_f32;
-    let mut count = 0;
-    for pt in corners.into_iter().flatten() {
-        sum_x += pt.x;
-        count += 1;
-        top = Some(match top {
-            Some(cur) if cur.y < pt.y => cur,
-            _ => pt,
-        });
-    }
-    top.map(|t| Pos2::new(sum_x / count.max(1) as f32, t.y))
-}
-
-fn draw_ground_ring(painter: &egui::Painter, cam: &Camera, center: [f32; 3], ring_r: f32, angle: f32, color: Color32) {
-    const SEGS: usize = 32;
-    let ring_pts: Vec<Option<Pos2>> = (0..=SEGS)
-        .map(|i| {
-            let th = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
-            cam.project([center[0] + th.cos() * ring_r, center[1] + th.sin() * ring_r, center[2]]).map(|(p, _)| p)
-        })
-        .collect();
-    for pair in ring_pts.windows(2) {
-        if let [Some(a), Some(b)] = pair {
-            painter.line_segment([*a, *b], Stroke::new(2.0_f32, color));
-        }
-    }
-    if let (Some((c, _)), Some((tip, _))) = (
-        cam.project(center),
-        cam.project([center[0] + angle.cos() * ring_r, center[1] + angle.sin() * ring_r, center[2]]),
-    ) {
-        painter.line_segment([c, tip], Stroke::new(2.2_f32, color));
-        painter.circle_filled(tip, 4.5, color);
-        painter.circle_filled(c, 4.0, color);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_editor_overlay(
-    ui: &mut egui::Ui,
-    painter: &egui::Painter,
-    resp: &egui::Response,
-    rect: Rect,
-    cam: &Camera,
-    positions: &[[f32; 3]],
-    mesh: &MeshData,
-    ov: &EditorOverlay<'_>,
-    gs: &GizmoInteractState,
-    event: &mut OverlayEvent,
-) {
-    let hud_rect = hud_bar_rect(rect);
-    let has_hud = ov.selected.is_some() || ov.placing.is_some();
-    let hover = resp.hover_pos().filter(|p| rect.contains(*p) && !(has_hud && hud_rect.contains(*p)));
-    let mut hovered_obb: Option<(usize, f32, f32)> = None;
-    let mut hovered_dot: Option<(usize, Pos2, f32)> = None;
-    let mut selected_draw: Option<&DoodadMarker> = None;
-
-    let can_pick = !gs.busy && !ov.moving_selected && ov.placing.is_none();
-    let ray = can_pick.then(|| hover.map(|h| cam.ray(h))).flatten();
-    let dense = ov.markers.len() > 80;
-    let pick_radius = if ov.show_unselected_markers { 14.0 } else { 18.0 };
-    for m in ov.markers {
-        if let (Some(ray), Some(bounds)) = (ray, m.bounds) {
-            if let Some((t, vol)) = ray_obb_hit(cam.eye, ray, m.pos, m.angle, m.flipped, bounds) {
-                let better = match hovered_obb {
-                    None => true,
-                    Some((_, bt, bvol)) => {
-                        // Prefer a much smaller prop standing inside a large pavilion's bounding box.
-                        if (t - bt).abs() < 240.0 && vol < bvol * 0.25 {
-                            true
-                        } else if (t - bt).abs() < 240.0 && bvol < vol * 0.25 {
-                            false
-                        } else {
-                            t < bt
-                        }
-                    }
-                };
-                if better {
-                    hovered_obb = Some((m.index, t, vol));
-                }
-            }
-        }
-        let Some((screen, depth)) = cam.project(m.pos) else { continue };
-        if !rect.contains(screen) {
-            continue;
-        }
-        if can_pick {
-            if let Some(h) = hover {
-                if screen.distance(h) <= pick_radius && hovered_dot.is_none_or(|(_, _, d)| depth < d) {
-                    hovered_dot = Some((m.index, screen, depth));
-                }
-            }
-        }
-        if m.selected {
-            selected_draw = Some(m);
-        } else if ov.show_unselected_markers {
-            let (r, alpha) = if dense { (2.5, 95) } else { (4.0, 175) };
-            painter.circle_filled(screen, r, Color32::from_rgba_unmultiplied(56, 189, 248, alpha));
-            if !dense {
-                painter.circle_stroke(screen, r, Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(15, 23, 42, 220)));
-            }
-        }
-    }
-
-    let hovered_idx = hovered_obb.map(|(i, _, _)| i).or_else(|| hovered_dot.map(|(i, _, _)| i));
-    if let Some(idx) = hovered_idx {
-        if let Some(m) = ov.markers.iter().find(|m| m.index == idx) {
-            if !m.selected {
-                let cyan = Color32::from_rgb(56, 189, 248);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                let label_pos = m
-                    .bounds
-                    .and_then(|b| draw_obb_highlight(painter, cam, m.pos, m.angle, m.flipped, b, cyan, 32))
-                    .or_else(|| {
-                        let (screen, _) = cam.project(m.pos)?;
-                        painter.circle_stroke(screen, 9.0, Stroke::new(1.8_f32, cyan));
-                        Some(screen)
-                    });
-                if let Some(top) = label_pos {
-                    draw_label_pill(painter, top + Vec2::new(0.0, -14.0), &m.label, Color32::from_rgb(226, 232, 240));
-                }
-            }
-        }
-    }
-
-    if let Some(m) = selected_draw.filter(|_| !ov.moving_selected && ov.placing.is_none()) {
-        let pos = gs.active.map_or(m.pos, |a| a.preview_pos);
-        let angle = gs.active.map_or(m.angle, |a| a.preview_angle);
-        let scale = gizmo_world_scale(cam, pos);
-        let ring_r = scale * 0.72;
-        let axis_len = scale * 1.05;
-        let gold = Color32::from_rgb(250, 204, 21);
-        let red = Color32::from_rgb(248, 113, 113);
-        let green = Color32::from_rgb(74, 222, 128);
-
-        if let Some(bounds) = m.bounds {
-            draw_obb_highlight(painter, cam, pos, angle, m.flipped, bounds, gold.gamma_multiply(0.85), 22);
-        }
-
-        // 3D ground rotation ring around the selected doodad.
-        const SEGS: usize = 32;
-        let ring_hot = gs.hovered_handle == Some(GizmoDragKind::Rotate) || gs.active.is_some_and(|a| a.kind == GizmoDragKind::Rotate);
-        let ring_stroke = Stroke::new(if ring_hot { 2.4_f32 } else { 1.5_f32 }, if ring_hot { gold } else { gold.gamma_multiply(0.65) });
-        let ring_pts: Vec<Option<Pos2>> = (0..=SEGS)
-            .map(|i| {
-                let th = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
-                cam.project([pos[0] + th.cos() * ring_r, pos[1] + th.sin() * ring_r, pos[2]]).map(|(p, _)| p)
-            })
-            .collect();
-        for pair in ring_pts.windows(2) {
-            if let [Some(a), Some(b)] = pair {
-                painter.line_segment([*a, *b], ring_stroke);
-            }
-        }
-
-        if let Some((screen, _)) = cam.project(pos) {
-            // +X (red) and +Y (green) move arrows.
-            for (kind, tip_world, color, axis_tag) in [
-                (GizmoDragKind::MoveX, [pos[0] + axis_len, pos[1], pos[2]], red, "X"),
-                (GizmoDragKind::MoveY, [pos[0], pos[1] + axis_len, pos[2]], green, "Y"),
-            ] {
-                if let Some((tip, _)) = cam.project(tip_world) {
-                    let hot = gs.hovered_handle == Some(kind) || gs.active.is_some_and(|a| a.kind == kind);
-                    painter.line_segment([screen, tip], Stroke::new(if hot { 3.2_f32 } else { 2.2_f32 }, color));
-                    painter.circle_filled(tip, if hot { 8.5 } else { 7.0 }, color);
-                    painter.text(tip, egui::Align2::CENTER_CENTER, axis_tag, egui::FontId::proportional(9.5), Color32::from_rgb(15, 17, 24));
-                }
-            }
-
-            // Facing arrow + draggable rotation knob on the ring.
-            if let Some((knob, _)) = cam.project([pos[0] + angle.cos() * ring_r, pos[1] + angle.sin() * ring_r, pos[2]]) {
-                painter.line_segment([screen, knob], Stroke::new(2.0_f32, gold));
-                painter.circle_filled(knob, if ring_hot { 9.0 } else { 7.5 }, gold);
-                painter.circle_stroke(knob, if ring_hot { 9.0 } else { 7.5 }, Stroke::new(1.5_f32, Color32::from_rgb(15, 17, 24)));
-                painter.text(knob, egui::Align2::CENTER_CENTER, "↻", egui::FontId::proportional(10.0), Color32::from_rgb(15, 17, 24));
-            }
-
-            // Center free-move handle.
-            let move_hot = gs.hovered_handle == Some(GizmoDragKind::MoveFree) || gs.active.is_some_and(|a| a.kind == GizmoDragKind::MoveFree);
-            painter.circle_filled(screen, if move_hot { 11.0 } else { 9.0 }, Color32::from_rgba_unmultiplied(15, 23, 42, 220));
-            painter.circle_stroke(screen, if move_hot { 11.0 } else { 9.0 }, Stroke::new(2.0_f32, if move_hot { Color32::WHITE } else { gold }));
-            painter.text(screen, egui::Align2::CENTER_CENTER, "✥", egui::FontId::proportional(11.0), if move_hot { Color32::WHITE } else { gold });
-
-            let status_label = match gs.active {
-                Some(drag) if drag.kind == GizmoDragKind::Rotate => {
-                    format!("{} · {:.0}° (Shift = 15° snap)", m.label, drag.preview_angle.to_degrees().rem_euclid(360.0))
-                }
-                Some(_) => format!("Moving {}", m.label),
-                None => m.label.clone(),
-            };
-            draw_label_pill(painter, screen + Vec2::new(0.0, -24.0), &status_label, gold);
-        }
-    }
-
-    let shift = ui.input(|i| i.modifiers.shift);
-    let target_z = selected_draw.map_or(ov.default_z, |m| m.pos[2]);
-    if !gs.busy {
-        if let Some(h) = hover {
-            if let Some(placing) = &ov.placing {
-                if let Some(world) = cam.intersect_z(h, ov.default_z) {
-                    let accent = Color32::from_rgb(74, 222, 128);
-                    let ring_r = gizmo_world_scale(cam, world) * 0.55;
-                    draw_ground_ring(painter, cam, world, ring_r, placing.angle_deg.to_radians(), accent);
-                    if let Some((pt, _)) = cam.project(world) {
-                        draw_label_pill(painter, pt + Vec2::new(0.0, -22.0), &format!("Place {} · Click floor", placing.name), accent);
-                    }
-                }
-            } else if ov.moving_selected || (shift && ov.selected.is_some()) {
-                if let Some(world) = cam.intersect_z(h, target_z) {
-                    let accent = Color32::from_rgb(250, 204, 21);
-                    let ring_r = gizmo_world_scale(cam, world) * 0.55;
-                    let ang = selected_draw.map_or(0.0, |m| m.angle);
-                    if let Some(m) = selected_draw {
-                        if ov.moving_selected {
-                            event.live_preview = Some((m.index, world, ang));
-                        }
-                        if let Some(bounds) = m.bounds {
-                            draw_obb_highlight(painter, cam, world, ang, m.flipped, bounds, accent, 26);
-                        }
-                    }
-                    draw_ground_ring(painter, cam, world, ring_r, ang, accent);
-                    if let Some((pt, _)) = cam.project(world) {
-                        let name = ov.selected.as_ref().map_or("decoration", |s| s.name.as_str());
-                        draw_label_pill(painter, pt + Vec2::new(0.0, -22.0), &format!("Drop {name} here"), accent);
-                    }
-                }
-            }
-        }
-    }
-
-    if !gs.busy && resp.secondary_clicked() && (ov.placing.is_some() || ov.moving_selected) {
-        event.cancel_mode = true;
-    }
-
-    if !gs.busy && resp.clicked() {
-        if let Some(click) = resp.interact_pointer_pos().filter(|p| rect.contains(*p) && !(has_hud && hud_rect.contains(*p))) {
-            let pick_ground = || {
-                let ray = cam.ray(click);
-                let ground_tris = mesh
-                    .shapes
-                    .iter()
-                    .filter(|(name, _, _)| is_ground_shape(name))
-                    .flat_map(|(_, start, count)| *start..(*start + *count));
-                navigate::pick(positions, &mesh.indices, ground_tris, cam.eye, ray)
-                    .or_else(|| cam.intersect_z(click, target_z))
-            };
-            if ov.placing.is_some() {
-                event.clicked_ground = pick_ground();
-            } else if ov.moving_selected || (shift && ov.selected.is_some()) {
-                event.moved_selected = pick_ground();
-            } else if let Some(idx) = hovered_idx {
-                event.clicked_marker = Some(idx);
-            } else if ov.selected.is_some() {
-                event.deselect = true;
-            }
-        }
-    }
-
-    // Floating quick-action HUD bar at the bottom-center of the 3D viewport.
-    let dark = ui.visuals().dark_mode;
-    let fill = if dark { Color32::from_rgba_unmultiplied(18, 20, 28, 238) } else { Color32::from_rgba_unmultiplied(248, 250, 252, 242) };
-    let mtx_ink = if dark { Color32::from_rgb(250, 204, 21) } else { Color32::from_rgb(180, 83, 9) };
-    if let Some(placing) = &ov.placing {
-        let green = if dark { Color32::from_rgb(74, 222, 128) } else { Color32::from_rgb(21, 128, 61) };
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
-            ui.centered_and_justified(|ui| {
-                egui::Frame::none()
-                    .fill(fill)
-                    .stroke(Stroke::new(1.2_f32, green.gamma_multiply(0.7)))
-                    .rounding(egui::Rounding::same(8.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(egui::RichText::new(format!("Placing: {}", placing.name)).small().strong().color(green));
-                            ui.separator();
-                            if ui.small_button("↺").on_hover_text("Rotate -45° (Q)").clicked() {
-                                event.rotate_delta_deg = Some(-45.0);
-                            }
-                            ui.label(egui::RichText::new(format!("{:.0}°", placing.angle_deg)).small().weak());
-                            if ui.small_button("↻").on_hover_text("Rotate +45° (E / R)").clicked() {
-                                event.rotate_delta_deg = Some(45.0);
-                            }
-                            if placing.variation_count > 1 {
-                                ui.separator();
-                                if ui.small_button("◀").on_hover_text("Previous variation").clicked() {
-                                    event.variation_delta = -1;
-                                }
-                                ui.label(egui::RichText::new(format!("{}/{}", placing.variation + 1, placing.variation_count)).small().weak());
-                                if ui.small_button("▶").on_hover_text("Next variation").clicked() {
-                                    event.variation_delta = 1;
-                                }
-                            }
-                            ui.separator();
-                            let mut flipped = placing.flipped;
-                            if ui.toggle_value(&mut flipped, "Flip").on_hover_text("Mirror before placing (F)").changed() {
-                                event.toggle_flip = true;
-                            }
-                            if ui.small_button("Done").on_hover_text("Stop placing (Esc or Right-click)").clicked() {
-                                event.cancel_mode = true;
-                            }
-                        });
-                    });
-            });
-        });
-    } else if let Some(sel) = &ov.selected {
-        let gold = Color32::from_rgb(250, 204, 21);
-        let stroke = Stroke::new(
-            if ov.moving_selected { 1.4_f32 } else { 1.0_f32 },
-            if ov.moving_selected { gold } else if dark { Color32::from_rgb(64, 68, 84) } else { Color32::from_rgb(203, 213, 225) },
-        );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
-            ui.centered_and_justified(|ui| {
-                egui::Frame::none()
-                    .fill(fill)
-                    .stroke(stroke)
-                    .rounding(egui::Rounding::same(8.0))
-                    .inner_margin(egui::Margin::symmetric(10.0, 5.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            ui.label(egui::RichText::new(&sel.name).small().strong());
-                            if sel.is_mtx {
-                                ui.label(egui::RichText::new("MTX").size(9.5).color(mtx_ink));
-                            }
-                            ui.separator();
-                            let mut mv = ov.moving_selected;
-                            let mv_label = if ov.moving_selected { "Click floor..." } else { "Move" };
-                            if ui.toggle_value(&mut mv, mv_label).on_hover_text("Move decoration with cursor (M)").changed() {
-                                event.toggle_move_mode = true;
-                            }
-                            if ui.small_button("↺").on_hover_text("Rotate -45° (Q)").clicked() {
-                                event.rotate_delta_deg = Some(-45.0);
-                            }
-                            ui.label(egui::RichText::new(format!("{:.0}°", sel.angle_deg)).small().weak());
-                            if ui.small_button("↻").on_hover_text("Rotate +45° (E / R)").clicked() {
-                                event.rotate_delta_deg = Some(45.0);
-                            }
-                            if sel.variation_count > 1 {
-                                ui.separator();
-                                if ui.small_button("◀").on_hover_text("Previous variation").clicked() {
-                                    event.variation_delta = -1;
-                                }
-                                ui.label(egui::RichText::new(format!("{}/{}", sel.variation + 1, sel.variation_count)).small().weak());
-                                if ui.small_button("▶").on_hover_text("Next variation").clicked() {
-                                    event.variation_delta = 1;
-                                }
-                            }
-                            ui.separator();
-                            let mut flipped = sel.flipped;
-                            if ui.toggle_value(&mut flipped, "Flip").on_hover_text("Mirror decoration (F)").changed() {
-                                event.toggle_flip = true;
-                            }
-                            if ui.small_button("Copy").on_hover_text("Duplicate decoration (D)").clicked() {
-                                event.duplicate = true;
-                            }
-                            if ui.small_button("Delete").on_hover_text("Remove decoration (Del)").clicked() {
-                                event.delete = true;
-                            }
-                            if ui.small_button("✕").on_hover_text("Deselect (Esc)").clicked() {
-                                event.deselect = true;
-                            }
-                        });
-                    });
-            });
-        });
-    } else {
-        let hint = "Click any decoration to edit · Pick from Add tab to place";
-        draw_label_pill(painter, Pos2::new(rect.center().x, rect.bottom() - 18.0), hint, Color32::from_rgb(180, 186, 200));
-    }
-}
-
-fn draw_label_pill(painter: &egui::Painter, center: Pos2, text: &str, color: Color32) {
-    let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.0), color);
-    let size = galley.size() + Vec2::new(10.0, 4.0);
-    let box_rect = Rect::from_center_size(center, size);
-    painter.rect_filled(box_rect, 4.0, Color32::from_rgba_unmultiplied(15, 17, 24, 215));
-    painter.galley(box_rect.min + Vec2::new(5.0, 2.0), galley, Color32::PLACEHOLDER);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[ignore]
-    fn the_cloud_noise_keeps_its_own_levels_real_data() {
-        let (reader, index) = crate::parsers::real_source();
-        let files = crate::bundles::extract::FileByFile::new(&index, Some(&reader), None);
-        let noise = MeshTexture::from_dds(&files.read(crate::parsers::env::NOISE_TEXTURE).expect("the noise texture is in the index")).unwrap();
-        let sizes: Vec<(usize, usize)> = noise.levels.iter().map(|l| (l.width, l.height)).collect();
-        assert_eq!(sizes, (0..10).map(|m| (512 >> m, 512 >> m)).collect::<Vec<_>>());
-        let alpha: Vec<u8> = noise.levels[0].pixels.iter().map(|p| p[3]).collect();
-        let (low, high) = (alpha.iter().min().unwrap(), alpha.iter().max().unwrap());
-        assert!(high - low > 128, "the clouds' alpha spans {low} to {high}");
-    }
-
-    #[test]
-    fn a_tiles_ground_shapes_are_told_from_a_material_named_ground() {
-        assert!(is_ground_shape(&shape_name("ground", None)));
-        assert!(is_ground_shape(&shape_name("ground", Some("Art/Textures/g_mud01.mat"))));
-        assert!(!is_ground_shape(&shape_name("main", Some("Art/Textures/groundcover01c.mat"))));
-    }
 
     #[test]
     fn projects_points_in_front_of_the_camera() {
@@ -2636,45 +1394,6 @@ mod tests {
         assert!((z - 10.0).abs() < 1e-6);
         assert!((p.x - 60.0).abs() < 1e-4 && (p.y - 30.0).abs() < 1e-4);
         assert!(cam.project([0.0, 0.0, -20.0]).is_none());
-    }
-
-    fn table_dds(side: u32, masks: [u32; 3], texels: &[u8]) -> Vec<u8> {
-        let mut dds = vec![0u8; 128];
-        dds[..4].copy_from_slice(b"DDS ");
-        for (offset, value) in [(4, 124), (12, side), (16, side), (24, side), (76, 32), (88, 32), (92, masks[0]), (96, masks[1]), (100, masks[2]), (104, 0xff00_0000), (112, 0x20_0000)] {
-            dds[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        dds.extend_from_slice(texels);
-        dds
-    }
-
-    #[test]
-    fn a_colour_table_is_read_as_a_cube_of_srgb_bytes_red_first_whichever_way_it_is_stored() {
-        let texels: Vec<u8> = (0..2 * 2 * 2 * 4).map(|i| i as u8).collect();
-        let table = ColourTable::from_dds(&[b"banner\n".as_slice(), &table_dds(2, [0xff, 0xff00, 0xff_0000], &texels)].concat()).unwrap();
-        assert_eq!((table.side, table.texels), (2, texels.clone()));
-        let swapped = ColourTable::from_dds(&table_dds(2, [0xff_0000, 0xff00, 0xff], &texels)).unwrap();
-        assert_eq!(&swapped.texels[..8], &[2, 1, 0, 3, 6, 5, 4, 7], "blue in the low byte is turned red first");
-        assert!(ColourTable::from_dds(&table_dds(2, [0xff, 0xff, 0xff], &texels)).is_err());
-        assert!(ColourTable::from_dds(&table_dds(2, [0xff, 0xff00, 0xff_0000], &texels[..16])).is_err(), "too few texels");
-    }
-
-    #[test]
-    #[ignore]
-    fn area_colour_tables_real_data() {
-        let (reader, index) = crate::parsers::real_source();
-        let files = crate::bundles::extract::FileByFile::new(&index, Some(&reader), None);
-        let mut tables: Vec<String> = index
-            .files
-            .values()
-            .filter(|f| f.path.to_ascii_lowercase().ends_with(".env"))
-            .filter_map(|f| crate::parsers::env::parse(&crate::parsers::utils::decode_text_lossy(&files.read(&f.path)?)).ok()?.colour_table)
-            .collect();
-        tables.sort();
-        tables.dedup();
-        let failed: Vec<String> = tables.iter().filter_map(|path| files.read(path).ok_or("not in the index".to_string()).and_then(|b| ColourTable::from_dds(&b)).err().map(|e| format!("{path}: {e}"))).collect();
-        println!("{} of {} colour tables read", tables.len() - failed.len(), tables.len());
-        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]
@@ -2931,18 +1650,5 @@ mod tests {
         assert_eq!(r[3], [2.0, 4.0, 6.0, 1.0]);
     }
 
-    #[test]
-    fn ray_obb_hit_intersects_rotated_and_flipped_doodad_box() {
-        let bounds = ([-20.0, -50.0, -100.0], [20.0, 50.0, 0.0]);
-        // Rotate 90 degrees so the long 100-unit axis lies along X instead of Y.
-        let hit = ray_obb_hit([40.0, 0.0, -200.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2, false, bounds);
-        assert!(hit.is_some());
-        let miss = ray_obb_hit([0.0, 40.0, -200.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], std::f32::consts::FRAC_PI_2, false, bounds);
-        assert!(miss.is_none());
-        // Asymmetric box flipped along local X.
-        let asym = ([10.0, -10.0, -40.0], [50.0, 10.0, 0.0]);
-        assert!(ray_obb_hit([-30.0, 0.0, -100.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], 0.0, true, asym).is_some());
-        assert!(ray_obb_hit([30.0, 0.0, -100.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0], 0.0, true, asym).is_none());
-    }
 }
 

@@ -251,7 +251,7 @@ pub fn alpha_cut(doc: &Value, graph_cut: impl Fn(&str) -> Option<f32>) -> Option
     doc.get("defaultgraph").into_iter().chain(instances).filter_map(|i| own_alpha_cut(i).or_else(|| graph_cut(i.get("parent")?.as_str()?))).last()
 }
 
-/// The alpha every cut-out blend mode of the client cuts below unless a graph sets its own (its blend modes' table at 0x4bd8f50, sent by 0x156dd60).
+/// The alpha every cut-out blend mode of the client cuts below unless a graph sets its own.
 pub const ALPHA_CUT: f32 = 128.0 / 255.0;
 
 /// Whether an untextured stub material path names a water surface (e.g. `lowerprisonwaterc.mat`).
@@ -275,11 +275,6 @@ pub fn is_water(doc: &Value, graph_blend: impl Fn(&str) -> Option<String>) -> bo
 /// Whether the material is an intentionally invisible alpha-discard mask (e.g. `transparentobjectsc.fxgraph`).
 pub fn is_transparent_mask(doc: &Value) -> bool {
     graph_names(doc).any(|g| g == "transparentobjectsc.fxgraph")
-}
-
-/// Whether the material names no texture to colour its shapes with or make them glow, so only its graphs say how it looks.
-pub fn is_untextured(doc: &Value) -> bool {
-    colour_texture(doc).is_none() && glow(doc).is_none()
 }
 
 /// Whether the game draws the material in its opaque pass: neither the material nor any graph it is built from sets another blend.

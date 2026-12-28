@@ -88,11 +88,6 @@ impl CdnBundleLoader {
         host(self.game)
     }
 
-    /// This patch's game client, which sits at the patch root. Not cached: it is about 80 MB and read once.
-    pub fn fetch_client(&self) -> Result<Vec<u8>, Box<dyn Error>> {
-        self.download(&format!("https://{}/{}/PathOfExile.exe", self.host(), self.patch_ver))
-    }
-
     fn download(&self, url: &str) -> Result<Vec<u8>, Box<dyn Error>> {
         let mut last = String::new();
         for attempt in 1..=ATTEMPTS {

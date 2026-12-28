@@ -72,9 +72,6 @@ pub struct DatViewer {
     fk_suggestions: Option<(usize, HashMap<usize, Vec<FkCandidate>>)>,
     editor: Option<SchemaEditor>,
     notice: Option<String>,
-    /// The open patch's layouts as the game client reads them.
-    client: Option<crate::dat::exe_layout::ClientLayouts>,
-    client_findings: Option<ClientFindings>,
     /// Column names being carried over from an earlier patch, in the background.
     refit: Option<RefitJob>,
     /// The patch to carry names from, looked up once.
@@ -118,18 +115,10 @@ impl Default for DatViewer {
             fk_suggestions: None,
             editor: None,
             notice: None,
-            client: None,
-            client_findings: None,
             refit: None,
             prev_patch: None,
         }
     }
-}
-
-/// Where the layout being shown differs from the game client's, kept for the table at one address with one row length.
-struct ClientFindings {
-    key: (usize, Option<usize>),
-    lines: Vec<String>,
 }
 
 /// Where the column layout being shown came from.
@@ -173,9 +162,7 @@ fn refit_against(
     }
     .ok_or_else(|| format!("{} is not in patch {}", path, version))?;
 
-    let current = crate::settings::AppSettings::load().patch_version(game).to_string();
-    let client = crate::dat::exe_layout::kept(game, &current);
-    match crate::dat::refit::refit_file(old_bytes, new_bytes, path, &def, client.as_ref()) {
+    match crate::dat::refit::refit_file(old_bytes, new_bytes, path, &def) {
         Ok(refitted) => Ok(refitted.report),
         Err(crate::dat::refit::RefitError::OldDoesNotFit) => {
             Err(format!("the schema does not describe patch {} either, so there is nothing to carry", version))
@@ -659,8 +646,6 @@ impl DatViewer {
         self.fk_suggestions = None;
         self.editor = None;
         self.notice = None;
-        self.client = None;
-        self.client_findings = None;
         self.refit = None;
         self.prev_patch = None;
     }
@@ -694,7 +679,6 @@ impl DatViewer {
         self.fk_suggestions = None;
         self.related.clear();
         self.row_cache.clear();
-        self.client_findings = None;
         self.invalidate_view();
     }
 
@@ -1049,25 +1033,6 @@ impl DatViewer {
         out
     }
 
-    /// The client's layouts for the open patch, or none once another patch is opened.
-    pub fn set_client_layouts(&mut self, layouts: Option<crate::dat::exe_layout::ClientLayouts>) {
-        self.client = layouts;
-        self.client_findings = None;
-    }
-
-    /// Where the layout being shown differs from the client's; worked out once per layout, not per frame.
-    fn client_findings_for(&mut self, table: &Arc<Table>, row_len: Option<usize>) -> Vec<String> {
-        let key = (Arc::as_ptr(table) as usize, row_len);
-        if self.client_findings.as_ref().map(|found| found.key) != Some(key) {
-            let found = self.client.as_ref().and_then(|client| {
-                let layout = client.find(&table.name).filter(|layout| row_len == Some(layout.row_size))?;
-                Some(client.disagreements(table, layout))
-            });
-            self.client_findings = Some(ClientFindings { key, lines: found.unwrap_or_default() });
-        }
-        self.client_findings.as_ref().map(|found| found.lines.clone()).unwrap_or_default()
-    }
-
     fn show_table(&mut self, ui: &mut egui::Ui, is_poe2: bool, table: Arc<Table>, loader: Option<&mut TableLoader<'_>>, layout: Layout) {
         let (row_count, row_len, is_64bit, filename) = {
             let r = self.reader.as_ref().unwrap();
@@ -1150,17 +1115,6 @@ impl DatViewer {
                 if ui.small_button("✕").clicked() {
                     self.notice = None;
                 }
-            });
-        }
-        let disputed = self.client_findings_for(&table, row_len);
-        if !disputed.is_empty() {
-            let columns = if disputed.len() == 1 { "1 column".to_string() } else { format!("{} columns", disputed.len()) };
-            let title = RichText::new(format!("The game client reads {} of this table differently", columns)).color(Color32::from_rgb(96, 165, 250)).size(12.0);
-            egui::CollapsingHeader::new(title).id_salt("client_findings").show(ui, |ui| {
-                for line in &disputed {
-                    ui.label(RichText::new(line).monospace().size(11.0).weak());
-                }
-                ui.label(RichText::new("The client's own loader is the reference. Fix a column under Edit columns.").weak().size(11.0));
             });
         }
         let file_width = row_len.unwrap_or(0);
@@ -1677,16 +1631,13 @@ impl DatViewer {
     fn show_unknown_banner(&mut self, ui: &mut egui::Ui, is_poe2: bool) -> bool {
         let empty = self.schema.is_some() && self.reader.as_ref().is_some_and(|reader| reader.row_count == 0);
         if empty {
-            let name = self.reader.as_ref().and_then(|reader| std::path::Path::new(&reader.filename).file_stem()?.to_str().map(str::to_string)).unwrap_or_default();
-            let layout = self.client.as_ref().and_then(|client| client.find(&name));
-            let [what, why] = empty_table_note(if is_poe2 { "PoE 2" } else { "PoE 1" }, self.client.is_some(), layout);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(what).strong());
+                ui.label(RichText::new(empty_table_note(if is_poe2 { "PoE 2" } else { "PoE 1" })).strong());
                 if ui.small_button("Update schema").on_hover_text("Download the latest community schema, in case it has gained this table").clicked() {
                     self.request_update_schema = true;
                 }
             });
-            ui.label(RichText::new(why).weak());
+            ui.label(RichText::new("With no rows there is nothing to read its columns from.").weak());
             return true;
         }
         ui.horizontal(|ui| {
@@ -1829,55 +1780,7 @@ impl DatViewer {
     }
 }
 
-/// What to say about a table with no rows that the schema does not describe: what it is, then why its columns cannot be shown.
-fn empty_table_note(game: &str, client_read: bool, layout: Option<&crate::dat::exe_layout::TableLayout>) -> [String; 2] {
-    let what = format!("An empty table. It has no rows in this patch and is not in the {} schema.", game);
-    let why = match (layout, client_read) {
-        (Some(layout), _) => {
-            let columns: Vec<String> = layout.pointers.iter().map(|pointer| format!("{} at byte {}", crate::dat::exe_layout::describe_pointer(pointer), pointer.offset)).collect();
-            let columns = if columns.is_empty() { "no strings, keys or lists".to_string() } else { columns.join(", ") };
-            format!("The game client does load it: rows of {} bytes, with {}. The other columns cannot be read without a row to read them from.", layout.row_size, columns)
-        }
-        (None, true) => "The game client does not load it either, so nothing in the game says what its columns are. It is most likely unused, or read only by the game's servers.".to_string(),
-        (None, false) => "With no rows there is nothing to read its columns from.".to_string(),
-    };
-    [what, why]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::dat::exe_layout::{ClientLayouts, Kind, Pointer, TableLayout};
-    use crate::dat::schema::Column;
-
-    fn column(name: &str, kind: &str, array: bool) -> Column {
-        Column { name: Some(name.to_string()), description: None, array, r#type: kind.to_string(), unique: false, localized: false, references: None, interval: false, file: None, files: None }
-    }
-
-    #[test]
-    fn the_client_notice_follows_the_layout_being_shown() {
-        let table = |area: Column| Arc::new(Table { name: "T".to_string(), columns: vec![column("Id", "string", false), area], tags: None, valid_for: None, custom: false });
-        let pointer = |offset: usize, kind: Kind| Pointer { offset, kind, element: None, target: None, proven: false };
-        let layout = TableLayout { table: "T".to_string(), row_size: 24, walked: true, pointers: vec![pointer(0, Kind::String), pointer(8, Kind::Key)] };
-        let mut viewer = DatViewer::default();
-        viewer.set_client_layouts(Some(ClientLayouts { tables: vec![layout] }));
-
-        let misread = table(column("Area", "i32", true));
-        assert_eq!(viewer.client_findings_for(&misread, Some(24)), vec!["byte 8: the client reads a key, the schema has Area ([i32])".to_string()]);
-        assert!(viewer.client_findings_for(&misread, Some(28)).is_empty(), "a client that expects other rows says nothing about this file");
-        assert!(viewer.client_findings_for(&table(column("Area", "foreignrow", false)), Some(24)).is_empty());
-        viewer.set_client_layouts(None);
-        assert!(viewer.client_findings_for(&misread, Some(24)).is_empty());
-    }
-
-    #[test]
-    fn an_empty_table_the_schema_lacks_says_what_is_and_is_not_known() {
-        let [what, why] = empty_table_note("PoE 1", true, None);
-        assert_eq!(what, "An empty table. It has no rows in this patch and is not in the PoE 1 schema.");
-        assert!(why.starts_with("The game client does not load it either"));
-        let layout = TableLayout { table: "MercenaryDisabledUniques".to_string(), row_size: 16, walked: true, pointers: vec![Pointer { offset: 0, kind: Kind::Key, element: None, target: Some("Words".to_string()), proven: true }] };
-        let [_, why] = empty_table_note("PoE 1", true, Some(&layout));
-        assert!(why.starts_with("The game client does load it: rows of 16 bytes, with a key to Words at byte 0."), "{}", why);
-        assert_eq!(empty_table_note("PoE 2", false, None)[1], "With no rows there is nothing to read its columns from.");
-    }
+/// What a table is that has no rows and is not in the schema.
+fn empty_table_note(game: &str) -> String {
+    format!("An empty table. It has no rows in this patch and is not in the {} schema.", game)
 }

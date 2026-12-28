@@ -64,8 +64,6 @@ pub struct ExplorerApp {
     pub sidebar_expanded: bool,
     pub command_palette: crate::ui::command_palette::CommandPalette,
     search_page: crate::ui::search_page::SearchPage,
-    levels_page: crate::ui::levels_page::LevelsPage,
-    hideouts_page: crate::ui::hideouts_page::HideoutsPage,
     pub last_theme_dark: Option<bool>,
     pub last_applied_theme: Option<String>,
     window_state: crate::ui::window_state::WindowState,
@@ -184,8 +182,6 @@ impl ExplorerApp {
             sidebar_expanded: true,
             command_palette: crate::ui::command_palette::CommandPalette::default(),
             search_page: crate::ui::search_page::SearchPage::default(),
-            levels_page: crate::ui::levels_page::LevelsPage::default(),
-            hideouts_page: crate::ui::hideouts_page::HideoutsPage::default(),
             last_theme_dark: Some(is_dark),
             last_applied_theme: Some(settings.theme.clone()),
             window_state: crate::ui::window_state::WindowState::restore(_cc, settings.window_maximized),
@@ -245,8 +241,6 @@ impl ExplorerApp {
         self.settings_window.close();
         self.patch_page.close();
         self.search_page.close();
-        self.levels_page.close();
-        self.hideouts_page.close();
         self.diff_window.close();
     }
 
@@ -853,7 +847,6 @@ impl ExplorerApp {
     fn load_patch_report(&mut self, game: crate::settings::Game, version: &str) {
         let written = std::fs::metadata(crate::patch_check::report_path(game, version)).and_then(|m| m.modified()).ok();
         self.patch_report = crate::patch_check::load(game, version);
-        self.content_view.dat_viewer.set_client_layouts(crate::dat::exe_layout::kept(game, version));
         self.patch_checked_at = written.map(|at| chrono::DateTime::<chrono::Local>::from(at).format("%Y-%m-%d %H:%M").to_string());
     }
 
@@ -1259,8 +1252,6 @@ impl eframe::App for ExplorerApp {
                                  self.tree_view = tree_view;
                                  self.tree_view.set_search_index(self.bundle_index.clone());
                                  self.search_page.reset();
-                                 self.levels_page.reset();
-                                 self.hideouts_page.reset();
 
                                  if let Some(reader) = &reader_opt {
                                      let game_ver = if self.is_poe2 { "PoE 2" } else { "PoE 1" };
@@ -1293,8 +1284,6 @@ impl eframe::App for ExplorerApp {
             (self.settings_window.is_open(), "Settings"),
             (self.patch_page.is_open(), "Patch"),
             (self.search_page.is_open(), "Search"),
-            (self.levels_page.is_open(), "Levels"),
-            (self.hideouts_page.is_open(), "Hideouts"),
             (self.diff_window.is_open(), "Patch diff"),
         ]
         .into_iter()
@@ -1390,14 +1379,6 @@ impl eframe::App for ExplorerApp {
         if chrome_actions.open_search || ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::F)) {
             self.close_pages();
             self.search_page.open();
-        }
-        if chrome_actions.open_levels {
-            self.close_pages();
-            self.levels_page.open();
-        }
-        if chrome_actions.open_hideouts {
-            self.close_pages();
-            self.hideouts_page.open();
         }
         if chrome_actions.open_diff {
             self.close_pages();
@@ -1552,7 +1533,7 @@ impl eframe::App for ExplorerApp {
         let reader_available = self.reader.is_some() || self.bundle_index.is_some();
         let schema_ref = self.content_view.dat_viewer.schema.as_ref();
         
-        if !self.settings_window.is_open() && !self.levels_page.is_open() && !self.hideouts_page.is_open() && !self.diff_window.is_open() {
+        if !self.settings_window.is_open() && !self.diff_window.is_open() {
             crate::ui::sidebar::Sidebar::show(
                 ctx,
                 &mut self.sidebar_expanded,
@@ -1570,8 +1551,6 @@ impl eframe::App for ExplorerApp {
         let mut patch_actions = crate::ui::patch_page::PatchActions::default();
         let mut home_actions = crate::ui::home::HomeActions::default();
         let mut search_actions = crate::ui::search_page::SearchActions::default();
-        let mut levels_actions = crate::ui::levels_page::LevelsActions::default();
-        let mut hideouts_actions = crate::ui::hideouts_page::HideoutsActions::default();
         let diff_game = if is_loaded { open_game } else { self.settings.game };
         self.diff_window.sync(diff_game);
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -1603,47 +1582,6 @@ impl eframe::App for ExplorerApp {
                      source: &source,
                  };
                  self.diff_window.show(ui, &diff_ctx);
-             } else if self.levels_page.is_open() {
-                 let install = self.settings.install_root(open_game).map(std::path::Path::to_path_buf);
-                 let keep = crate::settings::AppSettings::cache_dir(open_game).join(crate::ui::levels_page::KEPT_FOLDER).join(&open_version);
-                 let steam = self.content_view.steam_loader.clone();
-                 if let Some(index) = self.bundle_index.as_ref() {
-                     let sources = crate::ui::levels_page::Sources { index, reader: self.reader.as_ref(), steam: steam.as_ref(), schema: self.content_view.dat_viewer.schema.as_ref(), is_poe2: self.is_poe2, install: install.clone(), keep: keep.clone() };
-                     self.levels_page.read(ui.ctx(), &sources);
-                 }
-                 let client = install.clone().map(|install| (install, keep.clone()));
-                 let sources = self.bundle_index.as_ref().map(|index| crate::ui::levels_page::Sources { index, reader: self.reader.as_ref(), steam: steam.as_ref(), schema: None, is_poe2: self.is_poe2, install, keep });
-                 let (content_view, reader, index, is_poe2) = (&mut self.content_view, self.reader.clone(), self.bundle_index.clone(), self.is_poe2);
-                 levels_actions = self.levels_page.show(ui, sources.as_ref(), &mut |ui, area, layout, held| {
-                     let index = index.as_ref()?;
-                     match layout {
-                         Some(layout) => content_view.show_generated(ui, area, layout, held, client.clone(), is_poe2, reader.clone(), index),
-                         None => content_view.show_level(ui, area, held, crate::ui::hideouts_page::HideoutDecorations::None, None, is_poe2, reader.clone(), index),
-                     }
-                 });
-             } else if self.hideouts_page.is_open() {
-                 let install = self.settings.install_root(open_game).map(std::path::Path::to_path_buf);
-                 let keep = crate::settings::AppSettings::cache_dir(open_game).join(crate::ui::levels_page::KEPT_FOLDER).join(&open_version);
-                 let steam = self.content_view.steam_loader.clone();
-                 if let Some(index) = self.bundle_index.as_ref() {
-                     let sources = crate::ui::hideouts_page::Sources { index, reader: self.reader.as_ref(), steam: steam.as_ref(), schema: self.content_view.dat_viewer.schema.as_ref(), is_poe2: self.is_poe2, install: install.clone(), keep: keep.clone() };
-                     self.hideouts_page.read(ui.ctx(), &sources);
-                 }
-                 let client = install.clone().map(|install| (install, keep.clone()));
-                 let sources = self.bundle_index.as_ref().map(|index| crate::ui::hideouts_page::Sources { index, reader: self.reader.as_ref(), steam: steam.as_ref(), schema: None, is_poe2: self.is_poe2, install, keep });
-                 let (content_view, reader, index, is_poe2) = (&mut self.content_view, self.reader.clone(), self.bundle_index.clone(), self.is_poe2);
-                 hideouts_actions = self.hideouts_page.show(ui, sources.as_ref(), &mut |ui, area, layout, decorations, editor| {
-                     if let Some(index) = index.as_ref() {
-                         match layout {
-                             Some(layout) => {
-                                 content_view.show_generated_hideout(ui, area, layout, &[], decorations, editor, client.clone(), is_poe2, reader.clone(), index);
-                             }
-                             None => {
-                                 content_view.show_level(ui, area, &[], decorations, editor, is_poe2, reader.clone(), index);
-                             }
-                         }
-                     }
-                 });
              } else if is_loaded && self.selected_file.is_none() {
                  let headline = self.patch_report.as_ref().map(|r| r.headline());
                  let source = self.settings.steam_path_for(open_game).or(self.settings.ggpk_path_for(open_game)).cloned().unwrap_or_default();
@@ -1685,9 +1623,6 @@ impl eframe::App for ExplorerApp {
             }
             self.selected_file = Some(FileSelection::BundleFile(opened.hash));
             self.search_page.close();
-        }
-        if let (Some(path), Some(index)) = (levels_actions.open.or(hideouts_actions.open), self.bundle_index.as_ref()) {
-            self.content_view.open_path(index, &path);
         }
         if let Some(kind) = home_actions.filter_kind {
             self.tree_view.set_filter(&kind.query());

@@ -42,21 +42,13 @@ fn count(n: usize, noun: &str) -> String {
     }
 }
 
-/// The worst thing the check found decides the line: broken, then re-fitted, then read differently by the client.
+/// The worst thing the check found decides the line: broken, then re-fitted.
 pub fn health(report: Option<&Report>, running: bool) -> Health {
     let (label, tone) = match report {
         _ if running => ("Checking patch…".to_string(), Tone::Idle),
         None => ("Patch not checked".to_string(), Tone::Idle),
         Some(r) if !r.unresolved.is_empty() => (format!("{} broken", count(r.unresolved.len(), "table")), Tone::Bad),
         Some(r) if !r.refitted.is_empty() => (format!("{} re-fitted", count(r.refitted.len(), "table")), Tone::Warn),
-        Some(r) if !r.disputed.is_empty() => {
-            let new = match r.new_disputes.as_deref() {
-                Some([]) => ", none new".to_string(),
-                Some(new) => format!(", {} new", new.len()),
-                None => String::new(),
-            };
-            (format!("{} read differently{}", count(r.disputed.len(), "table"), new), Tone::Note)
-        }
         Some(_) => ("Patch checked".to_string(), Tone::Good),
     };
     Health { label, tone }
@@ -143,10 +135,10 @@ impl PatchPage {
                 leave |= crate::ui::components::modal::page_close(ui);
                 let ready = view.game.is_some() && !view.version.is_empty() && !view.running;
                 let again = ui.add_enabled(ready, egui::Button::new("Check again"));
-                if again.on_hover_text("Check every table against the schema and the game client, and re-fit what moved").clicked() {
+                if again.on_hover_text("Check every table against the schema, and re-fit what moved").clicked() {
                     actions.check_again = true;
                 }
-                if view.report.is_some() && ui.button("Open folder").on_hover_text("The kept tables, the client's layouts and this report").clicked() {
+                if view.report.is_some() && ui.button("Open folder").on_hover_text("The kept tables and this report").clicked() {
                     actions.open_folder = true;
                 }
             });
@@ -171,7 +163,7 @@ impl PatchPage {
         if view.running {
             ui.horizontal(|ui| {
                 ui.spinner();
-                note(ui, "Checking every table against the schema and the game client…");
+                note(ui, "Checking every table against the schema…");
             });
         }
         let Some(report) = view.report else {
@@ -191,12 +183,6 @@ impl PatchPage {
             tile(ui, &report.broken.len().to_string(), "MOVED", flag(report.broken.len(), Tone::Warn));
             tile(ui, &report.refitted.len().to_string(), "RE-FITTED", flag(report.refitted.len(), Tone::Warn));
             tile(ui, &report.unresolved.len().to_string(), "STILL BROKEN", flag(report.unresolved.len(), Tone::Bad));
-            tile(ui, &report.disputed.len().to_string(), "READ DIFFERENTLY", flag(report.disputed.len(), Tone::Note));
-            let client = match &report.client {
-                Some(Ok(n)) => n.to_string(),
-                _ => "none".to_string(),
-            };
-            tile(ui, &client, "CLIENT LAYOUTS", None);
         });
         ui.add_space(6.0);
 
@@ -227,15 +213,12 @@ impl PatchPage {
             if !report.refitted.is_empty() {
                 modal_section(ui, &format!("RE-FITTED · {}", report.refitted.len()));
                 let saved = if report.written { "They are saved as custom layouts until the community schema catches up." } else { "They were not saved." };
-                note(ui, &format!("The schema misread these tables; their columns were carried over from the previous patch, or lined up with the game client's own reading. {}", saved));
+                note(ui, &format!("The schema misread these tables; their columns were carried over from the previous patch. {}", saved));
                 card(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for (name, lost) in &report.refitted {
                         ui.horizontal_wrapped(|ui| {
                             link(ui, name);
-                            if report.repaired.contains(name) {
-                                ui.label(egui::RichText::new("from the game client").size(12.0).color(ui.visuals().weak_text_color()));
-                            }
                             if !lost.is_empty() {
                                 ui.label(egui::RichText::new(format!("could not place {}", lost.join(", "))).size(12.0).color(Tone::Warn.color(ui.visuals().dark_mode)));
                             }
@@ -253,47 +236,7 @@ impl PatchPage {
                 });
             }
 
-            match &report.client {
-                Some(Err(why)) => {
-                    modal_section(ui, "GAME CLIENT");
-                    note(ui, &format!("No table layouts could be read from the game client: {}", why));
-                }
-                Some(Ok(_)) if report.mismatched > 0 => {
-                    modal_section(ui, "GAME CLIENT");
-                    note(ui, &format!("{} have rows of a size the client does not expect. The client may be from another patch.", count(report.mismatched, "table")));
-                }
-                _ => {}
-            }
-
-            if !report.disputed.is_empty() {
-                modal_section(ui, &format!("READ DIFFERENTLY BY THE GAME CLIENT · {}", report.disputed.len()));
-                note(ui, "These tables open, but the game's own loader reads the columns below another way than the layout in use. Treat those columns as suspect.");
-                if let (Some(new), Some(before)) = (&report.new_disputes, &report.previous) {
-                    match new.len() {
-                        0 => note(ui, &format!("None are new: the check of patch {} found the same.", before)),
-                        n => note(ui, &format!("{} new since patch {}, marked below.", count(n, "table"), before)),
-                    }
-                }
-                card(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    for (i, (name, found)) in report.disputed.iter().enumerate() {
-                        if i > 0 {
-                            ui.separator();
-                        }
-                        ui.horizontal(|ui| {
-                            link(ui, name);
-                            if report.is_new_dispute(name) {
-                                ui.label(egui::RichText::new("new").size(11.5).color(Tone::Warn.color(ui.visuals().dark_mode)));
-                            }
-                        });
-                        for line in found {
-                            ui.label(egui::RichText::new(line).size(11.5).monospace().color(muted(ui)));
-                        }
-                    }
-                });
-            }
-
-            if report.unresolved.is_empty() && report.refitted.is_empty() && report.disputed.is_empty() {
+            if report.unresolved.is_empty() && report.refitted.is_empty() {
                 ui.add_space(6.0);
                 note(ui, "Every table reads the way the layout in use describes it.");
             }
@@ -336,8 +279,6 @@ mod tests {
             refitted: vec![("Stats".to_string(), vec!["IsLocal".to_string()])],
             unresolved: vec![("Mods".to_string(), "not in both patches".to_string())],
             written: true,
-            client: Some(Ok(801)),
-            disputed: vec![("NPCTalk".to_string(), vec!["byte 300: the client reads a key to WorldAreas".to_string()])],
             ..Default::default()
         }
     }
@@ -349,12 +290,6 @@ mod tests {
         r.unresolved.clear();
         assert_eq!(health(Some(&r), false).label, "1 table re-fitted");
         r.refitted.clear();
-        assert_eq!(health(Some(&r), false), Health { label: "1 table read differently".to_string(), tone: Tone::Note });
-        r.new_disputes = Some(Vec::new());
-        assert_eq!(health(Some(&r), false).label, "1 table read differently, none new");
-        r.new_disputes = Some(vec!["NPCTalk".to_string()]);
-        assert_eq!(health(Some(&r), false).label, "1 table read differently, 1 new");
-        r.disputed.clear();
         assert_eq!(health(Some(&r), false).tone, Tone::Good);
         assert_eq!(health(Some(&r), true).label, "Checking patch…");
         assert_eq!(health(None, false).label, "Patch not checked");
@@ -367,27 +302,9 @@ mod tests {
         let text = painted_text(|ui| {
             PatchPage { open: true }.show(ui, &view);
         });
-        for expected in ["PoE 2 · patch 0.5.5.4", "Checked 2026-10-13 09:13 · re-fits come from patch 0.5.5.3", "823", "STILL BROKEN · 1", "not in both patches", "could not place IsLocal", "NPCTalk", "byte 300: the client reads a key to WorldAreas"] {
+        for expected in ["PoE 2 · patch 0.5.5.4", "Checked 2026-10-13 09:13 · re-fits come from patch 0.5.5.3", "823", "STILL BROKEN · 1", "not in both patches", "could not place IsLocal"] {
             assert!(text.contains(expected), "missing {:?} in:\n{}", expected, text);
         }
-        assert!(!text.contains("new since"), "{}", text);
-    }
-
-    #[test]
-    fn the_page_says_which_disputes_are_new() {
-        let r = Report { new_disputes: Some(vec!["NPCTalk".to_string()]), ..report() };
-        let view = PatchView { game: Some(Game::Poe2), version: "0.5.5.4", report: Some(&r), running: false, checked_at: None };
-        let text = painted_text(|ui| {
-            PatchPage { open: true }.show(ui, &view);
-        });
-        assert!(text.contains("1 table new since patch 0.5.5.3, marked below."), "{}", text);
-        assert!(text.contains("NPCTalk\nnew\n"), "{}", text);
-        let r = Report { new_disputes: Some(Vec::new()), ..report() };
-        let view = PatchView { report: Some(&r), ..view };
-        let text = painted_text(|ui| {
-            PatchPage { open: true }.show(ui, &view);
-        });
-        assert!(text.contains("None are new: the check of patch 0.5.5.3 found the same."), "{}", text);
     }
 
     #[test]

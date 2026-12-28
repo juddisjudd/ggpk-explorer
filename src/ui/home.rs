@@ -76,7 +76,7 @@ pub fn show(ui: &mut egui::Ui, view: &HomeView) -> HomeActions {
                         ui.label(egui::RichText::new(headline).size(12.0).color(muted(ui)));
                     }
                     ui.add_space(2.0);
-                    actions.open_patch = action(ui, "Patch report", "what the patch moved, what was re-fitted, and where the game client disagrees");
+                    actions.open_patch = action(ui, "Patch report", "what the patch moved, and what was re-fitted");
                 });
 
                 modal_section(ui, "FIND");

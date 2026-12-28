@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn a_long_message_is_cut_short_before_the_right_side_of_the_bar() {
-        let message = "Patch 3.29.3.3: 849 tables checked, 1 moved, 1 still broken, 32 read differently by the client, and more besides";
+        let message = "Patch 3.29.3.3: 849 tables checked, 1 moved, 1 still broken, 32 re-fitted from the patch before, and more besides";
         let narrow = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))), ..Default::default() };
         let texts = painted(None, message, narrow);
         let find = |start: &str| texts.iter().find(|(text, _, _)| text.starts_with(start)).unwrap_or_else(|| panic!("no text starting {:?}", start));

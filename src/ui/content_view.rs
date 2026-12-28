@@ -70,23 +70,8 @@ pub struct ContentView {
     skinned_mesh_cache: HashMap<u64, Result<std::sync::Arc<crate::ui::skinned_mesh_viewer::SkinnedMesh>, String>>,
     /// Objects assembled from their skeleton and meshes, by path hash, newest last.
     animated_objects: Vec<(u64, AnimatedSlot)>,
-    /// Hideouts and tiles built in 3D, by (build hash, stable camera view_id), newest last.
-    hideouts: Vec<(u64, u64, HideoutSlot)>,
-    /// Hideout files the user switched from the 3D view to their JSON.
-    hideout_json_view: std::collections::HashSet<u64>,
-    room_3d_view: std::collections::HashSet<u64>,
     /// What monsters carry, read from the tables once for an index and game.
     carried: std::sync::Arc<std::sync::Mutex<Option<CarriedItems>>>,
-    /// Hideout doodad hash -> `.ao`/`.ot` lookup, read from HideoutDoodads once per index and game.
-    doodad_catalog: std::sync::Arc<std::sync::Mutex<Option<DoodadCatalogCache>>>,
-    doodad_catalog_loading: Option<(usize, bool)>,
-    /// Music ID -> sound/bank lookup, read from Music.datc64 once per index and game.
-    music_catalog: std::sync::Arc<std::sync::Mutex<Option<MusicCatalogCache>>>,
-    /// Level ambient/music audio playback state.
-    level_audio_playing: Option<crate::ui::hideout_viewer::AudioSource>,
-    level_audio_decoding: Option<crate::ui::hideout_viewer::AudioSource>,
-    level_audio_rx: Option<std::sync::mpsc::Receiver<(crate::ui::hideout_viewer::AudioSource, Result<Vec<u8>, String>)>>,
-    level_audio_loop: bool,
     animation_state: HashMap<u64, crate::ui::animated_object_viewer::AnimationState>,
     /// Objects with a model that the user switched to the inspector.
     object_inspector: std::collections::HashSet<u64>,
@@ -219,17 +204,7 @@ impl Default for ContentView {
             mesh_view_state: HashMap::new(),
             skinned_mesh_cache: HashMap::new(),
             animated_objects: Vec::new(),
-            hideouts: Vec::new(),
-            hideout_json_view: std::collections::HashSet::new(),
-            room_3d_view: std::collections::HashSet::new(),
             carried: Default::default(),
-            doodad_catalog: Default::default(),
-            doodad_catalog_loading: None,
-            music_catalog: Default::default(),
-            level_audio_playing: None,
-            level_audio_decoding: None,
-            level_audio_rx: None,
-            level_audio_loop: true,
             animation_state: HashMap::new(),
             object_inspector: std::collections::HashSet::new(),
             model_summary_view: std::collections::HashSet::new(),
@@ -753,27 +728,7 @@ impl ContentView {
                                  } else {
                                      ui.spinner();
                                  }
-                            } else if file_info.path.to_ascii_lowercase().ends_with(".tdt") {
-                                 self.show_hideout(ui, hash, &file_info.path, is_poe2, reader.clone(), index);
-                            } else if file_info.path.to_ascii_lowercase().ends_with(".hideout") && !self.hideout_json_view.contains(&hash) {
-                                 let mut json = false;
-                                 ui.horizontal(|ui| {
-                                     ui.selectable_label(true, "Hideout").on_hover_text("The hideout's room and tiles in 3D");
-                                     json = ui.selectable_label(false, "JSON").on_hover_text("The file as written").clicked();
-                                 });
-                                 if json {
-                                     self.hideout_json_view.insert(hash);
-                                 }
-                                 self.show_hideout(ui, hash, &file_info.path, is_poe2, reader.clone(), index);
                             } else if is_json_path(&file_info.path) {
-                                 if file_info.path.to_ascii_lowercase().ends_with(".hideout") {
-                                     ui.horizontal(|ui| {
-                                         if ui.selectable_label(false, "Hideout").on_hover_text("The hideout's room and tiles in 3D").clicked() {
-                                             self.hideout_json_view.remove(&hash);
-                                         }
-                                         let _ = ui.selectable_label(true, "JSON").on_hover_text("The file as written");
-                                     });
-                                 }
                                  let mut opened = None;
                                  if let Some(job) = self.json_cache.get(&hash) {
                                      egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
@@ -982,13 +937,9 @@ impl ContentView {
                                                 Some(text) => {
                                                     let ext = file_info.path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
                                                     let mut raw = self.raw_text_view.contains(&hash);
-                                                    let mut in_3d = self.room_3d_view.contains(&hash);
                                                     ui.horizontal(|ui| {
                                                         if ui.toggle_value(&mut raw, "Raw").on_hover_text("Show the file text instead of the dedicated view").changed() {
                                                             if raw { self.raw_text_view.insert(hash); } else { self.raw_text_view.remove(&hash); }
-                                                        }
-                                                        if ext == "arm" && !raw && ui.toggle_value(&mut in_3d, "3D").on_hover_text("The room's tiles in 3D, from the master.tsi beside it or one folder up").changed() {
-                                                            if in_3d { self.room_3d_view.insert(hash); } else { self.room_3d_view.remove(&hash); }
                                                         }
                                                     });
                                                     let mut wanted_thumbs: Vec<String> = Vec::new();
@@ -1009,10 +960,6 @@ impl ContentView {
                                                                         self.show_linked_text(ui, hash, &text)
                                                                     }
                                                                 }
-                                                            }
-                                                            "arm" if in_3d => {
-                                                                self.show_hideout(ui, hash, &file_info.path, is_poe2, reader.clone(), index);
-                                                                None
                                                             }
                                                             "arm" => {
                                                                 let parsed = self.room_cache.entry(hash).or_insert_with(|| crate::parsers::arm::parse(&text).map(std::sync::Arc::new)).clone();
@@ -1925,11 +1872,6 @@ impl ContentView {
     }
 
     fn play_audio_bytes(&mut self, bytes: Vec<u8>) {
-        self.play_audio_bytes_opt(bytes, false);
-    }
-
-    fn play_audio_bytes_opt(&mut self, bytes: Vec<u8>, looped: bool) {
-        use rodio::Source;
         if self.audio_device.is_none() {
             if let Ok(device) = rodio::DeviceSinkBuilder::open_default_sink() {
                 self.audio_device = Some(device);
@@ -1940,11 +1882,7 @@ impl ContentView {
                 Ok(decoder) => {
                     let sink = rodio::Player::connect_new(device.mixer());
                     sink.set_volume(self.audio_volume);
-                    if looped {
-                        sink.append(decoder.repeat_infinite());
-                    } else {
-                        sink.append(decoder);
-                    }
+                    sink.append(decoder);
                     sink.play();
                     self.audio_sink = Some(sink);
                 }
@@ -1953,72 +1891,6 @@ impl ContentView {
         } else {
             self.last_error = Some("No audio output device available".to_string());
         }
-    }
-
-    fn poll_level_audio(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.level_audio_rx {
-            match rx.try_recv() {
-                Ok((source, Ok(bytes))) => {
-                    self.level_audio_rx = None;
-                    self.level_audio_decoding = None;
-                    let looped = self.level_audio_loop;
-                    self.play_audio_bytes_opt(bytes, looped);
-                    self.level_audio_playing = Some(source);
-                }
-                Ok((_, Err(err))) => {
-                    self.level_audio_rx = None;
-                    self.level_audio_decoding = None;
-                    self.last_error = Some(err);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.level_audio_rx = None;
-                    self.level_audio_decoding = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                }
-            }
-        }
-        if self.level_audio_playing.is_some() {
-            let still_playing = self.audio_sink.as_ref().is_some_and(|s| !s.empty());
-            if !still_playing {
-                self.level_audio_playing = None;
-            }
-        }
-    }
-
-    fn start_level_audio(
-        &mut self,
-        source: crate::ui::hideout_viewer::AudioSource,
-        reader: Option<std::sync::Arc<GgpkReader>>,
-        index: &std::sync::Arc<crate::bundles::index::Index>,
-    ) {
-        if let Some(sink) = self.audio_sink.take() {
-            sink.stop();
-        }
-        self.level_audio_playing = None;
-        self.level_audio_decoding = Some(source.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.level_audio_rx = Some(rx);
-        let (index, steam) = (index.clone(), self.steam_loader.clone());
-        std::thread::spawn(move || {
-            let read = |p: &str| -> Option<Vec<u8>> {
-                let fi = find_file_info_by_path(&index, p)?;
-                extract_bundle_file_sync(fi, &index, reader.as_deref(), steam.as_ref())
-            };
-            let result = match &source {
-                crate::ui::hideout_viewer::AudioSource::File(path) => {
-                    read(path).ok_or_else(|| format!("Could not read audio file {path}"))
-                }
-                crate::ui::hideout_viewer::AudioSource::BankStream { bank, stream_index, .. } => {
-                    match read(bank) {
-                        Some(raw) => crate::parsers::fmod_bank::decode_stream(&raw, *stream_index),
-                        None => Err(format!("Could not read audio bank {bank}")),
-                    }
-                }
-            };
-            let _ = tx.send((source, result));
-        });
     }
 
     fn save_bank_stream(&mut self, hash: u64, index: usize, bytes: &[u8]) {
@@ -2531,372 +2403,6 @@ impl ContentView {
             let _ = tx.send(crate::ui::animated_object_viewer::AnimatedObject::load_carrying(&path, mine, &mut loader).map(std::sync::Arc::new));
         });
         self.keep_animated_object(hash, AnimatedSlot::Loading(rx));
-    }
-
-    /// Starts building the hideout or tile at `path` off the UI thread, once.
-    fn ensure_hideout(&mut self, hash: u64, view_id: u64, build: Build, is_poe2: bool, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) {
-        if self.hideouts.iter().any(|(h, _, _)| *h == hash) {
-            return;
-        }
-        // Keep the previous ready build for the same hideout view visible while an edit rebuilds in the background.
-        let previous = self
-            .hideouts
-            .iter()
-            .rev()
-            .find(|(_, vid, _)| *vid == view_id)
-            .and_then(|(_, _, slot)| match slot {
-                HideoutSlot::Ready(h) => Some(h.clone()),
-                HideoutSlot::Loading(_, _, prev) => prev.clone(),
-            });
-        let (tx, rx) = std::sync::mpsc::channel();
-        let progress = std::sync::Arc::new(crate::ui::hideout_viewer::BuildProgress::new());
-        let worker_progress = progress.clone();
-        let (index, steam, schema, catalog_cache, music_cache) = (
-            index.clone(),
-            self.steam_loader.clone(),
-            self.dat_viewer.schema.clone(),
-            self.doodad_catalog.clone(),
-            self.music_catalog.clone(),
-        );
-        std::thread::spawn(move || {
-            let by_file = crate::bundles::extract::FileByFile::new(&index, reader.as_deref(), steam.as_ref());
-            let one = |p: &str| by_file.read(p);
-            let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_deref(), steam.as_ref());
-            let files = crate::ui::hideout_viewer::Files { one: &one, many: &many, progress: Some(&worker_progress) };
-            let load_catalog = || -> Option<std::sync::Arc<crate::parsers::hideout::DoodadCatalog>> {
-                let schema = schema.as_ref()?;
-                let key = (std::sync::Arc::as_ptr(&index) as usize, is_poe2);
-                if let Ok(known) = catalog_cache.lock() {
-                    if let Some((k, c)) = known.as_ref() {
-                        if *k == key {
-                            return Some(c.clone());
-                        }
-                    }
-                }
-                let built = std::sync::Arc::new(crate::parsers::hideout::DoodadCatalog::load(&one, schema, is_poe2));
-                if let Ok(mut known) = catalog_cache.lock() {
-                    *known = Some((key, built.clone()));
-                }
-                Some(built)
-            };
-            let load_music = || -> Option<std::sync::Arc<HashMap<String, crate::ui::hideout_viewer::MusicEntry>>> {
-                let schema = schema.as_ref()?;
-                let key = (std::sync::Arc::as_ptr(&index) as usize, is_poe2);
-                let mut known = music_cache.lock().ok()?;
-                if known.as_ref().is_none_or(|(k, _)| *k != key) {
-                    *known = Some((key, std::sync::Arc::new(crate::ui::hideout_viewer::load_music_map(&one, schema, is_poe2))));
-                }
-                known.as_ref().map(|(_, c)| c.clone())
-            };
-            let (mut built, client) = match build {
-                Build::Area(area, held, decorations) => {
-                    let parsed_preset = match &decorations {
-                        crate::ui::hideouts_page::HideoutDecorations::Preset(path) => one(path)
-                            .map(|b| crate::parsers::utils::decode_text_lossy(&b))
-                            .and_then(|t| crate::parsers::hideout::parse(&t).ok()),
-                        _ => None,
-                    };
-                    let custom = match &decorations {
-                        crate::ui::hideouts_page::HideoutDecorations::Loaded(file) => Some(file.as_ref()),
-                        _ => None,
-                    };
-                    let active = custom.or(parsed_preset.as_ref());
-                    let catalog = active.is_some().then(load_catalog).flatten();
-                    (crate::ui::hideout_viewer::Hideout::area_with_hideout(&area.name, &area.graph, &area.env, area.seeded(), &held, active, catalog.as_deref(), &files), None)
-                }
-                Build::Generated(area, layout, held, client, decorations) => {
-                    let parsed_preset = match &decorations {
-                        crate::ui::hideouts_page::HideoutDecorations::Preset(path) => one(path)
-                            .map(|b| crate::parsers::utils::decode_text_lossy(&b))
-                            .and_then(|t| crate::parsers::hideout::parse(&t).ok()),
-                        _ => None,
-                    };
-                    let custom = match &decorations {
-                        crate::ui::hideouts_page::HideoutDecorations::Loaded(file) => Some(file.as_ref()),
-                        _ => None,
-                    };
-                    let active = custom.or(parsed_preset.as_ref());
-                    let catalog = active.is_some().then(load_catalog).flatten();
-                    (crate::ui::hideout_viewer::Hideout::generated_with_hideout(&area.name, &layout, &area.graph, &area.env, &held, active, catalog.as_deref(), &files), client)
-                }
-                Build::File(path) if path.to_ascii_lowercase().ends_with(".tdt") => (crate::ui::hideout_viewer::Hideout::tile(&path, &files), None),
-                Build::File(path) if path.to_ascii_lowercase().ends_with(".arm") => (crate::ui::hideout_viewer::Hideout::room(&path, &files), None),
-                Build::File(path) => {
-                    let catalog = load_catalog();
-                    (crate::ui::hideout_viewer::Hideout::load_with_catalog(&path, catalog.as_deref(), &files), None)
-                }
-            };
-            if let Some(lighting) = built.lighting.as_ref() {
-                if lighting.env.audio.music.is_some() || lighting.env.audio.ambient_sound.is_some() {
-                    let music = load_music();
-                    built.audio = crate::ui::hideout_viewer::resolve_level_audio(&lighting.env, music.as_deref(), &index, &one);
-                }
-            }
-            let built = std::sync::Arc::new(built);
-            let _ = tx.send(built.clone());
-            // The client names the area's shaders once the area is shown, since the first time on a patch takes it most of a minute.
-            if let (Some((install, keep)), Some(lighting)) = (client, built.lighting.as_ref()) {
-                let shading = (|| {
-                    let exe = crate::dat::exe_layout::client_binary(&install).ok_or("there is no game client beside this install")?;
-                    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-                    let by_file = crate::bundles::extract::FileByFile::new(&index, reader.as_deref(), steam.as_ref());
-                    let (read, holds, list) = (|p: &str| by_file.read(p), |p: &str| by_file.holds(p), |p: &str| by_file.list(p));
-                    crate::ui::hideout_viewer::shade(&built, &bytes, crate::level_gen::client::Source { read: &read, holds: &holds, list: &list }, &keep, &files)
-                })();
-                let _ = lighting.game.set(std::sync::Arc::new(shading.unwrap_or_else(crate::ui::mesh_preview::GameShading::left_out)));
-            }
-        });
-        self.hideouts.push((hash, view_id, HideoutSlot::Loading(rx, progress, previous)));
-        // A hideout's ground runs to millions of triangles, so only the last two opened are kept.
-        while self.hideouts.len() > 2 {
-            self.hideouts.remove(0);
-        }
-    }
-
-    /// Returns the ready hideout (and any in-flight rebuild progress), or live loading progress when no previous scene exists.
-    fn hideout(
-        &mut self,
-        ctx: &egui::Context,
-        hash: u64,
-    ) -> Result<(std::sync::Arc<crate::ui::hideout_viewer::Hideout>, Option<std::sync::Arc<crate::ui::hideout_viewer::BuildProgress>>), Option<std::sync::Arc<crate::ui::hideout_viewer::BuildProgress>>> {
-        let Some((_, _, slot)) = self.hideouts.iter_mut().find(|(h, _, _)| *h == hash) else {
-            return Err(None);
-        };
-        if let HideoutSlot::Loading(rx, progress, previous) = slot {
-            match rx.try_recv() {
-                Ok(built) => *slot = HideoutSlot::Ready(built),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    let mut failed = crate::ui::hideout_viewer::Hideout::empty();
-                    failed.left_out.push("Building it stopped with an error.".to_string());
-                    *slot = HideoutSlot::Ready(std::sync::Arc::new(failed));
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                    if let Some(prev) = previous.clone() {
-                        return Ok((prev, Some(progress.clone())));
-                    }
-                    return Err(Some(progress.clone()));
-                }
-            }
-        }
-        match slot {
-            HideoutSlot::Ready(built) => Ok((built.clone(), None)),
-            HideoutSlot::Loading(_, progress, prev) => match prev {
-                Some(h) => Ok((h.clone(), Some(progress.clone()))),
-                None => Err(Some(progress.clone())),
-            },
-        }
-    }
-
-    /// Loads `HideoutDoodads` off the UI thread once per install so the editor catalog is ready immediately.
-    fn ensure_doodad_catalog(
-        &mut self,
-        ctx: &egui::Context,
-        is_poe2: bool,
-        reader: Option<std::sync::Arc<GgpkReader>>,
-        index: &std::sync::Arc<crate::bundles::index::Index>,
-    ) {
-        let key = (std::sync::Arc::as_ptr(index) as usize, is_poe2);
-        if self.cached_doodad_catalog(index, is_poe2).is_some() {
-            if self.doodad_catalog_loading == Some(key) {
-                self.doodad_catalog_loading = None;
-            }
-            return;
-        }
-        let Some(schema) = self.dat_viewer.schema.clone() else { return };
-        if self.doodad_catalog_loading == Some(key) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            return;
-        }
-        self.doodad_catalog_loading = Some(key);
-        let (index, steam, catalog_cache, ctx) = (
-            index.clone(),
-            self.steam_loader.clone(),
-            self.doodad_catalog.clone(),
-            ctx.clone(),
-        );
-        std::thread::spawn(move || {
-            let by_file = crate::bundles::extract::FileByFile::new(&index, reader.as_deref(), steam.as_ref());
-            let one = |p: &str| by_file.read(p);
-            let built = std::sync::Arc::new(crate::parsers::hideout::DoodadCatalog::load(&one, &schema, is_poe2));
-            if let Ok(mut known) = catalog_cache.lock() {
-                *known = Some((key, built));
-            }
-            ctx.request_repaint();
-        });
-    }
-
-    /// Returns the cached HideoutDoodads catalog if already loaded for this install.
-    fn cached_doodad_catalog(&self, index: &std::sync::Arc<crate::bundles::index::Index>, is_poe2: bool) -> Option<std::sync::Arc<crate::parsers::hideout::DoodadCatalog>> {
-        let key = (std::sync::Arc::as_ptr(index) as usize, is_poe2);
-        let guard = self.doodad_catalog.try_lock().ok()?;
-        guard.as_ref().filter(|(k, _)| *k == key).map(|(_, c)| c.clone())
-    }
-
-    /// A hideout or tile in 3D, or a note while it is built.
-    /// The Levels page's area laid out like a hideout, under a key of its own for each set of quest flags held; the flags that change it once it is built.
-    #[allow(clippy::too_many_arguments)]
-    pub fn show_level(
-        &mut self,
-        ui: &mut egui::Ui,
-        area: &crate::ui::levels_page::Area,
-        held: &[String],
-        decorations: crate::ui::hideouts_page::HideoutDecorations,
-        editor: Option<&mut crate::ui::hideout_editor::HideoutEditor>,
-        is_poe2: bool,
-        reader: Option<std::sync::Arc<GgpkReader>>,
-        index: &std::sync::Arc<crate::bundles::index::Index>,
-    ) -> Option<Vec<String>> {
-        use std::hash::{Hash, Hasher};
-        if area.group == crate::ui::levels_page::Group::Hideout || editor.is_some() {
-            self.ensure_doodad_catalog(ui.ctx(), is_poe2, reader.clone(), index);
-        }
-        let mut cam_hasher = std::hash::DefaultHasher::new();
-        ("level", &area.graph, &area.name).hash(&mut cam_hasher);
-        let view_id = cam_hasher.finish();
-
-        let mut hasher = std::hash::DefaultHasher::new();
-        ("level", &area.graph, &area.name, held).hash(&mut hasher);
-        match &decorations {
-            crate::ui::hideouts_page::HideoutDecorations::None => 0u8.hash(&mut hasher),
-            crate::ui::hideouts_page::HideoutDecorations::Preset(p) => (1u8, p).hash(&mut hasher),
-            crate::ui::hideouts_page::HideoutDecorations::Loaded(f) => (2u8, f.as_ref()).hash(&mut hasher),
-        }
-        // The Levels page stands in for `show`, which is where textures are otherwise taken in.
-        self.mesh_textures.poll(ui.ctx(), |_, material| std::sync::Arc::new(material));
-        self.show_built(ui, hasher.finish(), view_id, Build::Area(area.clone(), held.to_vec(), decorations), editor, is_poe2, false, reader, index)
-    }
-
-    /// An area as the client's generator laid it out, under a key of its own for each seed and set of quest flags held; the flags that change it once it is built.
-    /// Shows a level the client laid out; `client` is the install the client sits in and the folder this patch's client runs are kept in, for the game's own shaders.
-    #[allow(clippy::too_many_arguments)]
-    pub fn show_generated(&mut self, ui: &mut egui::Ui, area: &crate::ui::levels_page::Area, layout: &std::sync::Arc<crate::level_gen::client::Layout>, held: &[String], client: Option<(std::path::PathBuf, std::path::PathBuf)>, is_poe2: bool, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) -> Option<Vec<String>> {
-        self.show_generated_hideout(ui, area, layout, held, crate::ui::hideouts_page::HideoutDecorations::None, None, client, is_poe2, reader, index)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn show_generated_hideout(
-        &mut self,
-        ui: &mut egui::Ui,
-        area: &crate::ui::levels_page::Area,
-        layout: &std::sync::Arc<crate::level_gen::client::Layout>,
-        held: &[String],
-        decorations: crate::ui::hideouts_page::HideoutDecorations,
-        editor: Option<&mut crate::ui::hideout_editor::HideoutEditor>,
-        client: Option<(std::path::PathBuf, std::path::PathBuf)>,
-        is_poe2: bool,
-        reader: Option<std::sync::Arc<GgpkReader>>,
-        index: &std::sync::Arc<crate::bundles::index::Index>,
-    ) -> Option<Vec<String>> {
-        use std::hash::{Hash, Hasher};
-        if area.group == crate::ui::levels_page::Group::Hideout || editor.is_some() {
-            self.ensure_doodad_catalog(ui.ctx(), is_poe2, reader.clone(), index);
-        }
-        let mut cam_hasher = std::hash::DefaultHasher::new();
-        ("generated", &area.id, layout.level, layout.seed).hash(&mut cam_hasher);
-        let view_id = cam_hasher.finish();
-
-        let mut hasher = std::hash::DefaultHasher::new();
-        ("generated", &area.id, layout.level, layout.seed, held).hash(&mut hasher);
-        match &decorations {
-            crate::ui::hideouts_page::HideoutDecorations::None => 0u8.hash(&mut hasher),
-            crate::ui::hideouts_page::HideoutDecorations::Preset(p) => (1u8, p).hash(&mut hasher),
-            crate::ui::hideouts_page::HideoutDecorations::Loaded(f) => (2u8, f.as_ref()).hash(&mut hasher),
-        }
-        self.mesh_textures.poll(ui.ctx(), |_, material| std::sync::Arc::new(material));
-        self.show_built(ui, hasher.finish(), view_id, Build::Generated(area.clone(), layout.clone(), held.to_vec(), client, decorations), editor, is_poe2, false, reader, index)
-    }
-
-    fn show_hideout(&mut self, ui: &mut egui::Ui, hash: u64, path: &str, is_poe2: bool, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) {
-        self.show_built(ui, hash, hash, Build::File(path.to_string()), None, is_poe2, true, reader, index);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn show_built(
-        &mut self,
-        ui: &mut egui::Ui,
-        hash: u64,
-        view_id: u64,
-        build: Build,
-        editor: Option<&mut crate::ui::hideout_editor::HideoutEditor>,
-        is_poe2: bool,
-        show_title: bool,
-        reader: Option<std::sync::Arc<GgpkReader>>,
-        index: &std::sync::Arc<crate::bundles::index::Index>,
-    ) -> Option<Vec<String>> {
-        self.poll_level_audio(ui.ctx());
-        self.ensure_hideout(hash, view_id, build, is_poe2, reader.clone(), index);
-        let (hideout, updating_progress) = match self.hideout(ui.ctx(), hash) {
-            Ok(ready) => ready,
-            Err(progress) => {
-                let dark = ui.visuals().dark_mode;
-                let avail = ui.available_size();
-                let card_w = 340.0_f32.min((avail.x - 32.0).max(200.0));
-                let card_h = 92.0_f32;
-                let top_pad = ((avail.y - card_h) * 0.42).max(16.0);
-                ui.add_space(top_pad);
-                ui.horizontal(|ui| {
-                    let left_pad = ((ui.available_width() - card_w) * 0.5).max(8.0);
-                    ui.add_space(left_pad);
-                    egui::Frame::none()
-                        .fill(if dark { egui::Color32::from_rgb(24, 24, 30) } else { egui::Color32::from_rgb(244, 245, 249) })
-                        .stroke(egui::Stroke::new(1.0_f32, if dark { egui::Color32::from_rgb(46, 46, 56) } else { egui::Color32::from_rgb(218, 221, 230) }))
-                        .rounding(egui::Rounding::same(8.0))
-                        .inner_margin(egui::Margin::symmetric(16.0, 14.0))
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                let inner_w = card_w - 32.0;
-                                ui.set_width(inner_w);
-                                if let Some(p) = progress {
-                                    let (stage, done, total, frac, elapsed) = p.snapshot();
-                                    ui.horizontal(|ui| {
-                                        let heading = if total > 0 { format!("{stage} ({done} / {total})") } else { stage.to_string() };
-                                        ui.strong(heading);
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.label(egui::RichText::new(format!("{:.1} s", elapsed)).small().weak());
-                                        });
-                                    });
-                                    ui.add_space(8.0);
-                                    ui.add(egui::ProgressBar::new(frac).desired_width(inner_w).show_percentage());
-                                } else {
-                                    ui.label(egui::RichText::new("Placing tiles").weak());
-                                }
-                            });
-                        });
-                });
-                return None;
-            }
-        };
-        let catalog = editor.is_some().then(|| self.cached_doodad_catalog(index, is_poe2)).flatten();
-        let state = self.mesh_view_state.entry(view_id).or_insert_with(crate::ui::mesh_preview::MeshPreviewState::looking_down);
-        let mut wanted = Vec::new();
-        let audio_state = crate::ui::hideout_viewer::AudioViewState {
-            playing: self.level_audio_playing.as_ref(),
-            decoding: self.level_audio_decoding.as_ref(),
-            looping: self.level_audio_loop,
-            show_title,
-        };
-        let editor_arg = editor.map(|ed| (ed, catalog.as_deref()));
-        let action = crate::ui::hideout_viewer::HideoutViewer::show(ui, view_id, &hideout, state, &self.mesh_textures.cache, &mut wanted, &audio_state, updating_progress.as_deref(), editor_arg);
-        self.ensure_mesh_textures(reader.clone(), index, wanted);
-        if action.toggle_loop {
-            self.level_audio_loop = !self.level_audio_loop;
-        }
-        if action.stop_audio {
-            if let Some(sink) = self.audio_sink.take() {
-                sink.stop();
-            }
-            self.level_audio_playing = None;
-            self.level_audio_decoding = None;
-            self.level_audio_rx = None;
-        }
-        if let Some(source) = action.play_audio {
-            self.start_level_audio(source, reader, index);
-        }
-        if let Some(p) = action.opened {
-            self.open_path(index, &p);
-        }
-        Some(hideout.story_flags.clone())
     }
 
     fn keep_animated_object(&mut self, hash: u64, slot: AnimatedSlot) {
@@ -3533,26 +3039,7 @@ fn json_body(text: &str) -> Option<(String, serde_json::Value)> {
 
 /// What monsters carry, with the index (by address) and game it was read for.
 type CarriedItems = ((usize, bool), std::sync::Arc<HashMap<String, crate::ui::animated_object_viewer::Carried>>);
-type DoodadCatalogCache = ((usize, bool), std::sync::Arc<crate::parsers::hideout::DoodadCatalog>);
-type MusicCatalogCache = ((usize, bool), std::sync::Arc<HashMap<String, crate::ui::hideout_viewer::MusicEntry>>);
 type Batch<D> = Vec<(String, Option<D>)>;
-
-/// What a hideout-style view is built from: a file the user opened, or an area of the Levels page.
-enum Build {
-    File(String),
-    /// An area of the Levels page, with the quest flags its objects are drawn for and optional hideout decorations.
-    Area(crate::ui::levels_page::Area, Vec<String>, crate::ui::hideouts_page::HideoutDecorations),
-    Generated(crate::ui::levels_page::Area, std::sync::Arc<crate::level_gen::client::Layout>, Vec<String>, Option<(std::path::PathBuf, std::path::PathBuf)>, crate::ui::hideouts_page::HideoutDecorations),
-}
-
-enum HideoutSlot {
-    Loading(
-        std::sync::mpsc::Receiver<std::sync::Arc<crate::ui::hideout_viewer::Hideout>>,
-        std::sync::Arc<crate::ui::hideout_viewer::BuildProgress>,
-        Option<std::sync::Arc<crate::ui::hideout_viewer::Hideout>>,
-    ),
-    Ready(std::sync::Arc<crate::ui::hideout_viewer::Hideout>),
-}
 
 enum AnimatedSlot {
     Loading(std::sync::mpsc::Receiver<Option<std::sync::Arc<crate::ui::animated_object_viewer::AnimatedObject>>>),
@@ -3636,7 +3123,7 @@ impl<D, T> Background<D, T> {
 }
 
 /// What each material gives the 3D preview: its colour texture and its surface map, decoded.
-fn fetch_mesh_textures(
+pub(crate) fn fetch_mesh_textures(
     reader: Option<&GgpkReader>,
     index: &crate::bundles::index::Index,
     steam_loader: Option<&crate::bundles::steam::SteamBundleLoader>,
@@ -3645,7 +3132,7 @@ fn fetch_mesh_textures(
     use crate::ui::material_viewer::{alpha_cut, colour_texture, glow, graph_colour_texture, graph_paths, is_depth_override, is_minimap_only, is_opaque, is_opaque_pass, is_shadow_only, is_transparent_mask, is_water, is_water_path, own_alpha_cut, surface_texture, ALPHA_CUT};
     use crate::ui::mesh_preview::{GlowMap, Material, MeshTexture};
     use rayon::iter::{IntoParallelIterator, ParallelIterator};
-    // A whole room asks for hundreds of materials at once, which at full size would not fit in memory.
+    // A large object can ask for many materials at once, which at full size would not fit in memory.
     let largest = match materials.len() {
         0..=16 => 1024,
         17..=64 => 512,
@@ -3678,7 +3165,7 @@ fn fetch_mesh_textures(
             // Effects ask for their textures by name, with no material around them.
             if material.to_ascii_lowercase().ends_with(".dds") {
                 let colour = decode(&material).map(|image| MeshTexture::new(&image));
-                return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, glow: None, hidden: false, minimap_only: false, water: false, depth_override: false, opaque: false }));
+                return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, glow: None, hidden: false, minimap_only: false, depth_override: false, opaque: false }));
             }
             let doc = by_file
                 .read(&material)
@@ -3703,7 +3190,7 @@ fn fetch_mesh_textures(
                 let water = is_water(&doc, graph_blend) || (!has_visual && is_water_path(&material));
                 // A material that names no texture would be drawn in a colour of our own, which the game never shows.
                 let hidden = minimap_only || depth_override || is_shadow_only(&doc) || is_transparent_mask(&doc) || (!has_visual && !water);
-                Material { colour, surface, glow, hidden, minimap_only, water, depth_override, opaque: is_opaque_pass(&doc, graph_blend) }
+                Material { colour, surface, glow, hidden, minimap_only, depth_override, opaque: is_opaque_pass(&doc, graph_blend) }
             });
             (material, read)
         })

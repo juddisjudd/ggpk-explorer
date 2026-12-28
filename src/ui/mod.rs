@@ -6,8 +6,6 @@ pub mod hex_viewer;
 pub mod settings_window;
 pub mod patch_page;
 pub mod search_page;
-pub mod levels_page;
-pub mod hideouts_page;
 pub mod file_kind;
 pub mod home;
 pub mod data_export_window;
@@ -40,8 +38,6 @@ pub mod timeline_viewer;
 pub mod mesh_preview;
 pub mod skinned_mesh_viewer;
 pub mod animated_object_viewer;
-pub mod hideout_editor;
-pub mod hideout_viewer;
 pub mod effects;
 mod window_state;
 

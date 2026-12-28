@@ -103,12 +103,6 @@ pub struct Look {
     pub soft_particle: Option<[f32; 3]>,
     /// The scene's lights reach it: no graph it is built from sets `lighting_disabled`.
     pub lit: bool,
-    /// Light of its own that its colour takes with the scene's, as the `Ambient` graph adds it.
-    pub ambient: [f32; 3],
-    /// A graph's `OnmiLight` lets each light reach it whole, whichever way it faces.
-    pub omni_light: bool,
-    /// A graph's `ForceAccurateLighting` makes it take each light as it faces it, over any other rule.
-    pub accurate_light: bool,
 }
 
 impl Default for Look {
@@ -141,9 +135,6 @@ impl Default for Look {
             chains: false,
             soft_particle: None,
             lit: false,
-            ambient: [0.0; 3],
-            omni_light: false,
-            accurate_light: false,
         }
     }
 }
@@ -165,7 +156,6 @@ pub struct Instance {
     blend: Option<String>,
     unlit: bool,
     writes: Writes,
-    light: LightSwitch,
 }
 
 /// What a graph module changes of the picture: what the material draws, or only the surface the scene's light falls on.
@@ -175,13 +165,6 @@ struct Writes {
     surface: bool,
 }
 
-/// The engine's switches for how lights reach a particle (`FORCE_OMNILIGHT`, `FORCE_ACCURATE_LIGHTING`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct LightSwitch {
-    omni: bool,
-    accurate: bool,
-}
-
 /// Stage outputs that only change how the scene's light falls on a surface.
 const SURFACE: &[&str] = &[
     "TbnNormal", "WorldNormal", "TbnBasis", "VertexNormal", "VertexBinormal", "VertexTangent", "IndirectColor", "SpecularColor", "SpecularPower", "Glossiness", "FresnelColor",
@@ -189,9 +172,9 @@ const SURFACE: &[&str] = &[
 ];
 
 /// What a graph writes, from its stage nodes, its lone switch nodes and its settings; a graph that cannot be read may change anything.
-fn graph_writes(doc: Option<&Value>) -> (Writes, LightSwitch) {
-    let Some(doc) = doc.and_then(Value::as_object) else { return (Writes { picture: true, surface: true }, LightSwitch::default()) };
-    let (mut writes, mut light) = (Writes::default(), LightSwitch::default());
+fn graph_writes(doc: Option<&Value>) -> Writes {
+    let Some(doc) = doc.and_then(Value::as_object) else { return Writes { picture: true, surface: true } };
+    let mut writes = Writes::default();
     for (key, value) in doc {
         match key.as_str() {
             "version" | "nodes" | "links" | "shader_group" | "lighting_disabled" | "effect_order" => {}
@@ -217,13 +200,12 @@ fn graph_writes(doc: Option<&Value>) -> (Writes, LightSwitch) {
             continue;
         }
         match ty {
-            "OnmiLight" => light.omni = true,
-            "ForceAccurateLighting" => light.accurate = true,
+            "OnmiLight" | "ForceAccurateLighting" => {}
             _ if !linked(node) => writes.picture = true,
             _ => {}
         }
     }
-    (writes, light)
+    writes
 }
 
 fn as_f32(v: &Value) -> Option<f32> {
@@ -307,7 +289,6 @@ struct Graph {
     blend: Option<String>,
     unlit: bool,
     writes: Writes,
-    light: LightSwitch,
 }
 
 /// Each graph module's own parameter values, read once per load.
@@ -330,8 +311,8 @@ impl Graphs {
             let params = nodes.into_iter().flatten().filter_map(|n| Some((n.get("custom_parameter")?.as_str()?.to_string(), n.pointer("/parameters/0")?.clone()))).collect();
             let blend = doc.as_ref().and_then(|d| d.get("overriden_blend_mode")).and_then(Value::as_str).map(str::to_string);
             let unlit = doc.as_ref().and_then(|d| d.get("lighting_disabled")).and_then(Value::as_bool).unwrap_or(false);
-            let (writes, light) = graph_writes(doc.as_ref());
-            Graph { params, blend, unlit, writes, light }
+            let writes = graph_writes(doc.as_ref());
+            Graph { params, blend, unlit, writes }
         })
     }
 
@@ -343,7 +324,7 @@ impl Graphs {
             .filter_map(|g| {
                 let parent = g.get("parent")?.as_str()?;
                 let graph = self.defaults(parent, loader);
-                let (mut params, blend, unlit, writes, light) = (graph.params.clone(), graph.blend.clone(), graph.unlit, graph.writes, graph.light);
+                let (mut params, blend, unlit, writes) = (graph.params.clone(), graph.blend.clone(), graph.unlit, graph.writes);
                 for custom in g.get("custom_parameters").and_then(Value::as_array).into_iter().flatten() {
                     let (Some(name), Some(own)) = (custom.get("name").and_then(Value::as_str), custom.pointer("/parameters/0")) else { continue };
                     // A parameter written as `{}` was left at zero, except a curve, which the file then does not carry.
@@ -354,7 +335,7 @@ impl Graphs {
                     params.insert(name.to_string(), own.clone());
                 }
                 let name = parent.rsplit('/').next().unwrap_or(parent).trim_end_matches(".fxgraph").to_ascii_lowercase();
-                Some(Instance { name, params, blend, unlit, writes, light })
+                Some(Instance { name, params, blend, unlit, writes })
             })
             .collect()
     }
@@ -441,8 +422,6 @@ impl Look {
     pub fn from_instances(instances: &[Instance]) -> Self {
         let mut look = Look {
             lit: !instances.iter().any(|g| g.unlit),
-            omni_light: instances.iter().any(|g| g.light.omni),
-            accurate_light: instances.iter().any(|g| g.light.accurate),
             ..Look::default()
         };
         let mut layers = Vec::new();
@@ -680,8 +659,7 @@ impl Look {
                 "color_lifetime_albedomulti_texturing" | "color_lifetime_albedomulti_prelighting" => look.brightness_life = g.curve("Albedo Multiplier Curve"),
                 "color_lifetime_emissivemulti_texturing" => look.brightness_life = g.curve("Emissive Multiplier Curve"),
                 "colour" => look.colour_life = g.colour("Colour"),
-                "ambient" => look.ambient = std::array::from_fn(|i| look.ambient[i] + g.floats::<3>("ambient")[i]),
-                "omnilight" | "forcecorrectlighting" => {}
+                "ambient" | "omnilight" | "forcecorrectlighting" => {}
                 "alpha_multiply" => look.alpha_scale *= g.float("- Intensity"),
                 "channeltochannel" => match (g.uint("From Channel"), drawn(g.uint("To Channel"))) {
                     (1, Some(target @ (0 | 2))) => {
@@ -860,13 +838,6 @@ impl Look {
         self.ramp = Some(base.map(|c| map(luminance(c).clamp(0.0, 1.0))));
     }
 
-    /// The look of a model's material that the game draws as an effect, added over the scene or bending it, rather than as a solid surface; `None` for any other.
-    pub fn of_effect_material(path: &str, graphs: &mut Graphs, loader: &mut Loader<'_>) -> Option<Self> {
-        let doc = read_json(path, loader)?;
-        let instances = graphs.instances(&doc, loader);
-        draws_as_effect(&instances).then(|| Self::of_doc(&doc, &instances))
-    }
-
     /// The look of a material file; `None` when it cannot be read.
     pub fn read(path: &str, graphs: &mut Graphs, loader: &mut Loader<'_>) -> Option<Self> {
         let doc = read_json(path, loader)?;
@@ -896,30 +867,12 @@ impl Look {
     }
 }
 
-/// Whether a material's graph modules make it draw as an effect: added or premultiplied over the scene, or bending the picture behind it.
-pub fn draws_as_effect(instances: &[Instance]) -> bool {
-    instances.iter().any(|g| {
-        matches!(g.blend.as_deref(), Some("Additive" | "Addablend" | "DownScaledAddablend" | "PremultipliedAlphaBlend" | "Shimmer")) || matches!(g.name.as_str(), "forceadditive" | "forceaddablend" | "forcepremulalphablend")
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn instance(name: &str, params: &str) -> Instance {
-        Instance { name: name.to_string(), params: serde_json::from_str(params).unwrap(), blend: None, unlit: false, writes: Writes::default(), light: LightSwitch::default() }
-    }
-
-    #[test]
-    fn a_material_draws_as_an_effect_when_a_graph_adds_it_over_the_scene_or_bends_it() {
-        let colour = || instance("basiccolour", "{}");
-        assert!(!draws_as_effect(&[colour()]), "a plain colour is a solid surface");
-        assert!(draws_as_effect(&[colour(), instance("forceadditive", "{}")]));
-        let bending = Instance { blend: Some("Shimmer".into()), ..instance("shimmer_tex", "{}") };
-        assert!(draws_as_effect(&[colour(), bending]));
-        let blended = Instance { blend: Some("AlphaBlend".into()), ..instance("alpha_blend", "{}") };
-        assert!(!draws_as_effect(&[colour(), blended]), "an alpha-blended surface such as foliage is still drawn and lit as a surface");
+        Instance { name: name.to_string(), params: serde_json::from_str(params).unwrap(), blend: None, unlit: false, writes: Writes::default() }
     }
 
     #[test]
@@ -1064,7 +1017,7 @@ mod tests {
 
     #[test]
     fn a_graph_that_forces_a_blend_sets_it_or_leaves_the_material_out() {
-        let forcing = |name: &str, mode: &str| Instance { name: name.to_string(), params: HashMap::new(), blend: Some(mode.to_string()), unlit: false, writes: Writes::default(), light: LightSwitch::default() };
+        let forcing = |name: &str, mode: &str| Instance { name: name.to_string(), params: HashMap::new(), blend: Some(mode.to_string()), unlit: false, writes: Writes::default() };
         assert_eq!(Look::from_instances(&[forcing("forcepremulalphablend", "PremultipliedAlphaBlend")]).blend, Blend::Premultiplied);
         let blur = Look::from_instances(&[forcing("blur_centerobject", "Shimmer")]);
         assert_eq!((blur.left_out, blur.bend, blur.skipped.len()), (None, Some(Bend::Blur(100.0)), 0));
@@ -1076,13 +1029,6 @@ mod tests {
         assert_eq!(Look::from_instances(&[instance("sim_fire_loop_texinit", "{}")]).left_out, Some(SIMULATED));
         assert_eq!(Look::from_instances(&[instance("sim_smokecontactfade", "{}")]).left_out, Some(SIMULATED));
         assert_eq!(Look::from_instances(&[forcing("cutout", "DepthOverride")]).skipped, vec!["cutout".to_string()]);
-    }
-
-    #[test]
-    fn the_ambient_graph_gives_a_card_light_of_its_own() {
-        let card = Look::from_instances(&[instance("basiccolour", "{}"), instance("ambient", r#"{"ambient": {"value": [0.15, 0.15, 0.15, 0.0]}}"#)]);
-        assert_eq!((card.ambient, card.lit, card.skipped.len()), ([0.15; 3], true, 0));
-        assert_eq!(Look::from_instances(&[instance("ambient", "{}")]).ambient, [0.0; 3]);
     }
 
     #[test]

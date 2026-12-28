@@ -51,6 +51,10 @@ struct Recipe {
     /// Where the object hangs when held, whatever the holder says.
     hang_at: Option<String>,
     sockets: Vec<Socket>,
+    /// Names that stand for several shapes, each with the shapes it stands for.
+    segments: Vec<(String, Vec<String>)>,
+    /// Segments of the holder that the object covers while it is held.
+    covers: Vec<String>,
 }
 
 impl Recipe {
@@ -67,6 +71,12 @@ impl Recipe {
                     ("SkinMesh", "skin") if !value.is_empty() && !self.skins.iter().any(|s| s.eq_ignore_ascii_case(&value)) => self.skins.push(value),
                     ("SkinMesh", "remove_skin") => self.skins.retain(|s| !s.eq_ignore_ascii_case(&value)),
                     ("SkinMesh", "hide_segments") => self.hide.extend(value.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)),
+                    ("SkinMesh", "alias") => {
+                        if let Some((name, shapes)) = value.split_once(char::is_whitespace) {
+                            self.segments.push((name.to_string(), shapes.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()));
+                        }
+                    }
+                    ("ObjectHiding", "hide_parent_segments") => self.covers.extend(value.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)),
                     ("FixedMesh", "fixed_mesh") if !value.is_empty() => self.fixed.push(value),
                     _ => {}
                 }
@@ -86,6 +96,7 @@ impl Recipe {
             match prop.key.as_str() {
                 "attached_object" => {
                     if let Some((at, path)) = value.split_once(char::is_whitespace) {
+                        let path = path.split_once(" alias ").map_or(path, |(path, _)| path);
                         self.attached.push((at.to_string(), path.trim().to_string()));
                     }
                 }
@@ -98,10 +109,18 @@ impl Recipe {
         }
     }
 
+    /// The shapes a list of segments and shapes names.
+    fn shapes_of(&self, named: &[String]) -> Vec<String> {
+        named.iter().flat_map(|n| self.segments.iter().rev().find(|(s, _)| s.eq_ignore_ascii_case(n)).map_or_else(|| vec![n.clone()], |(_, shapes)| shapes.clone())).collect()
+    }
+
     fn is_empty(&self) -> bool {
         self.skeleton.is_none() && self.skins.is_empty() && self.fixed.is_empty()
     }
 }
+
+/// The most objects hung on one, so files that hang each other cannot go on for ever.
+const MAX_HUNG: usize = 64;
 
 /// The components the client reads: those in a `client` block, and in an `.aoc` every one.
 pub(crate) fn client_components<'a>(path: &str, doc: &'a ObjectFile) -> Vec<&'a Component> {
@@ -167,7 +186,7 @@ fn assemble(recipe: &Recipe, sources: &mut Vec<Source>, loader: &mut Loader<'_>)
         let path = links::normalize(fixed);
         add(read_mesh(&path, loader), "fixed mesh", path, sources);
     }
-    let hidden = mesh.as_mut().map_or(0, |m| m.hide_shapes(&recipe.hide));
+    let hidden = mesh.as_mut().map_or(0, |m| m.hide_shapes(&recipe.shapes_of(&recipe.hide)));
     (mesh, hidden)
 }
 
@@ -352,11 +371,6 @@ fn bone_links(skeleton: &Skeleton) -> Vec<(usize, usize)> {
 impl AnimatedObject {
     /// The object at `path` as the client would draw it, holding what its files and its monster variety hang on it; `None` when it names no skeleton and no mesh.
     pub fn load_carrying(path: &str, carried: Option<&Carried>, loader: &mut Loader<'_>) -> Option<Self> {
-        Self::load_playing(path, carried, &crate::ui::effects::Packs::default(), loader)
-    }
-
-    /// The object as `load_carrying` reads it, playing `packs` as well as its own effects.
-    pub fn load_playing(path: &str, carried: Option<&Carried>, packs: &crate::ui::effects::Packs, loader: &mut Loader<'_>) -> Option<Self> {
         let (recipe, docs) = recipe(path, loader);
         if recipe.is_empty() {
             return None;
@@ -380,11 +394,21 @@ impl AnimatedObject {
         if let Some(skeleton) = skeleton.as_mut() {
             let attached = recipe.attached.iter().map(|(at, item)| ("attached", at.clone(), item.clone()));
             let items = carried.into_iter().flat_map(|(_, items)| items.iter().cloned());
-            for (role, at, item) in attached.chain(items) {
+            let mut waiting: std::collections::VecDeque<_> = attached.chain(items).collect();
+            let mut covered = Vec::new();
+            while let Some((role, at, item)) = waiting.pop_front().filter(|_| hung.len() < MAX_HUNG) {
                 let item = links::normalize(&item);
                 match hang(skeleton, &recipe.sockets, &at, &item, loader) {
                     Err(problem) => sources.push(Source { role, path: item, problem: Some(problem) }),
                     Ok((part, object)) => {
+                        if item.to_ascii_lowercase().ends_with(".ao") {
+                            let (held, _) = self::recipe(&item, loader);
+                            covered.extend(recipe.shapes_of(&held.covers));
+                            // A part with no skeleton names the holder's bones, and so does what hangs on it.
+                            if held.skeleton.is_none() {
+                                waiting.extend(held.attached.into_iter().map(|(at, item)| (role, at, item)));
+                            }
+                        }
                         sources.push(Source { role, path: item, problem: None });
                         hung.extend(object);
                         match (&mut mesh, part) {
@@ -395,10 +419,13 @@ impl AnimatedObject {
                     }
                 }
             }
+            if let Some(mesh) = mesh.as_mut().filter(|_| !covered.is_empty()) {
+                mesh.hide_shapes(&covered);
+            }
         }
         let links = skeleton.as_ref().map(bone_links).unwrap_or_default();
         let held: Vec<Held> = hung.iter().map(|h| Held { at: h.at.clone(), name: h.name.clone(), docs: &h.docs, skeleton: &h.skeleton, first: h.first, blade: h.blade }).collect();
-        let effects = skeleton.as_ref().map(|s| Effects::load(&docs, s, &held, packs, loader)).filter(|e| !e.is_empty());
+        let effects = skeleton.as_ref().map(|s| Effects::load(&docs, s, &held, loader)).filter(|e| !e.is_empty());
         let rest = match (&mesh, &skeleton) {
             (Some(m), Some(s)) if m.is_skinned() => bounds(&m.posed(&s.skinning(&s.bind)).positions),
             (Some(m), _) => Some((m.min, m.max)),
@@ -474,7 +501,7 @@ impl AnimationState {
 }
 
 /// The clip to start on: an idle if there is one, else something that moves on the spot, else the first.
-pub(crate) fn first_clip(skeleton: &Skeleton) -> Option<usize> {
+fn first_clip(skeleton: &Skeleton) -> Option<usize> {
     let named = |words: &[&str]| skeleton.clips.iter().position(|c| words.iter().any(|w| c.name.to_ascii_lowercase().contains(w)) && c.base.is_none());
     named(&["idle"]).or_else(|| named(&["walk", "run"])).or_else(|| (!skeleton.clips.is_empty()).then_some(0))
 }
@@ -524,9 +551,8 @@ impl AnimatedObjectViewer {
             version: frame.version,
             effects: object.effects.as_ref().zip(anim.effect_frame.as_ref()).map(|(effects, (_, frame))| Shown { frame, looks: &effects.looks, meshes: &effects.meshes }),
             bounds: anim.view,
-            palette: None,
         });
-        MeshPreview::show_posed(ui, id, mesh, motion.as_ref(), None, preview, materials, wanted);
+        MeshPreview::show_posed(ui, id, mesh, motion.as_ref(), preview, materials, wanted);
         opened
     }
 

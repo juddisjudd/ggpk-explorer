@@ -167,7 +167,7 @@ fn resolve_layouts(
     let old_len = old_reader.row_length.unwrap_or(0);
     let new_len = new_reader.row_length.unwrap_or(0);
     if new_fits && !old_fits {
-        if let Ok(refitted) = refit_file(new_bytes.to_vec(), old_bytes.to_vec(), path, def, None) {
+        if let Ok(refitted) = refit_file(new_bytes.to_vec(), old_bytes.to_vec(), path, def) {
             if !refitted.after.is_broken() {
                 return Ok((
                     refitted.report.table,
@@ -184,7 +184,7 @@ fn resolve_layouts(
         }
     }
     if old_fits && !new_fits {
-        if let Ok(refitted) = refit_file(old_bytes.to_vec(), new_bytes.to_vec(), path, def, None) {
+        if let Ok(refitted) = refit_file(old_bytes.to_vec(), new_bytes.to_vec(), path, def) {
             if !refitted.after.is_broken() {
                 return Ok((
                     def.clone(),

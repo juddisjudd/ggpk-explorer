@@ -780,12 +780,12 @@ pub fn build_gltf(
                 uvs0.push(finite(uv[1]));
             }
 
-            let has_uv1 = m.game.len() == m.positions.len()
-                && used_old.iter().any(|&old| m.game[old].uv2 != [0.0, 0.0]);
+            let has_uv1 = m.uv2.len() == m.positions.len()
+                && used_old.iter().any(|&old| m.uv2[old] != [0.0, 0.0]);
             let uv1_acc = if has_uv1 {
                 let mut uvs1 = Vec::with_capacity(used_old.len() * 2);
                 for &old in &used_old {
-                    let uv = m.game[old].uv2;
+                    let uv = m.uv2[old];
                     uvs1.push(finite(uv[0]));
                     uvs1.push(finite(uv[1]));
                 }
